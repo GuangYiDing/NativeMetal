@@ -1971,9 +1971,39 @@ void nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf) {
     std::memset(argbuf, 0, sizeof(*argbuf));
 }
 
-NmAirStatus nm_air_compile(NmAirCompiler *compiler,
-                           const NmAirCompileRequest *req,
-                           NmAirCompiledShader *out_shader) {
+NmAirStatus nm_air_metallib_inspect_patch(const uint8_t *metallib_bytes,
+                                          size_t metallib_size,
+                                          const char *function_name,
+                                          NmAirPatchInfo *out_info) {
+    if (!metallib_bytes || metallib_size == 0 || !function_name || !out_info) return NM_AIR_ERR_INVALID_ARGUMENT;
+    *out_info = {};
+    nm::air::AirModule mod;
+    const nm::air::AirEntryPointMeta *entry = nullptr;
+    const NmAirStatus st = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
+    if (st != NM_AIR_OK) return st;
+    if (entry->stage != nm::air::AirStage::Vertex || entry->patch.domain == 0) return NM_AIR_OK;
+
+    NmPatchAttributes attributes;
+    if (!nm::air::patch_attributes(*entry, attributes)) return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+    out_info->domain = entry->patch.domain;
+    out_info->control_points = entry->patch.control_points;
+    out_info->patch_attributes = attributes.patch;
+    out_info->control_point_attributes = attributes.control_point;
+    auto floats = [](const nm::air::AirArgMeta &a) {
+        return (a.type_name.rfind("float", 0) == 0 || a.type_name.rfind("half", 0) == 0) ? 1u << a.location_index : 0u;
+    };
+    for (const nm::air::AirArgMeta &a : entry->inputs) {
+        if (a.kind == nm::air::AirArgKind::PatchInput) out_info->patch_attributes_float |= floats(a);
+        for (const nm::air::AirArgMeta &field : a.control_point_fields) out_info->control_point_attributes_float |= floats(field);
+    }
+    return NM_AIR_OK;
+}
+
+// `gate`: other threads compile too, a large program takes one of its places (nm_air_compile_shared); nullptr: no limit.
+static NmAirStatus compile_request(NmAirCompiler *compiler,
+                                   const NmAirCompileRequest *req,
+                                   NmAirCompiledShader *out_shader,
+                                   nm::air::LargeCompileGate *gate) {
     if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_shader, 0, sizeof(*out_shader));
 
@@ -2421,6 +2451,13 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
 
+    // A program whose bitcode alone is that large takes its place before it is read, and keeps it to the end.
+    nm::air::LargeCompilePlace place(gate);
+    if (bc_size >= nm::air::kLargeBitcodeBytes) {
+        place.take();
+        gate = nullptr;
+    }
+
     if (!entry) {
         if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
             out_shader->error_detail_utf8 = dup_string(err);
@@ -2605,8 +2642,22 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
 #endif
-    nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
-        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+    lopts.large_gate = gate;
+    const char *flat = std::getenv("NATIVE_METAL_FLAT_BRANCHES");
+    lopts.flat_branches = flat && flat[0] == '1';
+    nm::air::LoweringResult res;
+    for (;;) {
+        res = nm::air::compile_air_entry_to_ir3(ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+        if (res.no_place) {
+            // While it waits it holds only the parsed module: 3 MB for Core Animation's largest shader, less than 39 MB for any.
+            place.take();
+            lopts.large_gate = nullptr;
+            res = nm::air::compile_air_entry_to_ir3(ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+        }
+        // Nested ifs let more loops unroll. The rare program that gets too large by it is compiled once more without them.
+        if (res.status != NM_AIR_ERR_IR3_COMPILE_FAILED || lopts.flat_branches) break;
+        lopts.flat_branches = true;
+    }
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
@@ -2641,6 +2692,12 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
 
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                           const NmAirCompileRequest *req,
+                           NmAirCompiledShader *out_shader) {
+    return compile_request(compiler, req, out_shader, nullptr);
 }
 
 NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,

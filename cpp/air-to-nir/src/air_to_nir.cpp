@@ -15663,6 +15663,10 @@ private:
                             state[v] = 1;
                             st.push_back({v, 0u});
                         }
+                    } else {
+                        state[u] = 2;
+                        order.push_back(u);
+                        st.pop_back();
                     }
                 }
                 if (order.size() != n) return true;              // a node nothing leads to
@@ -16250,6 +16254,29 @@ private:
                         }
                         const bool top_level_dag = (loop_hdr == UINT32_MAX);
                         live_bb[region_entry] = 1;
+                        std::vector<CfgNode> gnodes(nsn);
+                        for (size_t i = 0; i < nsn; ++i) gnodes[i] = CfgNode{snodes[i].entry, snodes[i].is_loop, sn_succs[i], {}};
+                        for (uint32_t u : region_set) {
+                            const uint32_t su = bb_to_sn[u];
+                            auto &outs = gnodes[su].outs;
+                            for (uint32_t v : cfg_succs[u]) {
+                                if (snodes[su].is_loop ? nat_loops[snodes[su].entry].count(v) != 0
+                                                       : (loop_hdr != UINT32_MAX && !region_set.count(v))) {
+                                    continue;      // stays in the inner loop, or breaks out of this one
+                                }
+                                outs.push_back(v);
+                            }
+                            if (falls_out(u) && (snodes[su].is_loop || loop_hdr == UINT32_MAX)) outs.push_back(nbb);
+                        }
+                        bool handled = false;
+                        const bool graph_ok = emit_graph(gnodes, bb_to_sn[region_entry], top_level_dag, loop_hdr,
+                                                         (loop_hdr != UINT32_MAX) ? &region_set : nullptr,
+                                                         [&](const CfgNode &nd, DeferredBranch *defer) -> bool {
+                            return nd.is_loop ? emit_loop(nat_loops[nd.entry], nd.entry)
+                                              : emit_block(nd.entry, top_level_dag, loop_hdr,
+                                                           (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false, defer);
+                        }, handled);
+                        if (handled || !graph_ok) return graph_ok;
                         for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
                             const SuperNode &sn = snodes[sn_topo[idx]];
                             if (!live_bb[sn.entry]) continue;
