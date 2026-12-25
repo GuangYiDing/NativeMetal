@@ -182,6 +182,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "nm_icb.h"
 #include "nm_io.h"
 #include "nm_ws_capture_skip.h"
+#include "nm_shcache_files.h"
 #include "nm_surface_sync.h"
 #include "nm_surface_use_count.h"
 #include "nm_tess.h"
@@ -667,6 +668,41 @@ static bool nm_v2_event_fix_on(void);  // defined before @implementation NMV2Eve
 static bool nm_v2_ubo_stage_on(void);  // defined before nm_v2_pack_ubo_or_stage
 static bool nm_v2_ws_offload_on(void);  // defined before @implementation NMV2CommandBuffer
 
+// Method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
+// process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
+// denial to the log) whether the create about to be tried is allowed, and skip the candidate directory when it is not.
+// What is asked about is the nearest folder that takes new files, never the new file alone (nm_shcache_files.h: the
+// kernel answers "no" for everything that does not exist yet; asked that way, Safari, WebKit's GPU process,
+// WallpaperAgent and replayd found no folder at all and kept no shader). An unsandboxed process (sandbox_check without a
+// path returns 1 only when sandboxed) and a process without the symbol behave exactly as before.
+// Built in (1); off: boot word nm-shcache-guard=0 or NATIVE_METAL_DISABLE_SHCACHE_GUARD=1.
+static bool nm_v2_shcache_guard_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0");
+    return on;
+}
+static bool nm_v2_shcache_create_denied(const char *path) {
+    if (!path || path[0] == '\0' || !nm_v2_shcache_guard_on()) return false;
+    typedef int (*nm_sandbox_check_fn)(pid_t, const char *, int, ...);
+    static nm_sandbox_check_fn fn = (nm_sandbox_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
+    if (!fn) return false;
+    static const bool sandboxed = (fn(getpid(), NULL, 0) == 1);
+    if (!sandboxed) return false;
+    const int kFilterPath = 1;                  // SANDBOX_FILTER_PATH
+    const int kNoReport = 0x40000000;           // SANDBOX_CHECK_NO_REPORT
+    return nm_shcache_create_refused(path, [&](const char *p) {
+        return fn(getpid(), "file-write-create", kFilterPath | kNoReport, p) != 0;
+    });
+}
+
+// (opp 45b54b059e, PR 308, BSD-2-Clause-Patent, method only): on an out-of-memory failure of a Metal allocation or
+// an IOSurface import / create, reclaim everything idle (_oomReliefForSite:) and retry ONCE, but only when the reclaim
+// freed something (so a hopeless retry costs nothing). On opp a transient out-of-memory during 4K video made SkyLight
+// assert and killed the session. Built in (1); off: boot word nm-oomretry=0 or NATIVE_METAL_DISABLE_OOMRETRY=1.
+static bool nm_v2_oomretry_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_OOMRETRY", "nm-oomretry=0");
+    return on;
+}
+
 static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const char *metalFilePrefix) {
     if (!dir || dir.length == 0) return NO;
     const char *utf8 = dir.fileSystemRepresentation;
@@ -677,6 +713,7 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
     BOOL isDir = NO;
     const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
     if (!exists) {
+        if (nm_v2_shcache_create_denied(utf8)) return NO;  // the sandbox says no to the mkdir, silently
         // Skip createDirectoryAtPath when the nearest existing ancestor is not writable
         // (avoids noisy Seatbelt file-write-create denials in containerized iOS apps).
         NSString *parent = [dir stringByDeletingLastPathComponent];
@@ -715,6 +752,7 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
                      utf8, (int)getpid(), (unsigned)arc4random());
     }
     if (n <= 0 || (size_t)n >= sizeof(probePath)) return NO;
+    if (nm_v2_shcache_create_denied(probePath)) return NO;  // same, for the probe file
     const int fd = open(probePath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0) return NO;
     close(fd);
@@ -803,8 +841,11 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
         //    Explicitly granted by Chromium gpu.sb (allow-metal-shader-cache) and macOS app sandboxes.
         if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
             if (bundleId.length > 0) {
-                NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
-                                          stringByAppendingPathComponent:@"com.apple.metal"]
+                // Chromium's rule opens <bundleId> under that very name and not the folder above it, and the sandbox can
+                // be asked only about what exists (nm_shcache_files.h): so the folder is made first, without asking.
+                NSString *bundleDir = [darwinCache stringByAppendingPathComponent:bundleId];
+                (void)mkdir(bundleDir.fileSystemRepresentation, 0755);
+                NSString *bundleMetal = [[bundleDir stringByAppendingPathComponent:@"com.apple.metal"]
                                          stringByAppendingPathComponent:subName];
                 if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
             }
@@ -837,6 +878,10 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     if (tryDir(varTmp, nullptr, NO)) return varTmp;
 #endif
 
+    // Mesa's own disk cache is kept from probing $HOME/.cache by nm_v2_mesa_cache_guard_bridge (a load-time
+    // constructor). this site used to call setenv() here, i.e. after process start while other threads may be in
+    // getenv(); a runtime setenv is a data race on the process environment (opp 0a339949c3 / 5b9cabc6c0 / c50966d9de /
+    // f5bf81fcf5, BSD-2-Clause-Patent / MIT: no setenv after start, method only).
     if (nm_v2_log_cache_enabled()) {
         fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> NONE (sandbox denied all candidates)\n",
                 (int)getpid(), subName.UTF8String ?: "");
@@ -882,8 +927,7 @@ static const char *nm_v2_air_cache_dir(void) {
     static BOOL sCacheEnabled = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
-        if (disableEnv && disableEnv[0] == '1') {
+        if (nm_v2_disk_cache_disabled()) {
             return;
         }
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -919,13 +963,33 @@ static const char *nm_v2_air_cache_dir(void) {
         }
 
         // _windowserver (uid 88) owns /private/var/tmp/NativeAdrenoMetal.cache (mounted read-only
-        // at /Library/GPUBundles/NativeAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
+        // at /Library/GPUBundles/NativeAdrenoMetal.cache by an XNU gpucache-system-shader-cache-view).
+        // Renamed off NativeAdrenoMetal.cache so this bundle never reads another plugin's writer
+        // directory through that view; until a kernel view with these names exists the system
+        // cache is simply absent and the per-user .nmir3 cache + bundle seed are used.
         // Publish WindowServer's compiled IR3 shaders into air-v3 so every sandboxed client
         // (WebKit.GPU, Safari, Finder, iconservicesagent) gets instant cross-process cache hits.
         const uid_t euid = geteuid();
+        // WindowServer's persistent AIR cache. Where nothing created /private/var/tmp/NativeAdrenoMetal.cache
+        // (no kernel view and no installer on this tablet; boot 2 then started cold, which is the cold-compile spike
+        // class of the commit tail), the writer makes it itself, once, mode 0755, unless the sandbox says no to that
+        // exact create (the sandbox_check, silent). /private/var/tmp survives a reboot, so the .nmir3 entries
+        // (keyed by the build tag, so a stale entry never hits another binary) are there on the next boot.
+        // Method: caihong ff3f7ef's persistent system shader cache (BSD-2-Clause-Patent) and the existing writer above.
+        // Built in (1); off: boot word nm-ws-cache-dir=0 or NATIVE_METAL_DISABLE_WS_CACHE_DIR=1.
+        if (euid == 88u &&
+            nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WS_CACHE_DIR", "nm-ws-cache-dir=0") &&
+            access("/private/var/tmp/" NM_V2_CACHE_DIR_NAME, F_OK) != 0 &&
+            !nm_v2_shcache_create_denied("/private/var/tmp/" NM_V2_CACHE_DIR_NAME)) {
+            NSError *mkErr0 = nil;
+            (void)[fm createDirectoryAtPath:@"/private/var/tmp/" NM_V2_CACHE_DIR_NAME
+                withIntermediateDirectories:NO
+                                 attributes:@{NSFilePosixPermissions: @0755}
+                                      error:&mkErr0];
+        }
         if ((euid == 88u || euid == 0u) &&
-            access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {
-            NSString *sysWrite = @"/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
+            access("/private/var/tmp/" NM_V2_CACHE_DIR_NAME, W_OK | X_OK) == 0) {
+            NSString *sysWrite = @"/private/var/tmp/" NM_V2_CACHE_DIR_NAME "/air-v3";
             BOOL isD = NO;
             BOOL okSys = NO;
             if ([fm fileExistsAtPath:sysWrite isDirectory:&isD]) {
@@ -1007,17 +1071,16 @@ static const char *nm_v2_air_cache_dir(void) {
 static const char *nm_v2_system_air_cache_dir(void) {
     static std::atomic<int> sState{0}; // 0=unchecked, 1=macOS path, 2=iOS backboardd path, -1=disabled
     const int cur = sState.load(std::memory_order_acquire);
-    if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    if (cur == 1) return "/Library/GPUBundles/" NM_V2_CACHE_DIR_NAME "/air-v3";
 #if !TARGET_OS_OSX
     if (cur == 2) return "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
 #endif
     if (cur == -1) return nullptr;
-    const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
-    if (disableEnv && disableEnv[0] == '1') {
+    if (nm_v2_disk_cache_disabled()) {
         sState.store(-1, std::memory_order_release);
         return nullptr;
     }
-    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    static constexpr const char *kSysCachePath = "/Library/GPUBundles/" NM_V2_CACHE_DIR_NAME "/air-v3";
     if (access(kSysCachePath, R_OK | X_OK) == 0) {
         sState.store(1, std::memory_order_release);
         return kSysCachePath;
@@ -4531,7 +4594,7 @@ struct NMV2AirInFlightCompile {
     dispatch_source_t _ioSurfaceMemPressureSource;
     NSObject *_ioSurfaceTimerLock;
     NSMutableDictionary<NSString *, id> *_pipelineCache;
-    NSMutableOrderedSet<NSString *> *_pipelineOrder;
+    NSMutableOrderedSet<NSString *> *_pipelineOrder;  // least-recently-used first; keys of _pipelineCache
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
@@ -5258,8 +5321,19 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
     return nm_v2_is_window_server_proc() ? 256u : 128u;
 }
-// Locked lookup and single-entry eviction. Release a displaced pipeline
-// after unlocking because its teardown can re-enter the slab and BO pools.
+// (UniXNU/NativeMetal PR #74 ade6b0b nm_v2_find_pipeline_locked / nm_v2_publish_pipeline, BSD-2-Clause-Patent):
+// when the pipeline-state cache is full only the least-recently-used entry leaves, instead of the whole cache being
+// swapped for an empty one (which made WindowServer rebuild every pipeline it uses over the next frames, a burst of PSO
+// builds on its thread). A hit moves the key to the most-recent end of _pipelineOrder. The displaced pipeline is released
+// AFTER the lock is dropped (its teardown can re-enter the slab and BO pools). The limits stay ours: 256 in WindowServer,
+// 128 elsewhere. Built in (1); off (the old drop-all): boot word nm-psolru=0 or NATIVE_METAL_DISABLE_PSOLRU=1. A drop-all
+// event (either mode) is counted and logged once per 16 events as "nmv2-pso-cache dropall=N lru_evict=M".
+static inline bool nm_v2_psolru_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_PSOLRU", "nm-psolru=0");
+    return on;
+}
+static std::atomic<uint32_t> gNmPsoDropAll{0}, gNmPsoLruEvict{0};
+// Caller holds st's lock.
 static id nm_v2_find_pipeline_locked(NMV2DeviceState *st, NSString *key) {
     id hit = st->_pipelineCache[key];
     if (hit && ![st->_pipelineOrder.lastObject isEqual:key]) {
@@ -5268,22 +5342,39 @@ static id nm_v2_find_pipeline_locked(NMV2DeviceState *st, NSString *key) {
     }
     return hit;
 }
+// Publishes `pso` under `key`; returns the entry that ends up cached (a racing builder's, when there is one).
 static id nm_v2_publish_pipeline(NMV2DeviceState *st, NSString *key, id pso) {
     __attribute__((objc_precise_lifetime)) id evicted = nil;
+    id result = pso;
     NMV2_LOCK(st) {
         id hit = nm_v2_find_pipeline_locked(st, key);
-        if (hit) return hit;
-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
-            NSString *old = st->_pipelineOrder.firstObject;
-            evicted = st->_pipelineCache[old];
-            [st->_pipelineCache removeObjectForKey:old];
-            [st->_pipelineOrder removeObjectAtIndex:0];
+        if (hit) {
+            result = hit;
+        } else {
+            if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+                NSString *old = nm_v2_psolru_on() ? st->_pipelineOrder.firstObject : nil;
+                if (old && st->_pipelineCache[old]) {
+                    evicted = st->_pipelineCache[old];
+                    [st->_pipelineCache removeObjectForKey:old];
+                    [st->_pipelineOrder removeObjectAtIndex:0];
+                    gNmPsoLruEvict.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    evicted = st->_pipelineCache;
+                    st->_pipelineCache = [[NSMutableDictionary alloc] init];
+                    [st->_pipelineOrder removeAllObjects];
+                    const uint32_t n = gNmPsoDropAll.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if ((n & 15u) == 1u) {
+                        os_log(nm_v2_os_log(), "nmv2-pso-cache dropall=%u lru_evict=%u lru=%u",
+                               n, gNmPsoLruEvict.load(std::memory_order_relaxed), (unsigned)nm_v2_psolru_on());
+                    }
+                }
+            }
+            st->_pipelineCache[key] = pso;
+            [st->_pipelineOrder addObject:key];
         }
-        st->_pipelineCache[key] = pso;
-        [st->_pipelineOrder addObject:key];
     }
     evicted = nil;
-    return pso;
+    return result;
 }
 // Owned textures may pick the UBWC layout on A7XX (0 = host mock default A740) and on the A840. The layout
 // (NM_LAYOUT_UBWC_4, nm_a740_compute_ubwc4_layout) is Mesa's fdl6 one, the same for a6xx..a8xx; the A840's
@@ -8219,6 +8310,26 @@ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
         [self _purgeOwnedBoPoolForFault:NO];
         nm_v2_device_purge_pools(_dev);
     }
+}
+
+// The one-shot relief for a failed allocation or import. YES = the caller should retry once (the switch is
+// on AND the reclaim lowered the device's allocated bytes or purged an idle IOSurface root); NO = do not retry, the
+// original failure stands. One census line per call (os_log "nmv2-oomretry"), so a run can count relief events and
+// whether the retry that followed worked (the caller's result is logged by _oomReliefDone:ok:).
+- (BOOL)_oomReliefForSite:(const char *)site {
+    if (!nm_v2_oomretry_on() || !_dev) return NO;
+    NmV2MemoryStats before{};
+    (void)nm_v2_device_memory_stats(_dev, &before);
+    const BOOL rootsPurged = [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:YES];
+    [self _reclaimGpuMemoryForAllocFailure];
+    NmV2MemoryStats after{};
+    (void)nm_v2_device_memory_stats(_dev, &after);
+    const uint64_t freedBytes = (before.allocated_bytes > after.allocated_bytes)
+                                    ? (before.allocated_bytes - after.allocated_bytes) : 0ULL;
+    const BOOL worthRetry = (freedBytes != 0ULL) || rootsPurged;
+    os_log(nm_v2_os_log(), "nmv2-oomretry site=%{public}s freed_kb=%llu roots_purged=%u retry=%u",
+           site ? site : "?", (unsigned long long)(freedBytes >> 10), (unsigned)rootsPurged, (unsigned)worthRetry);
+    return worthRetry;
 }
 
 - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
@@ -11950,6 +12061,14 @@ static dispatch_queue_t nm_v2_async_compile_queue(void) {
 static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
     if (!block) return;
     dispatch_async(nm_v2_async_compile_queue(), [block copy]);
+}
+
+// What an asynchronous creation method was given (a descriptor, options, constant values, a name), as it is at the call: Metal
+// lets the program change or reuse the object as soon as the call returns, and the compile comes later. With nm-par=1 only;
+// without it the object itself is read when the compile starts, as before.
+static id nm_v2_async_argument(id argument) {
+    if (!nm_v2_par_compile_on() || ![argument conformsToProtocol:@protocol(NSCopying)]) return argument;
+    return [argument copy];
 }
 
 static inline uint64_t nm_v2_next_trace_id(void) {
@@ -22058,9 +22177,8 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
     static BOOL sSeedEnabled = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
         const char *disableSeedEnv = getenv("NATIVE_METAL_DISABLE_SEED_CACHE");
-        if ((disableEnv && disableEnv[0] == '1') || (disableSeedEnv && disableSeedEnv[0] == '1')) {
+        if (nm_v2_disk_cache_disabled() || (disableSeedEnv && disableSeedEnv[0] == '1')) {
             return;
         }
         NSString *dir = nil;
@@ -22525,6 +22643,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         static std::atomic<uint32_t> sAirCacheSeedHits{0};
         static std::atomic<uint32_t> sAirCacheColdMisses{0};
         static std::atomic<uint32_t> sAirCacheTotalQueries{0};
+        static std::atomic<uint32_t> sAirCacheStored{0}, sAirCacheStoreFailed{0};
         NmAirCacheKey cacheKey{};
         bool haveKey = false;
         bool cacheHit = false;
@@ -22542,12 +22661,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
             }
         }
+        // The pack first: a look into its index in memory, and what it has needs no entry of its own in the store.
         if (!cacheHit && haveKey && seedPack) {
             if (nm_air_cache_load_pack_ex(seedPack, cacheChipId, &cacheKey,
                                           seedPackAllowMmap ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
                 sAirCachePackHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (!cacheHit && haveKey && cacheDir) {
+            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                ast = NM_AIR_OK;
+                cacheHit = true;
+                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
             }
         }
         if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
@@ -22580,15 +22707,37 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         }
         {
             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            if (q == 1u || (q & 31u) == 0u) {
+            // The build tag in the compiler revision (the cache key and every cache
+            // file's header), so a run shows which build compiled and which cache entries it can read
+            const char *airRev = nm_air_compiler_revision();
+            const char *airTag = airRev ? strstr(airRev, "+build-") : nullptr;
+            airTag = airTag ? airTag + 9 : "none";
+            if (q == 1u) {
+                // The run's proof of the preamble-immediates switch (A840 compiles only).
+                os_log(nm_v2_os_log(), "nmv2-imm-preamble on=%d (A840; off: nm-imm-preamble=0)",
+                       nm_air_a840_imm_preamble_enabled());
+            }
+            if (parCompile && (q == 1u || (q & 31u) == 0u)) nm_v2_log_par_compile();
+            if ((q == 1u || (q & 31u) == 0u) && nm_v2_disk_cache_off_by_boot_word()) {
+                // The boot word nm-disk-cache=0 is seen (the run's proof, every process that compiles)
                 os_log(nm_v2_os_log(),
-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u",
+                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u diskoff=1 rev=%{public}s",
                        q,
                        sAirCacheWritableHits.load(std::memory_order_relaxed),
                        sAirCacheSysHits.load(std::memory_order_relaxed),
                        sAirCachePackHits.load(std::memory_order_relaxed),
                        sAirCacheSeedHits.load(std::memory_order_relaxed),
-                       sAirCacheColdMisses.load(std::memory_order_relaxed));
+                       sAirCacheColdMisses.load(std::memory_order_relaxed), airTag);
+            } else if (q == 1u || (q & 31u) == 0u) {
+                os_log(nm_v2_os_log(),
+                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u rev=%{public}s dir=%d stored=%u failed=%u",
+                       q,
+                       sAirCacheWritableHits.load(std::memory_order_relaxed),
+                       sAirCacheSysHits.load(std::memory_order_relaxed),
+                       sAirCachePackHits.load(std::memory_order_relaxed),
+                       sAirCacheSeedHits.load(std::memory_order_relaxed),
+                       sAirCacheColdMisses.load(std::memory_order_relaxed), airTag, cacheDir != nullptr,
+                       sAirCacheStored.load(std::memory_order_relaxed), sAirCacheStoreFailed.load(std::memory_order_relaxed));
             }
         }
         if (!cacheHit) {
@@ -22597,6 +22746,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 nm_v2_oslog_err("nmv2-air-cache-only MISS fn=%s (refusing cold compile)",
                                 req.function_name ? req.function_name : "?");
                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+            } else if (parCompile) {
+                uint32_t how = 0u;
+                ast = nm_air_compile_shared(cacheChipId, haveKey ? &cacheKey : nullptr, &req, cacheDir, &compiled, &how);
+                if (how & NM_AIR_SHARED_STORED) sAirCacheStored.fetch_add(1u, std::memory_order_relaxed);
+                if (how & NM_AIR_SHARED_STORE_FAILED) sAirCacheStoreFailed.fetch_add(1u, std::memory_order_relaxed);
+                if (ast == NM_AIR_OK) {
+                    [st _scheduleDebouncedMallocRelief];
+                }
+                if (how & NM_AIR_SHARED_ASK_TRIM) {
+                    nm_v2_trim_shared_compilers_after(nm_v2_air_compiler_idle_teardown_ns());
+                }
             } else {
                 // Single-flight coalescing per NmAirCacheKey (matches Apple MTLCompilerService /
                 // Mesa pipeline cache deduplication) while allowing distinct shaders to compile
@@ -22637,7 +22797,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                     }
                     if (ast == NM_AIR_OK && haveKey && cacheDir) {
                         // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
-                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                        const NmAirCacheStatus kept = nm_air_cache_store_ex(cacheDir, &cacheKey, &compiled, &req);
+                        (kept == NM_AIR_CACHE_STORED || kept == NM_AIR_CACHE_HIT ? sAirCacheStored : sAirCacheStoreFailed)
+                            .fetch_add(1u, std::memory_order_relaxed);
                     }
                     if (inFlight) {
                         bool hasWaiters = false;
@@ -22790,6 +22952,16 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (r.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) fn->_shaderFlags |= 1u << 6;
         if (r.flags & NM_AIR_REFL_CS_WGS_IDIV) fn->_shaderFlags |= 1u << 7;
         if (r.flags & NM_AIR_REFL_CS_WGS_LOOP) fn->_shaderFlags |= 1u << 8;
+        // nm-cs-tpg: Mesa's A7XX+ launch order for a fixed-local-size CS. Bit 9 = rule applied,
+        // bit 10 = Z column order, bits 16..20 = WGTILEHEIGHT from Mesa ir3_cs_wg_tile_height(local_size_y, z).
+        // The two flags share their numbers with two flags of fragment functions.
+        if (r.stage == NM_AIR_STAGE_COMPUTE && (r.flags & NM_AIR_REFL_CS_WG_RULE) && r.local_size[1] > 0u) {
+            const bool z = (r.flags & NM_AIR_REFL_CS_Z_FIRST) != 0u;
+            const uint32_t ly = r.local_size[1];
+            const uint32_t h = z ? ((ly % 8u == 0u) ? 3u : (ly % 4u == 0u) ? 5u : (ly % 2u == 0u) ? 9u : 17u)
+                                 : (16u >> MIN((uint32_t)__builtin_ctz(ly), 4u));
+            fn->_shaderFlags |= (1u << 9) | (z ? (1u << 10) : 0u) | ((h & 0x1Fu) << 16);
+        }
         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
         if ((r.fs_mrt_half_mask & 1u) ||
             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
@@ -25077,6 +25249,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)newFunctionWithName:(NSString *)name
              constantValues:(MTLFunctionConstantValues *)constantValues
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    name = nm_v2_async_argument(name);
+    constantValues = nm_v2_async_argument(constantValues);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLFunction> fn = constantValues
@@ -25110,6 +25284,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
              constantValues:(MTLFunctionConstantValues *)constantValues
             pipelineLibrary:(id)pipelineLibrary
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    name = nm_v2_async_argument(name);
+    constantValues = nm_v2_async_argument(constantValues);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newFunctionWithName:name
@@ -25159,6 +25335,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                 completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    descriptor = nm_v2_async_argument(descriptor);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
@@ -46453,18 +46630,22 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
     return buf;
 }
 
+// Metal opens the file at the URL's path whatever the URL's scheme, so a URL without one is a path. Apple's machine
+// learning runtime (Espresso: text recognition, other Vision and Core ML requests) names its kernel libraries that way,
+// and Foundation's URL loading, asked before, refuses such a URL (NSURLErrorDomain -1002).
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
-    if (!url) {
-        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+    NSString *path = url.path;
+    if (path.length == 0) {
+        NSError *noPath = nm_make_error(NM_V2_ERR_INVALID_ARG, url ? @"metallib URL has no path" : @"metallib URL is nil");
+        if (error) *error = noPath;
         return nil;
     }
-    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
-    if (!data && url.isFileURL && url.path.length > 0) {
-        data = nm_v2_mmap_read_file(url.path.UTF8String);
-        if (data && error) *error = nil;
+    static std::atomic<bool> sNoted{false};
+    if (!url.isFileURL && !sNoted.exchange(true, std::memory_order_relaxed)) {
+        os_log(nm_v2_os_log(), "nmv2-liburl first library named by a URL without the file scheme: %{public}s",
+               path.lastPathComponent.UTF8String ?: "");
     }
-    if (!data) return nil;
-    return [self _newLibraryFromMetallibNSData:data error:error];
+    return [self newLibraryWithFile:path error:error];
 }
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
@@ -46472,13 +46653,19 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
         return nil;
     }
-    NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
-    if (!data) {
-        data = nm_v2_mmap_read_file(filepath.UTF8String);
-        if (data && error) *error = nil;
-    }
-    if (!data) return nil;
-    return [self _newLibraryFromMetallibNSData:data error:error];
+    NSError *why = nil;
+    NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:&why];
+    if (!data) data = nm_v2_mmap_read_file(filepath.UTF8String);
+    id<MTLLibrary> lib = data ? [self _newLibraryFromMetallibNSData:data error:&why] : nil;
+    if (lib) return lib;
+    // One line a file: clients drop the error (the machine learning runtime goes on without the GPU). Outside the system's
+    // own folders only the file's name is shown.
+    const BOOL system = [filepath hasPrefix:@"/System/"] || [filepath hasPrefix:@"/Library/"];
+    nm_v2_note_error_once("library file", why.code,
+                          [NSString stringWithFormat:@"%@: %@", system ? filepath : filepath.lastPathComponent,
+                                                     why.localizedDescription ?: @"not readable"]);
+    if (error) *error = why;
+    return nil;
 }
 
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
@@ -46964,8 +47151,7 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
     static BOOL sMetalNaming = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
-        if (disableEnv && disableEnv[0] == '1') {
+        if (nm_v2_disk_cache_disabled()) {  // NATIVE_METAL_DISABLE_DISK_CACHE=1 or the boot word nm-disk-cache=0
             return;
         }
         BOOL metalNaming = NO;
@@ -47312,24 +47498,22 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
+        auto sha256 = [](const void *data, size_t len, uint8_t *out) { CC_SHA256(data, (CC_LONG)len, out); };
+        static std::atomic<uint32_t> sMslHits{0}, sMslMisses{0}, sMslStored{0}, sMslFailed{0};
+        auto noteMsl = []() {   // the run's proof, as nmv2-air-cache: the first library of a process, then every 32nd
+            const uint32_t hits = sMslHits.load(std::memory_order_relaxed), misses = sMslMisses.load(std::memory_order_relaxed);
+            const uint32_t n = hits + misses;
+            if (n != 1u && (n & 31u) != 0u) return;
+            os_log(nm_v2_os_log(), "nmv2-msl-cache n=%u hits=%u misses=%u stored=%u failed=%u", n, hits, misses,
+                   sMslStored.load(std::memory_order_relaxed), sMslFailed.load(std::memory_order_relaxed));
+        };
         if (cachePath.length > 0) {
             // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
             if (cached) {
-                NSData *cachedMtlb = nil;
-                if (metalNaming) {
-                    // Envelope: "NMML" (4B) + full SHA-256 digest (32B) + raw MTLB payload.
-                    constexpr NSUInteger kHdr = 4u + CC_SHA256_DIGEST_LENGTH;
-                    const uint8_t *cb = (const uint8_t *)cached.bytes;
-                    if (cached.length >= kHdr + 4u &&
-                        memcmp(cb, "NMML", 4) == 0 &&
-                        memcmp(cb + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH) == 0 &&
-                        memcmp(cb + kHdr, "MTLB", 4) == 0) {
-                        cachedMtlb = [cached subdataWithRange:NSMakeRange(kHdr, cached.length - kHdr)];
-                    }
-                } else if (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0) {
-                    cachedMtlb = cached;
-                }
+                NSData *cachedMtlb = nm_msl_entry_ok(cached.bytes, cached.length, cacheDigest, sha256)
+                    ? [cached subdataWithRange:NSMakeRange(kNmMslEntryHead, cached.length - kNmMslEntryHead)]
+                    : nil;
                 NSError *cacheErr = nil;
                 id<MTLLibrary> cachedLib = cachedMtlb
                     ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
@@ -47338,23 +47522,15 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                         nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                     }
-                    static std::atomic<uint64_t> sMslHits{0};
-                    const uint64_t hits = sMslHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                    if (nm_v2_log_cache_enabled() && (hits == 1u || (hits % 16u) == 0u)) {
-                        fprintf(stderr, "[NM-V2 pid=%d] msl_cache hits=%llu\n",
-                                (int)getpid(), (unsigned long long)hits);
-                    }
+                    sMslHits.fetch_add(1u, std::memory_order_relaxed);
+                    noteMsl();
                     return cachedLib;
                 }
                 // Evict corrupt/truncated/mismatched cache entry and fall through to cold compile once.
                 (void)unlink(cachePath.fileSystemRepresentation);
             }
-        }
-        static std::atomic<uint64_t> sMslMisses{0};
-        const uint64_t misses = sMslMisses.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (nm_v2_log_cache_enabled() && (misses == 1u || (misses % 16u) == 0u)) {
-            fprintf(stderr, "[NM-V2 pid=%d] msl_cache misses=%llu\n",
-                    (int)getpid(), (unsigned long long)misses);
+            sMslMisses.fetch_add(1u, std::memory_order_relaxed);
+            noteMsl();
         }
         NSString *warnings = nil;
         NSString *failure = nil;
@@ -47400,6 +47576,27 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         } else {
             metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
         }
+        // A power loss soon after Clang filled its module folder can leave a damaged file in it. Clang does not build such a
+        // file again: every library from source would fail from then on, in every program that uses the folder, until
+        // somebody deletes it. Clang calls these errors fatal. So after a fatal error the library is compiled once more
+        // without our folder (cacheKeyArgs are the arguments without it); when that works, the folder was at fault and is
+        // emptied, and the next library fills it again. Once in a process: threads and programs that compile at the same
+        // time would otherwise go on emptying it under each other.
+        NSString *modDir = metallib ? nil : nm_v2_msl_modules_cache_dir();
+        if (modDir.length > 0 && [failure containsString:@"fatal error"]) {
+            NSString *warnings2 = nil, *failure2 = nil;
+            metallib = nm_v2_mtlcompiler_codegen(13u, sourceRequest(cacheKeyArgs), &warnings2, &failure2);
+            if (metallib) {
+                static std::atomic<bool> sEmptied{false};
+                if (!sEmptied.exchange(true, std::memory_order_relaxed)) {
+                    const unsigned left = nm_shcache_empty_folder(modDir.fileSystemRepresentation);
+                    nm_v2_oslog_err("nmv2-msl-modules damaged module folder emptied, files left %u: %.240s", left,
+                                    failure.UTF8String ?: "");
+                }
+                warnings = warnings2;
+                failure = nil;
+            }
+        }
         if (metallib && metallib.length >= 4u) {
             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
             if (lib) {
@@ -47411,57 +47608,20 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                                     warnings.UTF8String ?: "");
                 }
                 // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                // Written with write(2) in both kinds of folder: -writeToFile: also flushes, and WebKit's GPU process may
+                // not. The sandbox naming rule leaves one temporary name per library; elsewhere every writer has its own.
                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
-                    const char *finalFs = cachePath.fileSystemRepresentation;
-                    if (metalNaming) {
-                        NSString *tmpPath = [cachePath stringByAppendingString:@".tmp"];
-                        const char *tmpFs = tmpPath.fileSystemRepresentation;
-                        int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-                        if (fd < 0 && errno == EEXIST) {
-                            struct stat stTmp{};
-                            if (stat(tmpFs, &stTmp) == 0 && (time(nullptr) - stTmp.st_mtime) > 30) {
-                                (void)unlink(tmpFs);
-                                fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-                            }
-                        }
-                        if (fd >= 0) {
-                            uint8_t hdr[4 + CC_SHA256_DIGEST_LENGTH];
-                            memcpy(hdr, "NMML", 4);
-                            memcpy(hdr + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH);
-                            auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
-                                size_t off = 0;
-                                while (off < n) {
-                                    ssize_t r = write(wfd, p + off, n - off);
-                                    if (r < 0) {
-                                        if (errno == EINTR) continue;
-                                        return false;
-                                    }
-                                    off += (size_t)r;
-                                }
-                                return true;
-                            };
-                            const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
-                                            writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
-                            const bool closed = (close(fd) == 0);
-                            if (!ok || !closed || rename(tmpFs, finalFs) != 0) {
-                                (void)unlink(tmpFs);
-                                if (nm_v2_log_cache_enabled()) {
-                                    fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed (metal_naming) path=%s errno=%d\n",
-                                            (int)getpid(), finalFs ?: "", errno);
-                                }
-                            }
-                        }
-                    } else {
-                        NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
-                                             cachePath, (int)getpid(), arc4random()];
-                        if ([metallib writeToFile:tmpFile atomically:NO]) {
-                            if (rename(tmpFile.fileSystemRepresentation, finalFs) != 0) {
-                                unlink(tmpFile.fileSystemRepresentation);
-                            }
-                        } else if (nm_v2_log_cache_enabled()) {
-                            fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s\n",
-                                    (int)getpid(), finalFs ?: "");
-                        }
+                    NSString *tmpPath = metalNaming
+                        ? [cachePath stringByAppendingString:@".tmp"]
+                        : [NSString stringWithFormat:@"%@.tmp.%d.%u", cachePath, (int)getpid(), arc4random()];
+                    uint8_t head[kNmMslEntryHead];
+                    nm_msl_entry_head(head, cacheDigest, metallib.bytes, metallib.length, sha256);
+                    const bool stored = nm_shcache_publish(tmpPath.fileSystemRepresentation, cachePath.fileSystemRepresentation,
+                                                           head, sizeof(head), metallib.bytes, metallib.length);
+                    (stored ? sMslStored : sMslFailed).fetch_add(1u, std::memory_order_relaxed);
+                    if (!stored && nm_v2_log_cache_enabled()) {
+                        fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s errno=%d\n", (int)getpid(),
+                                cachePath.fileSystemRepresentation ?: "", errno);
                     }
                 }
                 return lib;
@@ -47680,6 +47840,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
 - (void)newLibraryWithSource:(NSString *)source
                      options:(MTLCompileOptions *)options
            completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    options = nm_v2_async_argument(options);
+    source = nm_v2_async_argument(source);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
@@ -48157,6 +48319,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
 
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
                        completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    descriptor = nm_v2_async_argument(descriptor);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
@@ -48425,6 +48588,7 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
 
 - (void)newLibraryWithDescriptor:(id)descriptor
                completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    descriptor = nm_v2_async_argument(descriptor);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLLibrary> lib = [self newLibraryWithDescriptor:descriptor error:&err];
@@ -49057,6 +49221,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    descriptor = nm_v2_async_argument(descriptor);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
@@ -49067,6 +49232,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    descriptor = nm_v2_async_argument(descriptor);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         MTLComputePipelineReflection *refl = nil;
@@ -50752,6 +50918,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    descriptor = nm_v2_async_argument(descriptor);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
@@ -50762,6 +50929,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
+    descriptor = nm_v2_async_argument(descriptor);
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         MTLRenderPipelineReflection *refl = nil;
