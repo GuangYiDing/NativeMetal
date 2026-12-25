@@ -1490,7 +1490,9 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
-                        } else if (ik == "air.visible_function_table") {
+                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer" ||
+                                   ik == "air.render_pipeline_state" || ik == "air.compute_pipeline_state" ||
+                                   ik == "air.depth_stencil_state") {  // handles of 8 bytes, all of the same kind
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
                             kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;
@@ -2025,6 +2027,10 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
     lopts.safe_constlen = (req->flags & NM_AIR_FLAG_SAFE_CONSTLEN) != 0;
     lopts.texture_level_slots = (req->flags & NM_AIR_FLAG_TEXTURE_LEVELS) != 0 && // The A7XX uses slots 200..255 for other things
                                 compiler->chip_id != NM_AIR_CHIP_ADRENO_740 && compiler->chip_id != NM_AIR_CHIP_ADRENO_750;
+    lopts.tessellation = (req->flags & NM_AIR_FLAG_TESSELLATION) != 0;
+    lopts.barycentric_order = (req->flags & NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK) >> NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT;
+    lopts.indirect_commands = (req->flags & NM_AIR_FLAG_INDIRECT_COMMANDS) != 0;
+    lopts.stage_in = req->stage_in;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u
         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
@@ -2751,6 +2757,54 @@ NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_compile_shared(uint32_t chip_id,
+                                  const NmAirCacheKey *key,
+                                  const NmAirCompileRequest *req,
+                                  const char *cache_dir,
+                                  NmAirCompiledShader *out_shader,
+                                  uint32_t *out_how) {
+    if (out_how) *out_how = 0u;
+    if (!req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_shader, 0, sizeof(*out_shader));
+    SharedCompile &s = shared_compile();
+
+    // The key says nothing about functions that are missing and texts that are asked for: such a request stays alone.
+    if (req->missing_linked_function_count != 0u ||
+        (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u) {
+        key = nullptr;
+    }
+    nm::air::RunningCompiles::Key id{};
+    std::shared_ptr<nm::air::RunningCompiles::Compile> compile;
+    if (key) {
+        std::memcpy(id.data(), key->bytes, id.size());
+        bool mine = false;
+        compile = s.running.join(id, mine);
+        if (!mine) {
+            if (out_how) *out_how = NM_AIR_SHARED_JOINED;
+            return nm::air::RunningCompiles::wait(*compile, *out_shader);
+        }
+    }
+
+    NmAirStatus st = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    uint32_t how = 0u;
+    if (NmAirCompiler *compiler = s.compilers.acquire(chip_id)) {
+        s.gate.meter.begin();
+        st = compile_request(compiler, req, out_shader, &s.gate);
+        s.gate.meter.end();
+        if (s.compilers.release(chip_id)) how |= NM_AIR_SHARED_ASK_TRIM;
+    }
+    if (compile) {
+        nm::air::RunningCompiles::publish(*compile, st, *out_shader);   // threads that wait do not wait for the disk
+        if (st == NM_AIR_OK && cache_dir && cache_dir[0]) {
+            const NmAirCacheStatus kept = nm_air_cache_store_ex(cache_dir, key, out_shader, req);
+            how |= (kept == NM_AIR_CACHE_STORED || kept == NM_AIR_CACHE_HIT) ? NM_AIR_SHARED_STORED : NM_AIR_SHARED_STORE_FAILED;
+        }
+        s.running.leave(id);
+    }
+    if (out_how) *out_how = how;
+    return st;
 }
 
 void nm_air_shared_stats(NmAirSharedStats *out) {

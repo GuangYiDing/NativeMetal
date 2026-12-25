@@ -5,6 +5,7 @@
 #include "air_math.hpp"
 #include "air_to_nir/bindless_safe.h"
 #include "nm_words.hpp"
+#include "air_indirect_commands.hpp"
 #include "air_stage_in.hpp"
 #include "air_patch.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -502,9 +504,14 @@ public:
     AirToNirLowerer(struct ir3_compiler *compiler,
                     const AirModule &mod,
                     const AirEntryPointMeta &entry,
-                    const LoweringOptions &opts)
-        : compiler_(compiler), cur_mod_(&mod), entry_(entry), opts_(opts),
+                    const LoweringOptions &opts,
+                    uint32_t written_argbufs)
+        : compiler_(compiler), cur_mod_(&mod), entry_(entry), opts_(opts), written_argbufs_(written_argbufs),
           cur_func_constants_(&opts.func_constants) {}
+
+    // The argument buffers that the function writes, as bits by [[buffer(n)]]. After run(): if there are more than the constructor
+    // was told, the shader reads one of them as constants, and has to be built again.
+    uint32_t written_argbufs() const { return written_argbufs_; }
 
     NirBuildOutput run() {
         NirBuildOutput out;
@@ -699,6 +706,7 @@ public:
 
         // Whatever else a function works out, it gives an invariant position the same bits as the others with the same expression.
         if (has_invariant_position_) nir_propagate_invariant(b_.shader, false);
+        prune_unwritten_device_buffer_access();
         // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
         if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
         if (mip_write_tex_index_ >= 0) {
@@ -3663,6 +3671,9 @@ private:
             return true;
         }
 
+        if (AirArgMeta mapped; entry_.patch.domain && patch_arg_as_vertex_input(arg, mapped))
+            return bind_single_entry_arg(mapped, tid, explicit_frag_vars, next_frag_var, next_vert_attr, av);
+
         auto bind_resource_array_if_applicable = [&](bool &handled) -> bool {
             handled = false;
             if (arg.kind != AirArgKind::Texture && arg.kind != AirArgKind::Sampler && arg.kind != AirArgKind::Buffer) {
@@ -6365,6 +6376,7 @@ private:
                 gidx.write_mask = 0x3u;
                 gidx.align_mul = std::max(4u, align);
                 gidx.align_offset = 0;
+                note_global_write();
                 _nir_build_store_global(&b_, pair, addr, gidx);
                 return true;
             }
@@ -6377,6 +6389,7 @@ private:
                 idx.write_mask = 0x3u;
                 idx.align_mul = std::max(4u, align);
                 idx.align_offset = 0;
+                note_device_write(ptr);
                 _nir_build_store_ssbo(&b_, pair, buf, off, idx);
                 return true;
             }
@@ -10041,6 +10054,20 @@ private:
             }
             out.ssa = nir_vec2(&b_, acc_x, acc_y);
             return true;
+        }
+
+        if (IndirectCommandLowering::is_mine(name)) {
+            if (!opts_.indirect_commands) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": indirect command buffers are off");
+            std::vector<nir_def *> values;
+            for (const AirVal &a : args) {
+                const bool null = a.is_ptr && points_to_nothing(a.ptr);
+                values.push_back(!a.is_ptr ? a.ssa : null ? nir_imm_int64(&b_, 0) : materialize_buffer_va(a.ptr));
+                if (!values.back()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": no address of a bound buffer in this stage");
+            }
+            if (IndirectCommandLowering(&b_, values).lower(name)) {
+                note_global_write();
+                return true;
+            }
         }
 
         // Contract 7 strict honesty: never silently drop an unsupported intrinsic!
@@ -16593,8 +16620,13 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
                                 const LoweringOptions &opts) {
-    AirToNirLowerer lowerer(compiler, mod, entry, opts);
-    return lowerer.run();
+    for (uint32_t written_argbufs = 0u;;) {
+        AirToNirLowerer lowerer(compiler, mod, entry, opts, written_argbufs);
+        NirBuildOutput out = lowerer.run();
+        if (out.status != NM_AIR_OK || lowerer.written_argbufs() == written_argbufs) return out;
+        written_argbufs = lowerer.written_argbufs();
+        ralloc_free(out.nir);
+    }
 }
 
 #endif // NM_AIR_HAS_MESA
