@@ -473,10 +473,10 @@ static constexpr uint32_t kMaxResourceArray = 128u;
 
 static bool collect_ptr_active_bases(const PointerRef &p,
                                      std::vector<PointerRef> &out,
-                                     size_t max_bases = 64u,
+                                     size_t max_bases = kMaxResourceArray,
                                      int depth = 0) {
     if (depth > 32) return false;
-    if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff) return true;
+    if (points_to_nothing(p)) return true;
     if (p.kind == PtrKind::Selected) {
         if (p.sel_true && !collect_ptr_active_bases(*p.sel_true, out, max_bases, depth + 1)) return false;
         if (p.sel_false && !collect_ptr_active_bases(*p.sel_false, out, max_bases, depth + 1)) return false;
@@ -2269,7 +2269,7 @@ private:
         if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
         const AirType &rt = cur_mod_->types[res_ptr_tid];
         if (rt.kind != TypeKind::Pointer || rt.is_opaque_ptr) return true;
-        if (base.kind == PtrKind::Invalid || base.kind == PtrKind::PredicatedOff) return true;
+        if (points_to_nothing(base)) return true;
         const uint32_t etid = rt.elem_type;
         if (etid >= cur_mod_->types.size()) return true;
         const AirType &et = cur_mod_->types[etid];
@@ -2583,7 +2583,8 @@ private:
         if (!collect_ptr_active_bases(p, lps.bases)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeded max distinct storage bases");
         }
-        if (p.null_tex_cond || p.is_null_tex || p.kind == PtrKind::Invalid) {
+        if (!p.byte_offset_unsigned) for (PointerRef &base : lps.bases) mark_offset_signed(base);
+        if (p.null_tex_cond || p.is_null_tex || points_to_nothing(p)) {
             lps.has_null_state = true;
         }
         nir_def *bid = nir_imm_int(&b_, 0);
@@ -2616,7 +2617,7 @@ private:
         if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
             return nir_bcsel(&b_, p.sel_cond, eval_ptr_null_flag_rec(*p.sel_true), eval_ptr_null_flag_rec(*p.sel_false));
         }
-        return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid);
+        return nir_imm_bool(&b_, p.is_null_tex || points_to_nothing(p));
     }
 
     bool resolve_ptr_base_id_rec(const PointerRef &p,
@@ -7157,7 +7158,7 @@ private:
             return true;
         }
         auto is_valid_tex_or_smp = [](const PointerRef &p) -> bool {
-            if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff) return false;
+            if (points_to_nothing(p)) return false;
             if (p.kind == PtrKind::Texture && p.is_null_tex) return false;
             return true;
         };
@@ -8567,7 +8568,7 @@ private:
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
                 }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                return nir_imm_bool(&b_, tp.is_null_tex || points_to_nothing(tp));
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
@@ -13711,7 +13712,7 @@ private:
                     return true;
                 }
             }
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
+            return fail_untracked_base(p, bases);
         };
         auto build_selected_ptr_tree = [&](auto &self,
                                            const std::vector<PointerRef> &bases,

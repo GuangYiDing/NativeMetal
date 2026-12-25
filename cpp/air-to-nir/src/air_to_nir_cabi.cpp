@@ -7,6 +7,7 @@
 #include "air_to_nir/mtlb_parser.hpp"
 #include "air_to_nir_internal.hpp"
 #include "air_patch.hpp"
+#include "air_static_init.hpp"
 #include "airr_reflection.hpp"
 #include "nm_words.hpp"
 #include "shared_compile.hpp"
@@ -1018,6 +1019,8 @@ struct ReflArenaBuilder {
     const nm::air::AirModule &mod;
     std::vector<NmAirReflTypeNode> types;
     std::vector<NmAirReflStructMember> members;
+    // The node of a struct, from before its members are read: a pointer to a struct inside that struct leads back to it.
+    std::unordered_map<uint32_t, uint32_t> struct_node_of_md, struct_node_of_type;
 
     const nm::air::AirMetadata *get_md(uint32_t id) const {
         if (id == 0u || id >= mod.metadata.size()) return nullptr;
@@ -1164,6 +1167,9 @@ struct ReflArenaBuilder {
         if (depth > 16) return kReflNoneIdx;
         const auto *sti = get_md(md_id);
         if (!sti || sti->kind != nm::air::MdKind::Node) return kReflNoneIdx;
+        const auto [known, first] = struct_node_of_md.try_emplace(md_id, static_cast<uint32_t>(types.size()));
+        const uint32_t self = known->second;
+        if (!first) return self;
         const auto &ops = sti->operands;
         std::vector<NmAirReflStructMember> local_m;
         uint32_t max_end = 0u;
@@ -1353,21 +1359,23 @@ struct ReflArenaBuilder {
                 ++j;
             }
         }
-        NmAirReflTypeNode sn = make_empty_node(kMtlDataStruct);
+        NmAirReflTypeNode &sn = types[self];
         sn.member_start = static_cast<uint32_t>(members.size());
         sn.member_count = static_cast<uint32_t>(local_m.size());
         sn.data_size = hint_size ? hint_size : max_end;
         members.insert(members.end(), local_m.begin(), local_m.end());
-        return push_node(sn);
+        return self;
     }
 };
 
 struct ArgBufLayoutBuilder {
     const nm::air::AirModule &mod;
-    const std::unordered_map<uint32_t, NmAirFuncConstValue> &fc_map;
+    const nm::air::StaticInit &init;
     std::vector<NmAirArgBufLayout> layouts;
     std::vector<NmAirArgBufSlot> slots;
     std::unordered_set<uint32_t> active_md;
+    // The layout of a struct, from before its members are read: the pointer to the next element of a list leads back to it.
+    std::unordered_map<uint32_t, uint32_t> layout_of_md;
 
     const nm::air::AirMetadata *get_md(uint32_t id) const {
         if (id == 0u || id >= mod.metadata.size()) return nullptr;
@@ -1386,19 +1394,9 @@ struct ArgBufLayoutBuilder {
             if (c->kind == nm::air::ValueKind::ConstInt) { out = c->int_val; return true; }
             if (c->kind == nm::air::ValueKind::ConstNull) { out = 0u; return true; }
         }
-        if (auto fcit = mod.global_to_fc_index.find(m->val_id); fcit != mod.global_to_fc_index.end()) {
-            auto it = fc_map.find(fcit->second);
-            if (it == fc_map.end()) { out = 0u; return true; }
-            uint64_t raw = 0u;
-            const size_t n = std::min<size_t>(
-                sizeof(raw), (it->second.size > 0u && it->second.size <= sizeof(it->second.data))
-                                 ? static_cast<size_t>(it->second.size)
-                                 : sizeof(it->second.data));
-            if (n > 0u) std::memcpy(&raw, it->second.data, n);
-            out = raw;
-            return true;
-        }
-        return false;
+        if (!mod.lookup_global(m->val_id)) return false;
+        if (!init.value(m->val_id, out)) out = 0u;
+        return true;
     }
 
     bool decode_struct(uint32_t md_id,
@@ -1598,7 +1596,10 @@ struct ArgBufLayoutBuilder {
                       int depth,
                       uint32_t &out_layout_idx) {
         if (depth > 16 || struct_md_id == 0u) return false;
-        const uint32_t idx = static_cast<uint32_t>(layouts.size());
+        const auto [known, first] = layout_of_md.try_emplace(struct_md_id, static_cast<uint32_t>(layouts.size()));
+        const uint32_t idx = known->second;
+        out_layout_idx = idx;
+        if (!first) return true;
         layouts.push_back(NmAirArgBufLayout{encoded_len, std::max<uint32_t>(1u, alignment), 0u, 0u});
         std::vector<NmAirArgBufSlot> local_slots;
         uint32_t span = 0u, max_end = 0u;
@@ -1618,7 +1619,6 @@ struct ArgBufLayoutBuilder {
         layouts[idx].slot_start = static_cast<uint32_t>(slots.size());
         layouts[idx].slot_count = static_cast<uint32_t>(local_slots.size());
         slots.insert(slots.end(), local_slots.begin(), local_slots.end());
-        out_layout_idx = idx;
         return true;
     }
 };
@@ -1668,24 +1668,10 @@ NmAirStatus parse_metallib_entry(const uint8_t *metallib_bytes,
     return out_entry ? NM_AIR_OK : NM_AIR_ERR_FUNCTION_NOT_FOUND;
 }
 
-bool eval_fc_global_u32(const nm::air::AirModule &mod,
-                        const std::unordered_map<uint32_t, NmAirFuncConstValue> &fc_map,
-                        uint32_t gvid,
-                        uint32_t &out_v) {
-    if (gvid == UINT32_MAX) return false;
-    if (auto fcit = mod.global_to_fc_index.find(gvid); fcit != mod.global_to_fc_index.end()) {
-        auto it = fc_map.find(fcit->second);
-        if (it == fc_map.end()) { out_v = 0u; return true; }
-        uint32_t raw = 0u;
-        const size_t n = std::min<size_t>(
-            sizeof(raw), (it->second.size > 0u && it->second.size <= sizeof(it->second.data))
-                             ? static_cast<size_t>(it->second.size)
-                             : sizeof(it->second.data));
-        if (n > 0u) std::memcpy(&raw, it->second.data, n);
-        out_v = raw;
-        return true;
-    }
-    return false;
+// Whether the function constants switch an argument off.
+bool switched_off(const nm::air::StaticInit &init, const nm::air::AirArgMeta &a) {
+    uint32_t on = 1u;
+    return init.value(a.fc_pred_global_val_id, on) && on == 0u;
 }
 
 } // namespace
@@ -1709,15 +1695,16 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     const NmAirStatus pst = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
     if (pst != NM_AIR_OK) return pst;
 
-    std::unordered_map<uint32_t, NmAirFuncConstValue> fc_map;
+    nm::air::StaticInit::FuncConstants fc_map;
     for (uint32_t i = 0; i < func_constant_count; ++i) {
         fc_map[func_constants[i].index] = func_constants[i];
     }
+    const nm::air::StaticInit init(mod, fc_map);
 
     const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
     if (!afn) afn = mod.find_function_by_name(entry->func_name);
 
-    ReflArenaBuilder arena{mod, {}, {}};
+    ReflArenaBuilder arena{mod, {}, {}, {}, {}};
     std::vector<NmAirReflArgument> args_out;
     std::vector<NmAirStageInputAttribute> stage_inputs_out;
     args_out.reserve(entry->inputs.size());
@@ -1730,28 +1717,23 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable) {
             continue;
         }
+        // Metal's compiler takes such an argument out of the function (AIRDisabledElimination), before it marks the unused ones.
+        // So it is not an inactive argument, it is none: RealityKit allocates an argument buffer for each one that it is told of.
+        if (switched_off(init, raw_a)) continue;
 
         NmAirReflArgument ra{};
         std::snprintf(ra.name, sizeof(ra.name), "%s", raw_a.arg_name.c_str());
         ra.buffer_type_idx = kReflNoneIdx;
         ra.pointer_type_idx = kReflNoneIdx;
         ra.index = raw_a.location_index;
-        uint32_t dyn_idx = 0u;
-        if (eval_fc_global_u32(mod, fc_map, raw_a.location_index_global_val_id, dyn_idx)) ra.index = dyn_idx;
+        (void)init.value(raw_a.location_index_global_val_id, ra.index);
 
         uint32_t arr_len = raw_a.array_length;
-        uint32_t dyn_al = 0u;
-        if (eval_fc_global_u32(mod, fc_map, raw_a.array_length_global_val_id, dyn_al)) arr_len = dyn_al;
+        (void)init.value(raw_a.array_length_global_val_id, arr_len);
         // Apple Metal reports arrayLength == 1 for non-array arguments/bindings (e.g. 3DMark Wild Life Extreme
         // validates [arg arrayLength] == matched_binding_count).
         ra.array_length = (arr_len > 1u) ? arr_len : 1u;
-
-        bool active = !raw_a.unused;
-        uint32_t pred_v = 1u;
-        if (active && eval_fc_global_u32(mod, fc_map, raw_a.fc_pred_global_val_id, pred_v) && pred_v == 0u) {
-            active = false;
-        }
-        ra.active = active ? 1u : 0u;
+        ra.active = raw_a.unused ? 0u : 1u;
 
         uint32_t pointee_tid = UINT32_MAX;
         bool is_by_val_constant = false;
@@ -1898,10 +1880,11 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
     const NmAirStatus pst = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
     if (pst != NM_AIR_OK) return pst;
 
-    std::unordered_map<uint32_t, NmAirFuncConstValue> fc_map;
+    nm::air::StaticInit::FuncConstants fc_map;
     for (uint32_t i = 0; i < func_constant_count; ++i) {
         fc_map[func_constants[i].index] = func_constants[i];
     }
+    const nm::air::StaticInit init(mod, fc_map);
 
     const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
     if (!afn) afn = mod.find_function_by_name(entry->func_name);
@@ -1913,15 +1896,8 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
             continue;
         }
         uint32_t loc = raw_a.location_index;
-        (void)eval_fc_global_u32(mod, fc_map, raw_a.location_index_global_val_id, loc);
-        if (loc != buffer_index) continue;
-
-        bool active = !raw_a.unused;
-        uint32_t pred_v = 1u;
-        if (active && eval_fc_global_u32(mod, fc_map, raw_a.fc_pred_global_val_id, pred_v) && pred_v == 0u) {
-            active = false;
-        }
-        if (!active) continue;
+        (void)init.value(raw_a.location_index_global_val_id, loc);
+        if (loc != buffer_index || raw_a.unused || switched_off(init, raw_a)) continue;
         if (found != nullptr) {
             return NM_AIR_ERR_INVALID_ARGUMENT;
         }
@@ -1947,7 +1923,7 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
     }
     align = std::max<uint32_t>(1u, align);
 
-    ArgBufLayoutBuilder builder{mod, fc_map, {}, {}, {}};
+    ArgBufLayoutBuilder builder{mod, init, {}, {}, {}, {}};
     uint32_t root_idx = kReflNoneIdx;
     if (!builder.build_layout(found->struct_type_info_md_id, sz, align, 0, root_idx) ||
         root_idx != 0u || builder.layouts.empty()) {

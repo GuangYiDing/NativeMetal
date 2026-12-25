@@ -65,7 +65,8 @@ void parse_texture_type_name(const std::string &tn, AirArgMeta &arg) {
     }
 }
 
-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node);
+// `member`: the node describes a member of an argument; what that points to is not followed (it may be the same struct again).
+AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool member = false);
 
 void parse_struct_type_info(const AirModule &mod,
                             const AirMetadata &sti,
@@ -98,7 +99,7 @@ void parse_struct_type_info(const AirModule &mod,
                     const AirMetadata *fmd = get_md(mod, ops[j + 1]);
                     j += 2;
                     if (fmd && fmd->kind == MdKind::Node) {
-                        AirArgMeta sub = parse_arg_node(mod, *fmd);
+                        AirArgMeta sub = parse_arg_node(mod, *fmd, true);
                         f.kind = sub.kind;
                         f.location_index = sub.location_index;
                         f.array_length = sub.array_length;
@@ -131,7 +132,7 @@ void parse_struct_type_info(const AirModule &mod,
     }
 }
 
-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool member) {
     AirArgMeta arg;
     if (node.operands.empty()) return arg;
     uint64_t v = 0;
@@ -161,7 +162,7 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 const uint32_t md_id = node.operands[i++];
                 arg.struct_type_info_md_id = md_id;
                 const AirMetadata *sti = get_md(mod, md_id);
-                if (sti && sti->kind == MdKind::Node) {
+                if (!member && sti && sti->kind == MdKind::Node) {
                     parse_struct_type_info(mod, *sti, 0, arg.argbuf_fields);
                 }
             }
