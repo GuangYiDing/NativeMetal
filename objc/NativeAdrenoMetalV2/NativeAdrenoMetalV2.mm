@@ -1664,6 +1664,11 @@ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint
     return (nm_v2_single_sample_enabled(chipId) && s > 1) ? 1 : s;
 }
 
+// Programmable sample positions (gen8, with real multisampling). NM_A840_SAMPLE_POSITIONS=0: ignored, and the device says no.
+static bool nm_v2_sample_positions_on(uint32_t chip_id) {
+    return nm_v2_a840_sample_positions_enabled(chip_id) && !nm_v2_single_sample_enabled(chip_id);
+}
+
 // Default GPU priority pair (MTLGPUPriority numbering):
 //   0 = High (Ring 0), 1 = Normal (A740: Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2),
 //   2 = Low (A750 client default: Ring 1), 3 = Disabled (background only, always Ring 1).
@@ -4627,6 +4632,9 @@ struct NMV2AirInFlightCompile {
     NSMutableDictionary<NSString *, id> *_pipelineCache;
     NSMutableOrderedSet<NSString *> *_pipelineOrder;  // least-recently-used first; keys of _pipelineCache
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+    NMV2Lock _dsResolveLock;                          // guards the two below, see nm_v2_ds_resolve_pipeline
+    id<MTLLibrary> _dsResolveLibrary;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_dsResolvePipelines;
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
     NSMutableArray *_timedOutRetained;
@@ -15080,6 +15088,10 @@ struct NMV2SingleSampleResolveCopy {
     uint8_t slot;       // 0..7 color, 8 depth, 9 stencil
     uint8_t aspectMask; // 0=color/full, 1=depth, 2=stencil, 3=depth+stencil
     BOOL active;
+    // Multisample depth or stencil (nm_v2_encode_ds_resolve): which sample counts, 0 the first, 1 the one of least and 2 the
+    // one of greatest depth. With 1 or 2 a stencil resolve reads the depth of this texture.
+    uint8_t filter;
+    __unsafe_unretained NMV2Texture *depth; // retained in _cmdBuf->_retainedObjects
 };
 
 // setTessellationFactorBuffer: and setTessellationFactorScale: (NMV2Tessellation.h).
@@ -32136,6 +32148,193 @@ static inline bool nm_v2_format_has_stencil(uint16_t fmt) {
     return fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || fmt == NM_FMT_DEPTH24_STENCIL8;
 }
 
+// The blitter resolves only sample 0, and only of depth without stencil (as Mesa: VK_RESOLVE_MODE_SAMPLE_ZERO_BIT). The other
+// resolves of depth and stencil are draws into the resolve texture after the pass. Their shaders are compiled at the first use.
+static id<MTLRenderPipelineState> nm_v2_ds_resolve_pipeline(id<MTLDevice> device, NMV2Texture *target, BOOL stencil) {
+    static NSString *const kSource =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "vertex float4 ds_resolve_vertex(uint i [[vertex_id]]) {\n"
+         "    return float4(float((i << 1) & 2) * 2.0 - 1.0, float(i & 2) * 2.0 - 1.0, 0.0, 1.0);\n"
+         "}\n"
+         "struct Depth { float value [[depth(any)]]; };\n"
+         "struct Stencil { uint value [[stencil]]; };\n"
+         "static uint chosen(texture2d_ms<float> depth, uint2 at, uint2 filterAndSamples) {\n"
+         "    uint sample = 0;\n"
+         "    if (filterAndSamples.x != 0) {\n"
+         "        float best = depth.read(at, 0).x;\n"
+         "        for (uint i = 1; i < filterAndSamples.y; ++i) {\n"
+         "            const float value = depth.read(at, i).x;\n"
+         "            if (filterAndSamples.x == 1 ? value < best : value > best) { best = value; sample = i; }\n"
+         "        }\n"
+         "    }\n"
+         "    return sample;\n"
+         "}\n"
+         "fragment Depth ds_resolve_depth(float4 at [[position]], texture2d_ms<float> source [[texture(0)]],\n"
+         "                                constant uint2 &filterAndSamples [[buffer(0)]]) {\n"
+         "    const uint2 pixel = uint2(at.xy);\n"
+         "    return {source.read(pixel, chosen(source, pixel, filterAndSamples)).x};\n"
+         "}\n"
+         "fragment Stencil ds_resolve_stencil(float4 at [[position]], texture2d_ms<uint> source [[texture(0)]],\n"
+         "                                    texture2d_ms<float> depth [[texture(1)]],\n"
+         "                                    constant uint2 &filterAndSamples [[buffer(0)]]) {\n"
+         "    const uint2 pixel = uint2(at.xy);\n"
+         "    return {source.read(pixel, chosen(depth, pixel, filterAndSamples)).x};\n"
+         "}\n";
+    NMV2DeviceState *state = nm_v2_state(device);
+    if (!state || !target) return nil;
+    const MTLPixelFormat format = target->_desc.pixelFormat;
+    NSNumber *key = @(((uint64_t)format << 1u) | (stencil ? 1u : 0u));
+    id<MTLLibrary> library = nil;
+    NMV2_LOCK_RAW(state->_dsResolveLock) {
+        id<MTLRenderPipelineState> known = state->_dsResolvePipelines[key];
+        if (known) return known;
+        library = state->_dsResolveLibrary;
+    }
+    NSError *error = nil;
+    if (!library) library = [device newLibraryWithSource:kSource options:nil error:&error];
+    id<MTLRenderPipelineState> pipeline = nil;
+    if (library) {
+        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.label = @"NMV2 depth stencil resolve";
+        d.vertexFunction = [library newFunctionWithName:@"ds_resolve_vertex"];
+        d.fragmentFunction = [library newFunctionWithName:stencil ? @"ds_resolve_stencil" : @"ds_resolve_depth"];
+        if (nm_v2_format_has_depth(target->_nmPixelFormat)) d.depthAttachmentPixelFormat = format;
+        if (nm_v2_format_has_stencil(target->_nmPixelFormat)) d.stencilAttachmentPixelFormat = format;
+        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
+    }
+    if (!pipeline) {
+        nm_v2_oslog_err("depth/stencil resolve: no pipeline for format %lu (stencil=%d): %s", (unsigned long)format, (int)stencil,
+                        error.localizedDescription.UTF8String ?: "?");
+        return nil;
+    }
+    NMV2_LOCK_RAW(state->_dsResolveLock) {
+        state->_dsResolveLibrary = library;
+        if (!state->_dsResolvePipelines) state->_dsResolvePipelines = [[NSMutableDictionary alloc] init];
+        state->_dsResolvePipelines[key] = pipeline;
+    }
+    return pipeline;
+}
+
+// Plane `plane` of level `level` of a 3D texture as a 2D target of its own; in a pass with `layers` layers with the planes
+// that follow it. Nil and `why` when there is none.
+static NMV2Texture *nm_v2_3d_plane_target(NMV2Texture *tex, NSUInteger level, NSUInteger plane, uint32_t layers, NSString **why) {
+    *why = @"the 3D texture has no such level";
+    const NSUInteger lw = std::max<NSUInteger>(tex->_desc.width >> level, 1u);
+    const NSUInteger lh = std::max<NSUInteger>(tex->_desc.height >> level, 1u);
+    const NSUInteger ld = std::max<NSUInteger>(tex->_desc.depth >> level, 1u);
+    uint64_t levelOffset = 0;
+    uint32_t pitch = (uint32_t)tex->_bytesPerRow;
+    if (tex->_hasMipLayout) {
+        const NSUInteger absLevel = tex->_baseMipLevel + level;
+        if (absLevel >= tex->_mipLayout.mip_levels) return nil;
+        levelOffset = tex->_mipLayout.level_offset[absLevel] - tex->_mipLayout.level_offset[tex->_baseMipLevel];
+        pitch = tex->_mipLayout.level_pitch[absLevel];
+    } else if (level > 0) {
+        return nil;
+    }
+    *why = @"the plane is behind the end of the 3D texture";
+    if (plane >= ld) return nil;
+    const uint64_t planeStride = [tex _sliceStrideForMipLevel:level pitch:pitch height:lh];
+    const uint64_t offset = levelOffset + (uint64_t)plane * planeStride;
+    if (offset >= tex->_res.size_bytes) return nil;
+    const uint64_t planes = layers ? std::min<uint64_t>(layers, ld - plane) : 1ULL;
+    const uint64_t bytes = std::min<uint64_t>(planeStride * planes, tex->_res.size_bytes - offset);
+    *why = @"the view of a plane of the 3D texture failed";
+    NmV2Device *dev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
+    NmV2ResourceInfo view{};
+    const uint16_t format = tex->_nmPixelFormat ? tex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
+    if (!dev || nm_v2_resource_create_view_with_layout(
+                    dev, tex->_res.token_id, tex->_res.token_generation, tex->_res.token_kind, tex->_res.token_flags,
+                    NM_RES_TEXTURE_VIEW, tex->_layout, offset, bytes, format, (uint32_t)lw, (uint32_t)lh, pitch, &view) != NM_V2_OK) {
+        return nil;
+    }
+    MTLTextureDescriptor *desc = [tex->_desc copy];
+    desc.textureType = MTLTextureType2D;
+    desc.width = lw;
+    desc.height = lh;
+    desc.depth = 1;
+    desc.mipmapLevelCount = 1;
+    desc.arrayLength = 1;
+    NMV2Texture *target = [[NMV2Texture alloc] init];
+    target->_device = tex->_device;
+    target->_backendBox = tex->_backendBox;
+    target->_parentTexture = tex;
+    target->_res = view;
+    target->_desc = desc;
+    target->_bytesPerRow = pitch;
+    target->_bytesPerImage = (NSUInteger)bytes;
+    target->_layerSizeBytes = (planes > 1u) ? (uint32_t)planeStride : 0u;
+    target->_nmPixelFormat = format;
+    target->_layout = tex->_layout;
+    target->_hwSampleCount = nm_v2_tex_hw_sample_count(tex);
+    memcpy(target->_swizzle, tex->_swizzle, sizeof(target->_swizzle));
+    return target;
+}
+
+// `format` and one layer of a multisample texture, for reading.
+static id<MTLTexture> nm_v2_ds_resolve_source(NMV2Texture *texture, MTLPixelFormat format, NSUInteger layer) {
+    if (format == texture->_desc.pixelFormat && nm_v2_total_slices_for_desc(texture->_desc) == 1u) return texture;
+    return [texture newTextureViewWithPixelFormat:format
+                                      textureType:MTLTextureType2DMultisample
+                                           levels:NSMakeRange(0, 1)
+                                           slices:NSMakeRange(layer, 1)];
+}
+
+static BOOL nm_v2_encode_ds_resolve(id<MTLCommandBuffer> commandBuffer, const NMV2SingleSampleResolveCopy &c, NSUInteger layers) {
+    const BOOL stencil = (c.aspectMask == 2u);
+    id<MTLDevice> device = c.dst->_device;
+    id<MTLRenderPipelineState> pipeline = nm_v2_ds_resolve_pipeline(device, c.dst, stencil);
+    if (!pipeline || (stencil && c.filter != 0u && !c.depth)) return NO;
+    MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
+    dsd.depthCompareFunction = MTLCompareFunctionAlways;
+    dsd.depthWriteEnabled = !stencil;
+    if (stencil) {
+        MTLStencilDescriptor *replace = [[MTLStencilDescriptor alloc] init];
+        replace.depthStencilPassOperation = MTLStencilOperationReplace;
+        dsd.frontFaceStencil = replace;
+        dsd.backFaceStencil = replace;
+    }
+    id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:dsd];
+    const uint16_t srcFormat = c.src->_nmPixelFormat;
+    MTLPixelFormat readFormat = c.src->_desc.pixelFormat;
+    if (stencil && srcFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) readFormat = (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
+    if (stencil && srcFormat == NM_FMT_DEPTH24_STENCIL8) readFormat = (MTLPixelFormat)262 /* MTLPixelFormatX24_Stencil8 */;
+    const BOOL hasDepth = nm_v2_format_has_depth(c.dst->_nmPixelFormat), hasStencil = nm_v2_format_has_stencil(c.dst->_nmPixelFormat);
+    for (NSUInteger layer = 0; layer < layers; ++layer) {
+        id<MTLTexture> source = nm_v2_ds_resolve_source(c.src, readFormat, layer);
+        id<MTLTexture> depth = (stencil && c.filter != 0u) ? nm_v2_ds_resolve_source(c.depth, c.depth->_desc.pixelFormat, layer) : nil;
+        if (!source || (stencil && c.filter != 0u && !depth)) return NO;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        // The aspect that is not resolved keeps what it has.
+        const MTLLoadAction load = (hasDepth && hasStencil) ? MTLLoadActionLoad : MTLLoadActionDontCare;
+        if (hasDepth) {
+            pass.depthAttachment.texture = c.dst;
+            pass.depthAttachment.slice = layer;
+            pass.depthAttachment.loadAction = load;
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+        }
+        if (hasStencil) {
+            pass.stencilAttachment.texture = c.dst;
+            pass.stencilAttachment.slice = layer;
+            pass.stencilAttachment.loadAction = load;
+            pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        }
+        id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) return NO;
+        const uint32_t filterAndSamples[2] = {c.filter, nm_v2_tex_hw_sample_count(c.src)};
+        encoder.label = @"NMV2 depth stencil resolve";
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setDepthStencilState:state];
+        [encoder setFragmentTexture:source atIndex:0];
+        if (depth) [encoder setFragmentTexture:depth atIndex:1];
+        [encoder setFragmentBytes:filterAndSamples length:sizeof(filterAndSamples) atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+    }
+    return YES;
+}
+
 static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     if (__builtin_expect(!tex->_descPodValid && tex->_desc != nil, 0)) {
         MTLTextureDescriptor *d = tex->_desc;
@@ -32597,20 +32796,23 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
-            const NSUInteger lw = (tex->_desc.width >> att.level) ? (tex->_desc.width >> att.level) : 1;
-            const NSUInteger lh = (tex->_desc.height >> att.level) ? (tex->_desc.height >> att.level) : 1;
-            const NSUInteger ld = (tex->_desc.depth >> att.level) ? (tex->_desc.depth >> att.level) : 1;
-            if (att.depthPlane >= ld) {
+            NSString *why = nil;
+            tex = nm_v2_3d_plane_target(tex, att.level, att.depthPlane, renderArrayLen, &why);
+            if (!tex) {
                 NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"3D color attachment depthPlane out of range");
+                    _error = nm_make_error(NM_V2_ERR_INVALID_ARG, [@"color attachment: " stringByAppendingString:why]);
                 }
                 return nil;
             }
         } else if (att.level > 0 || att.slice > 0) {
+            const NSUInteger slices = nm_v2_total_slices_for_desc(tex->_desc);
+            const NSUInteger viewSlices =
+                (renderArrayLen > 1u && att.slice < slices) ? std::min<NSUInteger>(renderArrayLen, slices - att.slice) : 1u;
             id<MTLTexture> subTex = [tex newTextureViewWithPixelFormat:tex.pixelFormat
-                                                           textureType:MTLTextureType2D
+                                                           textureType:(viewSlices > 1u ? MTLTextureType2DArray
+                                                                                        : MTLTextureType2D)
                                                                 levels:NSMakeRange(att.level, 1)
-                                                                slices:NSMakeRange(att.slice, 1)];
+                                                                slices:NSMakeRange(att.slice, viewSlices)];
             if (![subTex isKindOfClass:[NMV2Texture class]]) {
                 if (nm_v2_diag_sky_enabled()) {
                     nm_v2_diag_logf("SKY-DIAG rp.subTex NIL type=%lu fmt=%u %lux%lu lvl=%lu slc=%lu lay=%u",
@@ -32716,6 +32918,13 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                         return nil;
                     }
                     rtex = nil;
+                } else if (rtex->_desc.textureType == MTLTextureType3D && (att.resolveLevel > 0 || att.resolveDepthPlane > 0)) {
+                    NSString *why = nil;
+                    rtex = nm_v2_3d_plane_target(rtex, att.resolveLevel, att.resolveDepthPlane, renderArrayLen, &why);
+                    if (!rtex && strictResolveCheck) {
+                        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, [@"resolveTexture: " stringByAppendingString:why]); }
+                        return nil;
+                    }
                 } else if (att.resolveLevel > 0 || att.resolveSlice > 0) {
                     const NSUInteger viewSlices = (resolveCopyLayers > 1u) ? (NSUInteger)resolveCopyLayers : 1u;
                     const MTLTextureType viewType = (viewSlices > 1u) ? MTLTextureType2DArray : MTLTextureType2D;
@@ -32938,7 +33147,11 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         const BOOL dSingleLowered = (dApiSamples > 1u && dSamples == 1u);
         uint32_t dStore = 0;
         if (depthAtt.resolveTexture != nil) {
-            if (!dSingleLowered) {
+            // Real (non-lowered) MSAA depth resolve on gen8 with
+            // NM_A840_DSRESOLVE (default on): the MSAA depth texture stays the attachment,
+            // the resolve target rides the BEGIN_PASS trailing desc to sysmem/GMEM epilogues.
+            // What the blitter cannot do (see nm_v2_ds_resolve_pipeline) is a draw after the pass.
+            if (!dSingleLowered && !nm_v2_a840_dsresolve_enabled(nm_v2_device_chip_id(dtex->_device))) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                            @"MSAA depth resolveTexture is not yet supported");
@@ -33004,12 +33217,38 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                  stCheck.storeAction == MTLStoreActionMultisampleResolve);
             const BOOL dExactDims =
                 (drtex->_desc.width == dtex->_desc.width && drtex->_desc.height == dtex->_desc.height);
-            if (depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
+            const NSUInteger dFilter = depthAtt.depthResolveFilter;
+            BOOL dRealResolve = !dSingleLowered && dWantsResolve && dFilter == MTLMultisampleDepthResolveFilterSample0 &&
+                resolveCopyLayers == 1u &&
+                (dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT || dtex->_nmPixelFormat == NM_FMT_DEPTH16_UNORM);
+            if (!dSingleLowered && !dRealResolve && (dWantsResolve || dDeferredResolve) &&
+                !nm_v2_ds_resolve_pipeline(_device, drtex, NO)) {
+                NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MSAA depth resolve: no pipeline"); }
+                return nil;
+            }
+            if (dSingleLowered && depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
                 depthAtt.loadAction != MTLLoadActionLoad && dExactDims && stencilAllowsDirectSwap &&
                 (drtex->_layout == NM_LAYOUT_TILED_6_3 || drtex->_layout == NM_LAYOUT_UBWC_4)) {
                 dtex = drtex;
                 dStore = NM_STORE_ACTION_STORE;
                 depthDirectSwapped = YES;
+            } else if (dRealResolve) {
+                uint32_t rs = 0;
+                if (depthAtt.storeAction == MTLStoreActionUnknown ||
+                    !nm_v2_map_store_action(depthAtt.storeAction, &rs) ||
+                    (rs != NM_STORE_ACTION_MULTISAMPLE_RESOLVE &&
+                     rs != NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)) {
+                    NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported depth MultisampleResolve storeAction (deferred resolve is not supported)"); }
+                    return nil;
+                }
+                dStore = rs;
+                dsResolveAtt.token_id = drtex->_res.token_id;
+                dsResolveAtt.token_generation = drtex->_res.token_generation;
+                dsResolveAtt.token_kind = drtex->_res.token_kind;
+                dsResolveAtt.token_flags = drtex->_res.token_flags;
+                dsResolveAtt.load_action = NM_LOAD_ACTION_DONT_CARE;
+                dsResolveAtt.store_action = NM_STORE_ACTION_STORE;
+                hasDsResolve = YES;
             } else {
                 if (dWantsResolve || dDeferredResolve) {
                     dStore = NM_STORE_ACTION_STORE;
@@ -33020,7 +33259,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 if (ssResolveCount < 10u) {
                     ssResolveCopies[ssResolveCount++] = NMV2SingleSampleResolveCopy{
                         dtex, depthResolveTex, (uint32_t)dtex->_desc.width, (uint32_t)dtex->_desc.height,
-                        resolveCopyLayers, 8u, 1u, (dWantsResolve || dDeferredResolve)
+                        resolveCopyLayers, 8u, 1u, (dWantsResolve || dDeferredResolve), (uint8_t)(dSingleLowered ? 0u : dFilter), nil
                     };
                 }
             }
@@ -33141,7 +33380,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         const BOOL sSingleLowered = (sApiSamples > 1u && sSamples == 1u);
         uint32_t sStore = 0;
         if (stencilAtt.resolveTexture != nil) {
-            if (!sSingleLowered) {
+            if (!sSingleLowered && !nm_v2_a840_dsresolve_enabled(nm_v2_device_chip_id(stex->_device))) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                            @"MSAA stencil resolveTexture is not yet supported");
@@ -33198,7 +33437,20 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 const BOOL sDeferredResolve = (stencilAtt.storeAction == MTLStoreActionUnknown);
                 const BOOL sExactDims =
                     (srtex->_desc.width == stex->_desc.width && srtex->_desc.height == stex->_desc.height);
-                if (depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
+                uint8_t sFilter = 0u;
+                if (!sSingleLowered && (sWantsResolve || sDeferredResolve)) {
+                    if (!nm_v2_ds_resolve_pipeline(_device, srtex, YES)) {
+                        NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MSAA stencil resolve: no pipeline"); }
+                        return nil;
+                    }
+                    if (stencilAtt.stencilResolveFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample && depth0Tex) {
+                        sFilter = (uint8_t)depthAtt.depthResolveFilter;
+                        if (sFilter != 0u && rp.depth_stencil.store_action == NM_STORE_ACTION_DONT_CARE) {
+                            rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+                        }
+                    }
+                }
+                if (sSingleLowered && depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
                     stencilAtt.loadAction != MTLLoadActionLoad && sExactDims &&
                     (srtex->_layout == NM_LAYOUT_TILED_6_3 ||
                      (srtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 && srtex->_layout == NM_LAYOUT_UBWC_4))) {
@@ -33214,7 +33466,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                     if (ssResolveCount < 10u) {
                         ssResolveCopies[ssResolveCount++] = NMV2SingleSampleResolveCopy{
                             stex, stencilResolveTex, (uint32_t)stex->_desc.width, (uint32_t)stex->_desc.height,
-                            resolveCopyLayers, 9u, 2u, (sWantsResolve || sDeferredResolve)
+                            resolveCopyLayers, 9u, 2u, (sWantsResolve || sDeferredResolve), sFilter, depth0Tex
                         };
                     }
                 }
@@ -33357,13 +33609,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                 if (passTextureCount < 20u) passTextures[passTextureCount++] = stex;
             }
         } else {
-            // Stencil-only pass (depthAttachment == nil): accepts STENCIL8 (253) or DEPTH32_FLOAT_STENCIL8 (260).
-            if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
-                stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            // Stencil-only pass (depthAttachment == nil): STENCIL8 (253), DEPTH32_FLOAT_STENCIL8 (260) or the packed
+            // DEPTH24_STENCIL8 (255).
+            if (!nm_v2_format_has_stencil(stex->_nmPixelFormat)) {
                 NMV2_LOCK(self) {
-                    _error = nm_make_error(
-                        NM_V2_ERR_UNSUPPORTED,
-                        @"stencil-only attachment requires MTLPixelFormatStencil8 or MTLPixelFormatDepth32Float_Stencil8");
+                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                           @"stencil-only attachment requires a pixel format with stencil");
                 }
                 return nil;
             }
@@ -33395,8 +33646,10 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             rp.depth_stencil.token_generation = stex->_res.token_generation;
             rp.depth_stencil.token_kind = stex->_res.token_kind;
             rp.depth_stencil.token_flags = stex->_res.token_flags;
-            rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
-            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            // Not attached means untouched. A packed plane is stored whole, so its depth has to be loaded with it.
+            const BOOL keepsDepth = stex->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8 && sStore != NM_STORE_ACTION_DONT_CARE;
+            rp.depth_stencil.load_action = keepsDepth ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_DONT_CARE;
+            rp.depth_stencil.store_action = keepsDepth ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE;
             rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(1.0);
             stencil0Tex = stex;
             stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
@@ -33422,18 +33675,31 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             }
             return nil;
         }
+        // The stencil of a packed plane that is not attached: as for depth above.
+        const BOOL keepsStencil = depth0Tex->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8 &&
+                                  rp.depth_stencil.store_action != NM_STORE_ACTION_DONT_CARE;
+        const uint32_t sLoad = keepsStencil ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_DONT_CARE;
+        const uint32_t sStore = keepsStencil ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE;
         rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
-                           ((NM_LOAD_ACTION_DONT_CARE & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
-                           ((NM_STORE_ACTION_DONT_CARE & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+                           ((sLoad & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
+                           ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
     }
     if (depthUbwcSliceFlags != 0u) {
         rp.stencil_flags |= depthUbwcSliceFlags;
     }
 
-    if ((activeColorCount == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
+    // Without attachments the descriptor gives the size and the samples, and there is nothing to keep in tiles.
+    const BOOL noAttachments = (activeColorCount == 0 && rp.has_depth_stencil == 0);
+    if (noAttachments) {
+        const NSUInteger wanted = desc.defaultRasterSampleCount;
+        passSampleCount = (uint32_t)nm_v2_effective_sample_count(wanted, nm_v2_device_chip_id(_device));
+        rp.color_count = 0u;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    }
+    if (derivedWidth == 0 || derivedHeight == 0 || (noAttachments && ![_device supportsTextureSampleCount:passSampleCount])) {
         NMV2_LOCK(self) {
             _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                   @"render pass requires at least one color or depth attachment with non-zero size");
+                                   @"render pass requires an attachment, or renderTargetWidth and renderTargetHeight");
         }
         return nil;
     }
@@ -33544,6 +33810,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                     nm_v2_append_texture_accesses(passAccesses, resolveTextures[i], YES);
                 }
             }
+            if (hasDsResolve) nm_v2_append_texture_accesses(passAccesses, depthResolveTex, YES);
             if (depth0Tex) {
                 const BOOL writesDepth = (!depth0Tex->_iosurfaceShadowRoot) ||
                     (rp.depth_stencil.store_action != NM_STORE_ACTION_DONT_CARE) ||
@@ -33566,13 +33833,46 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
     }
 
-    const int32_t rc = (hasVisDesc || hasSepStencil)
+    const int32_t rc = hasDsResolve
+        ? nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
+              hasSepStencil ? &sepStencilAtt : nullptr, &dsResolveAtt, nullptr, renderArrayLen,
+              hasVisDesc ? &visDesc : nullptr)
+        : ((hasVisDesc || hasSepStencil)
         ? nm_v2_batch_begin_render_pass_mrt_full(
               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
               hasSepStencil ? &sepStencilAtt : nullptr, renderArrayLen,
               hasVisDesc ? &visDesc : nullptr)
         : nm_v2_batch_begin_render_pass_mrt_ex(
-              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen));
+    if (rc == NM_V2_OK && nm_v2_sample_positions_on(nm_v2_device_chip_id(_device)) && passApiSampleCount == rp.sample_count) {
+        MTLSamplePosition positions[16]{};
+        // Metal stops the program if the room given is neither none nor exactly the number that was set.
+        const NSUInteger count = [desc getSamplePositions:nil count:0];
+        if (count == rp.sample_count && count <= 8u) {
+            (void)[desc getSamplePositions:positions count:count];
+            uint64_t packed = 0u;
+            for (NSUInteger s = 0; s < count; ++s) {
+                const uint64_t x = (uint64_t)std::clamp(positions[s].x * 16.0f, 0.0f, 15.0f);
+                const uint64_t y = (uint64_t)std::clamp(positions[s].y * 16.0f, 0.0f, 15.0f);
+                packed |= (x | (y << 4u)) << (8u * s);
+            }
+            (void)nm_v2_batch_set_render_sample_positions(_batch, packed);
+        }
+    }
+    if (rc == NM_V2_OK && renderArrayLen > 1u) {
+        // The layers of a linear array are padded to whole pages, which the plan cannot see.
+        uint32_t colorStrides[8]{}, resolveStrides[8]{};
+        for (int i = 0; i < 8; ++i) {
+            if (colorTextures[i] && colorTextures[i]->_layout == NM_LAYOUT_LINEAR) {
+                colorStrides[i] = colorTextures[i]->_layerSizeBytes;
+            }
+            if (candidateResolveTextures[i] && candidateResolveTextures[i]->_layout == NM_LAYOUT_LINEAR) {
+                resolveStrides[i] = candidateResolveTextures[i]->_layerSizeBytes;
+            }
+        }
+        (void)nm_v2_batch_set_render_layer_strides(_batch, colorStrides, resolveStrides);
+    }
     if (rc != NM_V2_OK) {
         nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
                         rc, rp.render_width, rp.render_height, rp.color_count,
@@ -33886,6 +34186,13 @@ static inline BOOL nm_v2_gpu_copies_bytes(uint64_t offsetsAndLengths) {
     _cmdBuf->_hasGpuCommands = YES;
     _cmdBuf->_curBatchHasGpuBufferWrite = YES;
 }
+// The aspect of a Depth24Stencil8 texture a buffer copy asks for (NM_BUFFER_TEXTURE_COPY_*_ASPECT); 0: none or not one.
+static inline uint32_t nm_v2_d24s8_copy_aspect(MTLBlitOption options) {
+    if (options == MTLBlitOptionDepthFromDepthStencil) return NM_BUFFER_TEXTURE_COPY_DEPTH_ASPECT;
+    if (options == MTLBlitOptionStencilFromDepthStencil) return NM_BUFFER_TEXTURE_COPY_STENCIL_ASPECT;
+    return 0u;
+}
+
 static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
     if (outUnsupported) *outUnsupported = NO;
     if (![tex isKindOfClass:[NMV2Texture class]]) return tex;
@@ -35260,6 +35567,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
+    uint32_t aspect = 0u;  // NM_BUFFER_TEXTURE_COPY_*_ASPECT
     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
@@ -35276,6 +35584,16 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             }
             return;
         }
+    } else if (fmt == NM_FMT_DEPTH24_STENCIL8) {
+        // Without an option the packed words are copied whole; with one, 4 bytes of depth or 1 byte of stencil.
+        aspect = nm_v2_d24s8_copy_aspect(options);
+        if (options != MTLBlitOptionNone && aspect == 0u) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromBuffer:toTexture: unsupported MTLBlitOption for Depth24Stencil8");
+            }
+            return;
+        }
     } else if (options != MTLBlitOptionNone) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -35285,7 +35603,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     const uint32_t bw = nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
-    const uint32_t bpp = nm_v2_block_size_bytes(fmt);
+    const uint32_t bpp = (aspect == NM_BUFFER_TEXTURE_COPY_STENCIL_ASPECT) ? 1u : nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture: unsupported pixelFormat");
@@ -35497,6 +35815,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                                 (unsigned long)d->_desc.textureType, (unsigned long)d->_baseMipLevel,
                                 (int)d->_hasMipLayout, (unsigned)d->_layerSizeBytes);
             }
+            if (aspect != 0u) (void)nm_v2_batch_set_next_copy_flags(_cmdBuf->_batch, aspect);
             const int32_t rc = nm_v2_batch_blit_copy_buffer_to_texture(
                 _cmdBuf->_batch,
                 s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
@@ -35788,6 +36107,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             const uint64_t zStageOff = stageOff + (uint64_t)z * stageSliceBytes;
             const uint64_t zTexOff = mipOff + (uint64_t)(destinationOrigin.z + z) * texSliceStride;
+            if (aspect != 0u) (void)nm_v2_batch_set_next_copy_flags(_cmdBuf->_batch, aspect);
             const int32_t rc = nm_v2_batch_blit_copy_buffer_to_texture(
                 _cmdBuf->_batch,
                 stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
@@ -35861,6 +36181,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                     }
                 }
             }
+            if (aspect != 0u) (void)nm_v2_batch_set_next_copy_flags(_cmdBuf->_batch, aspect);
             const int32_t rc = nm_v2_batch_blit_copy_buffer_to_texture(
                 _cmdBuf->_batch,
                 stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
@@ -35951,6 +36272,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
         const uint64_t zStageOff = (uint64_t)z * stageSliceBytes;
         const uint64_t zTexOff = mipOff + (uint64_t)(destinationOrigin.z + z) * texSliceStride;
+        if (aspect != 0u) (void)nm_v2_batch_set_next_copy_flags(_cmdBuf->_batch, aspect);
         const int32_t rc = nm_v2_batch_blit_copy_buffer_to_texture(
             _cmdBuf->_batch,
             stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
@@ -36050,6 +36372,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         return;
     }
+    uint32_t aspect = 0u;  // NM_BUFFER_TEXTURE_COPY_*_ASPECT
     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
             NMV2_LOCK(_cmdBuf) {
@@ -36066,6 +36389,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             }
             return;
         }
+    } else if (fmt == NM_FMT_DEPTH24_STENCIL8) {
+        // Without an option the packed words are copied whole; with one, 4 bytes of depth or 1 byte of stencil.
+        aspect = nm_v2_d24s8_copy_aspect(options);
+        if (options != MTLBlitOptionNone && aspect == 0u) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toBuffer: unsupported MTLBlitOption for Depth24Stencil8");
+            }
+            return;
+        }
     } else if (options != MTLBlitOptionNone) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -36075,7 +36408,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     const uint32_t bw = nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
-    const uint32_t bpp = nm_v2_block_size_bytes(fmt);
+    const uint32_t bpp = (aspect == NM_BUFFER_TEXTURE_COPY_STENCIL_ASPECT) ? 1u : nm_v2_block_size_bytes(fmt);
     if (bpp == 0) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer: unsupported pixelFormat");
@@ -36276,6 +36609,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             const uint64_t zDstOff = (uint64_t)destinationOffset + (uint64_t)z * effBpi;
             const uint64_t zTexOff = mipOff + (uint64_t)(sourceOrigin.z + z) * texSliceStride;
+            if (aspect != 0u) (void)nm_v2_batch_set_next_copy_flags(_cmdBuf->_batch, aspect);
             const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
                 _cmdBuf->_batch,
                 s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
@@ -36374,6 +36708,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
             const uint64_t zTexOff = mipOff + (uint64_t)(sourceOrigin.z + z) * texSliceStride;
             const uint64_t zStageOff = (uint64_t)z * stageSliceBytes;
+            if (aspect != 0u) (void)nm_v2_batch_set_next_copy_flags(_cmdBuf->_batch, aspect);
             const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
                 _cmdBuf->_batch,
                 s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
@@ -36580,6 +36915,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
         const uint64_t zTexOff = mipOff + (uint64_t)(sourceOrigin.z + z) * texSliceStride;
         const uint64_t zStageOff = (uint64_t)z * stageSliceBytes;
+        if (aspect != 0u) (void)nm_v2_batch_set_next_copy_flags(_cmdBuf->_batch, aspect);
         const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
             _cmdBuf->_batch,
             s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
@@ -42065,7 +42401,7 @@ regularIndexed:
             if (!c.active || !c.src || !c.dst || c.width == 0u || c.height == 0u) continue;
             BOOL dup = NO;
             for (uint32_t j = 0u; j < activeCount; ++j) {
-                if (copies[j].src == c.src && copies[j].dst == c.dst) {
+                if (copies[j].src == c.src && copies[j].dst == c.dst && nm_v2_tex_hw_sample_count(c.src) == 1u) {
                     copies[j].aspectMask |= c.aspectMask;
                     dup = YES;
                     break;
@@ -42084,6 +42420,16 @@ regularIndexed:
                 const NSUInteger maxSlices = (srcSlices < dstSlices) ? srcSlices : dstSlices;
                 const NSUInteger layerCount =
                     (c.layers < maxSlices) ? (NSUInteger)c.layers : (maxSlices ? maxSlices : 1u);
+                if (nm_v2_tex_hw_sample_count(c.src) > 1u) {
+                    if (blit) {
+                        [blit endEncoding];
+                        blit = nil;
+                    }
+                    if (!nm_v2_encode_ds_resolve(_cmdBuf, c, layerCount)) {
+                        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"multisample depth or stencil resolve failed"];
+                    }
+                    continue;
+                }
                 const BOOL singlePlaneD32S8 =
                     (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
                      c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
@@ -43130,7 +43476,15 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (BOOL)isHeadless { return NO; }
 - (BOOL)isRemovable { return NO; }
 - (BOOL)hasUnifiedMemory { return YES; }
-- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+// Depth24Stencil8 (MTLPixelFormatDepth24Unorm_Stencil8): gen8 only, with NM_A840_D24S8=1. The A840's
+// Turnip props carry has_z24uint_s8uint (a7xx_base, freedreno_devices.py:809 inherited at :1596-1604),
+// so the tu_image.cc:405-426 sampling caveat does not apply: stencil-aspect sampling through
+// FMT6_Z24_UINT_S8_UINT (NM_FMT_X24S8_UINT views) is UBWC-compatible and MSAA is allowed. The format
+// itself stays on the packed TILED_6_3 plane in this batch (no UBWC depth for D24S8).
+- (BOOL)isDepth24Stencil8PixelFormatSupported {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return nm_v2_a840_d24s8_enabled(st ? st->_devInfo.chip_id : 0u);
+}
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
                              pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount {
@@ -43239,6 +43593,9 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
         positions[1] = MTLSamplePositionMake(0.875f, 0.375f);
         positions[2] = MTLSamplePositionMake(0.125f, 0.625f);
         positions[3] = MTLSamplePositionMake(0.625f, 0.875f);
+    } else if (count == 8) {
+        static const uint8_t standard[8][2] = {{9, 5}, {7, 11}, {13, 9}, {5, 3}, {3, 13}, {1, 7}, {11, 15}, {15, 1}};
+        for (int i = 0; i < 8; ++i) positions[i] = MTLSamplePositionMake(standard[i][0] / 16.0f, standard[i][1] / 16.0f);
     } else {
         for (NSUInteger i = 0; i < count; ++i) {
             positions[i] = MTLSamplePositionMake(0.5f, 0.5f);
@@ -43470,7 +43827,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (BOOL)supportsSparseHeaps { return NO; }
 - (BOOL)supportsPlacementSparse { return NO; }
 - (BOOL)supportsRasterOrderGroups { return NO; }
-- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)areProgrammableSamplePositionsSupported { return nm_v2_sample_positions_on(nm_v2_device_chip_id(self)); }
 - (BOOL)supportsVariableRateRasterization { return NO; }
 - (BOOL)areWritableHeapsEnabled { return NO; }
 - (BOOL)areGPUAssertionsEnabled { return NO; }
@@ -50532,6 +50889,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(reqSampleCount, nm_v2_state_chip_id(st));
+    // The samples that the pipeline leaves alone. sampleMask is not in Metal's headers, but every render pipeline descriptor
+    // has it (all ones by default) and WebKit hands WebGPU's multisample.mask over in it.
+    uint32_t maskedSamples = 0u;
+    if ([descriptor respondsToSelector:sel_registerName("sampleMask")]) {
+        const uint32_t all = (1u << reqSampleCount) - 1u;
+        maskedSamples = all & ~(uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, sel_registerName("sampleMask"));
+        if (sampleCount != reqSampleCount) maskedSamples = maskedSamples == all ? (1u << sampleCount) - 1u : 0u;
+    }
     BOOL logicOpEnabled = NO;
     uint32_t logicOpCode = 3u; // Default COPY if logicOperation getter is unavailable
     {
@@ -50556,7 +50921,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
         (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
-        (openGLModeEnabled ? (1ULL << 39) : 0ULL);
+        (openGLModeEnabled ? (1ULL << 39) : 0ULL) |
+        ((uint64_t)xr10Mask << 40) |   // the same state as a half-float pipeline, but it may meet a 10-bit target
+        ((uint64_t)maskedSamples << 48);
     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,
@@ -50732,6 +51099,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (descriptor.isAlphaToOneEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_ONE;
     if (!descriptor.isRasterizationEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_RASTER_DISCARD;
     ext2.reserved0 = fsFn->_fsOutputConstMask;
+    ext2.masked_samples = maskedSamples;
 
     // A-P0.2 / B2-P0.3: Ensure VS & FS device-level PVT_MEM scratch BOs when shaders spill.
     NMV2TransientBO *vsPvtBO = nil;
@@ -51896,10 +52264,15 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supports3DBCTextures { return NO; }
 - (BOOL)supportsBinaryLibraries { return NO; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
-// Render passes refuse depth/stencil resolveTexture.
-- (BOOL)supportsMSAADepthResolve { return NO; }
-- (BOOL)supportsMSAADepthResolveFilter { return NO; }
-- (BOOL)supportsMSAAStencilResolve { return NO; }
+// real-MSAA depth resolve on gen8 (NM_A840_DSRESOLVE, default on):
+// sysmem A2D + GMEM sample-0 store in epilogues. What those cannot do, the minimum and maximum of depth and every resolve of
+// stencil, is a draw after the pass (nm_v2_ds_resolve_pipeline) with the same switch.
+- (BOOL)supportsMSAADepthResolve {
+    return nm_v2_a840_dsresolve_enabled(nm_v2_device_chip_id(self));
+}
+- (BOOL)supportsMSAADepthResolveFilter { return self.supportsMSAADepthResolve; }
+- (BOOL)supportsMSAAStencilResolve { return self.supportsMSAADepthResolve; }
+// The filter for "the sample that the depth filter chose" is there too, but has not run on a GPU yet: mtltest msaa.stencil_resolve_filter.
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
 - (BOOL)supportsGPUStatistics { return NO; }
 - (BOOL)supportsPerformanceStateAssertion { return NO; }
