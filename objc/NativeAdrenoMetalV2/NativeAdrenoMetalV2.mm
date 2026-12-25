@@ -4777,11 +4777,11 @@ struct NMV2AirInFlightCompile {
     NmV2ResourceInfo _tier2SmpHeap;
     uint32_t _tier2TexNextSlot;
     uint32_t _tier2SmpNextSlot;
-    std::vector<uint32_t> _tier2TexFreeSlots;
+    std::vector<uint32_t> _tier2TexFreeSlots[17]; // First slots of free runs, by the length of the run (_tier2SlotCount)
     std::vector<uint32_t> _tier2SmpFreeSlots;
     // Fence-quarantined freed Tier-2 descriptor slots: never zeroed or recycled while prior GPU
     // submissions referencing their gpuResourceID may still be executing.
-    std::deque<std::pair<uint64_t, uint32_t>> _tier2TexRetireQueue;
+    std::deque<std::pair<uint64_t, uint32_t>> _tier2TexRetireQueue; // Fence; slot | count << 16
     std::deque<std::pair<uint64_t, uint32_t>> _tier2SmpRetireQueue;
     NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: guards O(1) compiler lifecycle only (never held across nm_air_compile)
     os_unfair_lock _bufVaMapLock;
@@ -4803,8 +4803,8 @@ struct NMV2AirInFlightCompile {
 #endif
 - (void)_dispatchCompletion:(dispatch_block_t)block;
 - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(uint32_t)perItem perWave:(BOOL)perWave;
-- (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords;
-- (void)_freeTier2TexSlot:(uint32_t)slot;
+- (uint32_t)_allocTier2TexSlotsWithDwords:(const uint32_t *)dwords count:(uint32_t)count;
+- (void)_freeTier2TexSlots:(uint32_t)slot count:(uint32_t)count;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
 - (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot;
@@ -5068,6 +5068,12 @@ static inline void nm_v2_pool_reinit_clean_lines(const void *ptr, uint64_t len) 
 static bool nm_v2_name_iosurfaces_on(void) {
     static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_IOSURFACE_NAMES", "nm-iosurface-names=0");
     return on && nm_chip_is_gen8(nm_v2_desc_chip());   // the gen7 kernels have not been tested with the names
+}
+
+// Shaders write to the level of a texture they name. Off, they write to level 0 whatever they name.
+static bool nm_v2_texture_levels_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_TEXTURE_LEVELS", "nm-texture-levels=0");
+    return on && nm_chip_is_gen8(nm_v2_desc_chip());  // gen7 has tables of its own (NM_AIR_BIND_TEX_MIP_TABLE)
 }
 
 // Around questions for the addresses of a surface. A surface is mapped into the process as long as it is referenced, so
@@ -11542,36 +11548,24 @@ nmv2_ios_root_unlocked:
     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
-    BOOL texZeroed = NO;
-    uint32_t nullTex[16]{};
-    if (!_tier2TexRetireQueue.empty()) {
-        (void)nm_a740_pack_null_texture_descriptor(nullTex);
-    }
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
         _tier2TexRetireQueue.pop_front();
-        if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
-            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
-            texZeroed = YES;
-            _tier2TexFreeSlots.push_back(s);
-        }
+        [self _recycleTier2TexSlotsLocked:s & 0xffffu count:s >> 16];
     }
-    if (texZeroed) {
-        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
-                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
-    }
+    const bool safe = nm_v2_bindless_safe_on();
     BOOL smpZeroed = NO;
     uint32_t nullSmp[16]{};
-    if (!_tier2SmpRetireQueue.empty()) {
-        const NmA740SamplerDescParams nullSmpParams{};
-        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
-    }
+    if (safe && !_tier2SmpRetireQueue.empty()) nm_v2_t1_null_smp_desc(nullSmp);
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
         _tier2SmpRetireQueue.pop_front();
         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
             memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
-            smpZeroed = YES;
+            if (safe) {
+                nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
+                smpZeroed = YES;
+            }
             _tier2SmpFreeSlots.push_back(s);
         }
     }
@@ -11580,44 +11574,58 @@ nmv2_ios_root_unlocked:
                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
     }
 }
-- (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
+// `count` slots in a row, 64 bytes of `dwords` for each. Returns the first one, 0 if the heap is full.
+- (uint32_t)_allocTier2TexSlotsWithDwords:(const uint32_t *)dwords count:(uint32_t)count {
     static constexpr uint32_t kTier2MaxTexSlots = 65536u;
-    if (!dwords) return 0u;
+    if (!dwords || count == 0u || count >= std::size(_tier2TexFreeSlots)) return 0u;
     uint32_t slot = 0u;
     NMV2_LOCK_RAW(_tier2HeapLock) {
         if (![self _ensureTier2HeapsLocked]) return 0u;
-        if (_tier2TexFreeSlots.empty() && !_tier2TexRetireQueue.empty()) {
+        std::vector<uint32_t> &freeSlots = _tier2TexFreeSlots[count];
+        if (freeSlots.empty() && !_tier2TexRetireQueue.empty()) {
             [self _drainRetiredTier2SlotsLocked];
         }
-        if (!_tier2TexFreeSlots.empty()) {
-            slot = _tier2TexFreeSlots.back();
-            _tier2TexFreeSlots.pop_back();
-        } else if (_tier2TexNextSlot < kTier2MaxTexSlots) {
-            slot = _tier2TexNextSlot++;
+        if (!freeSlots.empty()) {
+            slot = freeSlots.back();
+            freeSlots.pop_back();
+        } else if (_tier2TexNextSlot + count <= kTier2MaxTexSlots) {
+            slot = _tier2TexNextSlot;
+            _tier2TexNextSlot += count;
         } else {
             return 0u;
         }
-        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
+        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, (size_t)count * 64u);
         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
     }
     return slot;
 }
-- (void)_freeTier2TexSlot:(uint32_t)slot {
+// Empties slots that the GPU no longer reads and makes them free.
+- (void)_recycleTier2TexSlotsLocked:(uint32_t)slot count:(uint32_t)count {
+    if (_tier2TexHeap.token_id == 0 || !_tier2TexHeap.cpu_ptr) return;
+    uint32_t nullTex[16] = {};
+    const bool safe = nm_v2_bindless_safe_on();
+    if (safe) nm_v2_t1_null_tex_desc(nullTex);
+    for (uint32_t s = slot; s < slot + count; ++s) {
+        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+    }
+    if (safe) {
+        nm_v2_t1::gBsSlotResets.fetch_add(count, std::memory_order_relaxed);
+        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    }
+    _tier2TexFreeSlots[count].push_back(slot);
+}
+- (void)_freeTier2TexSlots:(uint32_t)slot count:(uint32_t)count {
     if (slot == 0u || slot >= 65536u) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     const BOOL hasFence = (_dev && nm_v2_device_fence_state(_dev, &submitted, &completed) == NM_V2_OK);
     NMV2_LOCK_RAW(_tier2HeapLock) {
         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr) {
             if (hasFence && submitted > completed) {
-                _tier2TexRetireQueue.push_back({submitted, slot});
+                _tier2TexRetireQueue.push_back({submitted, slot | count << 16});
             } else {
-                uint32_t nullTex[16]{};
-                (void)nm_a740_pack_null_texture_descriptor(nullTex);
-                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
-                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
-                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
-                _tier2TexFreeSlots.push_back(slot);
+                [self _recycleTier2TexSlotsLocked:slot count:count];
             }
         }
     }
@@ -12664,6 +12672,11 @@ static void nm_v2_register_spi_protocols(void);
 
 @class NMV2YCbCrPicture;
 
+// Address and size of the metadata that Apple's GPUs compress a resource with: nothing here.
+struct NMV2CompressionMetadata {
+    uint64_t address, size;
+};
+
 @interface NMV2Texture : NMV2Object <MTLTexture> {
 @public
     __weak id<MTLDevice> _device;
@@ -12984,9 +12997,22 @@ struct NMV2FlatStitchNode {
 // Pipeline / function reflection objects (MTLRenderPipelineReflection, MTLComputePipelineReflection,
 // -[MTLFunction reflectionWithOptions:]). They are filled from the function's AIR argument metadata
 // (nm_air_metallib_inspect_reflection), which every vertex / fragment / kernel function carries.
-// -[NMV2Function arguments] / -returnType keep using the metallib's AIRR reflection (stitchable and
-// CoreImage CIKernel functions, see nm_v2_parse_airr_function_reflection), which CoreImage reads.
+// -[NMV2Function arguments] / -returnType are those of a visible function, from the metallib's own
+// reflection (nm_air_metallib_inspect_visible_function): CoreImage and RealityKit read them.
+//
+// Programs know these objects by the private classes behind Metal's (MTLBindingInternal, MTLStructTypeInternal ...) and ask
+// more of them than the headers say. What is answered here is what those classes answer on macOS 27.3 for the same shader.
 @class NMV2StructType, NMV2ArrayType, NMV2PointerType, NMV2TextureReferenceType;
+
+// A type that has nothing but its number: scalars, vectors, matrices.
+@interface NMV2ValueType : MTLType {
+@public
+    MTLDataType _dataType;
+}
+@end
+@implementation NMV2ValueType
+- (MTLDataType)dataType { return _dataType; }
+@end
 
 @interface NMV2TextureReferenceType : MTLTextureReferenceType {
 @public
@@ -13013,8 +13039,10 @@ struct NMV2FlatStitchNode {
     BOOL _elementIsArgumentBuffer;
     BOOL _isConstantBuffer;
     NMV2StructType *_elementStructType;
+    __weak NMV2StructType *_enclosingStructType;  // instead of _elementStructType when the pointer is a part of that struct
     NMV2ArrayType *_elementArrayType;
 }
+- (MTLStructType *)elementStructType;
 @end
 @implementation NMV2PointerType
 - (MTLDataType)dataType { return MTLDataTypePointer; }
@@ -13024,13 +13052,12 @@ struct NMV2FlatStitchNode {
 - (NSUInteger)dataSize { return _dataSize; }
 - (BOOL)elementIsArgumentBuffer { return _elementIsArgumentBuffer; }
 - (BOOL)isConstantBuffer { return _isConstantBuffer; }
-- (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
+- (MTLStructType *)elementStructType { return (MTLStructType *)(_elementStructType ?: _enclosingStructType); }
 - (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
-- (MTLType *)elementTypeDescription {
-    if (_elementStructType) return (MTLType *)_elementStructType;
-    if (_elementArrayType) return (MTLType *)_elementArrayType;
-    return nil;
-}
+- (MTLStructType *)structType { return self.elementStructType; }
+- (MTLType *)elementTypeDescription { return (MTLType *)self.elementStructType ?: (MTLType *)_elementArrayType; }
+- (BOOL)elementIsIndirectArgumentBuffer { return _elementIsArgumentBuffer; }
+
 @end
 
 @interface NMV2ArrayType : MTLArrayType {
@@ -13040,6 +13067,7 @@ struct NMV2FlatStitchNode {
     NSUInteger _stride;
     NSUInteger _argumentIndexStride;
     NMV2StructType *_elementStructType;
+    __weak NMV2StructType *_enclosingStructType;  // as of NMV2PointerType
     NMV2ArrayType *_elementArrayType;
     NMV2PointerType *_elementPointerType;
     NMV2TextureReferenceType *_elementTextureReferenceType;
@@ -13051,19 +13079,20 @@ struct NMV2FlatStitchNode {
 - (NSUInteger)arrayLength { return _arrayLength; }
 - (NSUInteger)stride { return _stride; }
 - (NSUInteger)argumentIndexStride { return _argumentIndexStride; }
-- (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
+- (MTLStructType *)elementStructType { return (MTLStructType *)(_elementStructType ?: _enclosingStructType); }
 - (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
 - (MTLPointerType *)elementPointerType { return (MTLPointerType *)_elementPointerType; }
 - (MTLTextureReferenceType *)elementTextureReferenceType {
     return (MTLTextureReferenceType *)_elementTextureReferenceType;
 }
 - (MTLType *)elementTypeDescription {
-    if (_elementStructType) return (MTLType *)_elementStructType;
+    if (MTLStructType *st = self.elementStructType) return (MTLType *)st;
     if (_elementArrayType) return (MTLType *)_elementArrayType;
-    if (_elementPointerType) return (MTLType *)_elementPointerType;
-    if (_elementTextureReferenceType) return (MTLType *)_elementTextureReferenceType;
-    return nil;
+    return (MTLType *)_elementPointerType ?: (MTLType *)_elementTextureReferenceType;
 }
+- (NSUInteger)indirectArgumentIndexStride { return _argumentIndexStride; }
+- (MTLDataType)pixelFormat { return MTLDataTypeNone; }
+- (MTLDataType)aluType { return MTLDataTypeNone; }
 @end
 
 @interface NMV2StructMember : MTLStructMember {
@@ -13087,11 +13116,21 @@ struct NMV2FlatStitchNode {
 - (MTLArrayType *)arrayType { return (MTLArrayType *)_arrayType; }
 - (MTLPointerType *)pointerType { return (MTLPointerType *)_pointerType; }
 - (MTLTextureReferenceType *)textureReferenceType { return (MTLTextureReferenceType *)_textureReferenceType; }
+- (MTLType *)dataTypeDescription {
+    if (_structType) return (MTLType *)_structType;
+    if (_arrayType) return (MTLType *)_arrayType;
+    return (MTLType *)_pointerType ?: (MTLType *)_textureReferenceType;
+}
+- (NSUInteger)indirectArgumentIndex { return _argumentIndex; }
+- (id)tensorReferenceType { return nil; }
+- (MTLDataType)pixelFormat { return MTLDataTypeNone; }
+- (MTLDataType)aluType { return MTLDataTypeNone; }
 @end
 
 @interface NMV2StructType : MTLStructType {
 @public
     NSArray<NMV2StructMember *> *_members;
+    NSString *_typeName;
     BOOL _isIndirectArgumentBuffer;
 }
 - (BOOL)isIndirectArgumentBuffer;
@@ -13136,6 +13175,7 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 }
 @implementation NMV2StructType
 - (MTLDataType)dataType { return MTLDataTypeStruct; }
+- (NSString *)typeName { return _typeName; }
 - (NSArray<MTLStructMember *> *)members { return _members ?: @[]; }
 - (BOOL)isIndirectArgumentBuffer {
     if (_isIndirectArgumentBuffer) return YES;
@@ -13197,12 +13237,28 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 - (MTLStructType *)bufferStructType { return (MTLStructType *)_bufferStructType; }
 - (MTLPointerType *)bufferPointerType { return (MTLPointerType *)_bufferPointerType; }
 - (MTLType *)dataTypeDescription {
+    if (_typeDescription) return _typeDescription;
     if (_bufferPointerType) return (MTLType *)_bufferPointerType;
     if (_bufferStructType) return (MTLType *)_bufferStructType;
     return nil;
 }
 - (NSUInteger)threadgroupMemoryAlignment { return _threadgroupMemoryAlignment; }
 - (NSUInteger)threadgroupMemoryDataSize { return _threadgroupMemoryDataSize; }
+- (MTLDataType)threadgroupMemoryDataType { return _threadgroupMemoryDataType; }
+- (MTLStructType *)threadgroupMemoryStructType { return (MTLStructType *)_threadgroupMemoryStructType; }
+- (MTLStructType *)structType { return (MTLStructType *)_bufferStructType; }
+- (MTLDataType)bufferPixelFormat { return MTLDataTypeNone; }
+- (MTLDataType)bufferALUType { return MTLDataTypeNone; }
+// The buffers that Metal adds to a pipeline for its vertex descriptor ("vertexBuffer.0"): none here, attributes are fetched.
+- (BOOL)isVertexDescriptorBuffer { return NO; }
+// Built-in values and imageblocks are not reflected.
+- (NSUInteger)builtInType { return 0; }
+- (MTLDataType)builtInDataType { return MTLDataTypeNone; }
+- (NSUInteger)imageBlockKind { return 0; }
+- (NSUInteger)imageBlockDataSize { return 0; }
+- (MTLStructType *)imageBlockMasterStructMembers { return nil; }
+- (BOOL)aliasImplicitImageBlock { return NO; }
+- (NSUInteger)aliasImplicitImageBlockRenderTarget { return 0; }
 - (MTLTextureType)textureType { return _textureType; }
 - (MTLDataType)textureDataType { return _textureDataType; }
 - (BOOL)isDepthTexture { return _isDepthTexture; }
@@ -13277,6 +13333,9 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 - (NSData *)fragmentPluginReturnData { return _fragmentPluginReturnData; }
 - (NSData *)vertexPluginReturnData { return _vertexPluginReturnData; }
 - (uint64_t)usageFlags { return 0ULL; }
+- (NSArray *)vertexBuiltInArguments { return nil; }
+- (NSArray *)constantSamplerDescriptors { return nil; }
+- (NSArray *)constantSamplerUniqueIdentifiers { return nil; }
 @end
 
 @interface NMV2ComputePipelineReflection : MTLComputePipelineReflection {
@@ -13289,19 +13348,31 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 - (NSArray *)arguments { return _arguments ?: @[]; }
 - (NSArray *)bindings { return _arguments ?: @[]; }
 - (NSData *)pluginReturnData { return _pluginReturnData; }
+- (NSArray *)builtInArguments { return nil; }
+- (NSDictionary *)performanceStatistics { return @{}; }
+- (uint64_t)usageFlags { return 0ULL; }
+- (NSArray *)constantSamplerDescriptors { return nil; }
+- (NSArray *)constantSamplerUniqueIdentifiers { return nil; }
 @end
 
 @interface NMV2FunctionReflection : MTLFunctionReflection {
 @public
     NSArray<NMV2Argument *> *_bindings;
+    id _returnType; // Of a visible function
 }
 @end
 @implementation NMV2FunctionReflection
 - (NSArray *)bindings { return _bindings ?: @[]; }
 - (NSArray *)arguments { return _bindings ?: @[]; }
 - (NSArray *)builtInArguments { return @[]; }
-- (id)returnType { return nil; }
+- (id)returnType { return _returnType; }
 - (NSString *)userAnnotation { return nil; }
+- (NSArray *)attributes { return nil; }
+- (NSArray *)tags { return nil; }
+- (NSData *)pluginReturnData { return nil; }
+- (NSUInteger)primitiveKind { return 0; }
+// nil, unlike an empty array, says that it is not known which visible functions the function mentions.
+- (NSArray *)visibleFunctionReferences { return nil; }
 @end
 
 static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
@@ -16410,6 +16481,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 @implementation NMV2Buffer
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBuffer"; }
 - (id<MTLDevice>)device { return _device; }
+- (NMV2CompressionMetadata)compressionMetadata { return {}; }
 - (NSUInteger)length { return _length; }
 - (void *)contents {
     if ([self storageMode] == MTLStorageModePrivate) return nullptr;
@@ -17885,6 +17957,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (NSInteger)compressionFeedback { return 0; }
 - (NSUInteger)compressionFootprint { return 0; }
+- (NMV2CompressionMetadata)compressionMetadata { return {}; }
 - (NSUInteger)rotation { return _rotation; }
 - (NSUInteger)numFaces {
     return (_desc && (_desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray))
@@ -17917,26 +17990,46 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     nm_v2_t1::gBsHandleIds.fetch_add(1u, std::memory_order_relaxed);
     return [self gpuResourceID]._impl;
 }
+// How many slots of the heap this texture takes: more than one if shaders may write to it in a way that needs a descriptor of
+// its own, for a level above 0 or a face of a cube.
+- (uint32_t)_tier2SlotCount {
+    const BOOL cube = _desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray;
+    if ((_desc.mipmapLevelCount <= 1u && !cube) || !nm_v2_texture_levels_on() ||
+        (_desc.usage != MTLTextureUsageUnknown && (_desc.usage & MTLTextureUsageShaderWrite) == 0)) {
+        return 1u;
+    }
+    return 1u + (uint32_t)std::clamp<NSUInteger>(_desc.mipmapLevelCount, 1u, 15u);
+}
 - (MTLResourceID)gpuResourceID {
+    if (_ycbcr) {
+        NMV2Texture *read = nm_v2_read_texture(self, nil);
+        if (read != self) return [read gpuResourceID];
+    }
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
     if (slot == 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
-        uint32_t dwords[16];
+        // The texture as shaders read it, then every level alone as they write it (NM_AIR_FLAG_TEXTURE_LEVELS).
+        uint32_t dwords[17 * 16];
+        const uint32_t count = [self _tier2SlotCount];
         if (st && [self _packA740Descriptor:dwords]) {
-            const uint32_t newSlot = [st _allocTier2TexSlotWithDwords:dwords];
+            for (uint32_t i = 1; i < count; ++i) {
+                if (![self _packA740Descriptor:dwords + 16u * i writable:YES level:i - 1u]) memset(dwords + 16u * i, 0, 64u);
+            }
+            const uint32_t newSlot = [st _allocTier2TexSlotsWithDwords:dwords count:count];
             if (newSlot != 0u) {
                 uint32_t expected = 0u;
                 if (__atomic_compare_exchange_n(&_tier2TexSlot, &expected, newSlot, false,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     slot = newSlot;
                 } else {
-                    [st _freeTier2TexSlot:newSlot];
+                    [st _freeTier2TexSlots:newSlot count:count];
                     slot = expected;
                 }
             }
         }
     }
-    if (slot != 0u) return MTLResourceID{(uint64_t)slot};
+    // The high word tells shaders how many slots for single levels are theirs (NM_AIR_FLAG_TEXTURE_LEVELS).
+    if (slot != 0u) return MTLResourceID{(uint64_t)slot | (uint64_t)([self _tier2SlotCount] - 1u) << 32};
     uint64_t fallbackTok = 0ULL;
     NMV2_LOCK_RAW(_purgeLock) {
         fallbackTok = _backingPurged ? 0ULL : _res.token_id;
@@ -18058,7 +18151,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     }
     if (oldSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (st) [st _freeTier2TexSlot:oldSlot];
+        if (st) [st _freeTier2TexSlots:oldSlot count:[self _tier2SlotCount]];
     }
     if (toDestroy.token_id != 0 && dev) {
         nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
@@ -18103,7 +18196,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         }
         if (st) {
             if (untrack) [st _untrackVolatileResource:self expectedGen:newGen];
-            if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot];
+            if (oldSlot != 0u) [st _freeTier2TexSlots:oldSlot count:[self _tier2SlotCount]];
         }
         if (toDestroy.token_id != 0) {
             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -20251,7 +20344,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     NM_CPUPROF_SCOPE(kNmProfDeallocTex);
     if (_tier2TexSlot != 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
-        if (st) [st _freeTier2TexSlot:_tier2TexSlot];
+        if (st) [st _freeTier2TexSlots:_tier2TexSlot count:[self _tier2SlotCount]];
         _tier2TexSlot = 0u;
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -20437,6 +20530,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                       (unsigned long long)[self usedSize]];
 }
 - (NSUInteger)size { return (NSUInteger)_res.size_bytes; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
 - (NSUInteger)usedSize {
     NMV2_LOCK(self) {
         return (NSUInteger)_usedBytes;
@@ -20585,6 +20679,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
                              options:(MTLResourceOptions)options
                               offset:(NSUInteger)offset {
+    return [self _newHeapBufferWithLength:length options:options explicitOffset:offset hasExplicitOffset:YES];
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
+                             options:(MTLResourceOptions)options
+                            atOffset:(NSUInteger)offset {
     return [self _newHeapBufferWithLength:length options:options explicitOffset:offset hasExplicitOffset:YES];
 }
 // Shared Mesa fd6_layout.c:291-324 linear 3D mip-pyramid layout helper used identically by
@@ -23246,6 +23345,19 @@ struct AirLinkedCompileBundle {
     }
 };
 
+// Whether a function compiled without NM_AIR_FLAG_TIER2_ARGBUF uses resources of an argument buffer. The flag is part of
+// the shader cache key, so the functions that do not (nearly all of the desktop's) keep their code and cache entries.
+static bool nm_v2_needs_argbuf_handles(NmAirStatus status, const NmAirCompiledShader &shader) {
+    if (status != NM_AIR_OK) {
+        return shader.error_detail_utf8 && strstr(shader.error_detail_utf8, "argument buffer") != nullptr;
+    }
+    const NmAirReflection &r = shader.reflection;
+    for (uint32_t i = 0; i < r.binding_count && r.bindings != nullptr; ++i) {
+        if (r.bindings[i].desc_slot >= NM_A740_SLOT_ARGBUF_BASE) return true;
+    }
+    return false;
+}
+
 // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
 // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
 // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
@@ -24121,6 +24233,9 @@ struct NMV2ReflectionObjectBuilder {
     explicit NMV2ReflectionObjectBuilder(const NmAirInspectedReflection &r)
         : refl(r), built(r.types ? r.type_count : 0u, nil), visiting(r.types ? r.type_count : 0u, 0u) {}
 
+    // The struct of node `idx` is not finished yet: what asks for it is a part of it and must not keep it.
+    bool isEnclosing(uint32_t idx) const { return idx < visiting.size() && visiting[idx] != 0u; }
+
     id typeNode(uint32_t idx, uint32_t depth) {
         if (idx == kNone || idx >= built.size() || depth >= 16u) return nil;
         if (built[idx] != nil) return built[idx];
@@ -24131,6 +24246,8 @@ struct NMV2ReflectionObjectBuilder {
         switch ((MTLDataType)node.data_type) {
             case MTLDataTypeStruct: {
                 NMV2StructType *st = [[NMV2StructType alloc] init];
+                st->_typeName = nm_v2_refl_cstr(node.type_name, sizeof(node.type_name));
+                built[idx] = st;  // a pointer to the struct among its own members finds it here
                 const uint32_t memberCount = refl.members ? refl.member_count : 0u;
                 NSMutableArray<NMV2StructMember *> *mems = [[NSMutableArray alloc] init];
                 if (node.member_start <= memberCount && node.member_count <= memberCount - node.member_start) {
@@ -24162,7 +24279,8 @@ struct NMV2ReflectionObjectBuilder {
                     ? (MTLDataType)refl.types[node.element_type_idx].data_type
                     : MTLDataTypeNone;
                 id elem = typeNode(node.element_type_idx, depth + 1u);
-                if ([elem isKindOfClass:[NMV2StructType class]]) at->_elementStructType = elem;
+                if (isEnclosing(node.element_type_idx)) at->_enclosingStructType = elem;
+                else if ([elem isKindOfClass:[NMV2StructType class]]) at->_elementStructType = elem;
                 else if ([elem isKindOfClass:[NMV2ArrayType class]]) at->_elementArrayType = elem;
                 else if ([elem isKindOfClass:[NMV2PointerType class]]) at->_elementPointerType = elem;
                 else if ([elem isKindOfClass:[NMV2TextureReferenceType class]]) at->_elementTextureReferenceType = elem;
@@ -24180,7 +24298,9 @@ struct NMV2ReflectionObjectBuilder {
                     ? (MTLDataType)refl.types[node.element_type_idx].data_type
                     : MTLDataTypeNone;
                 id elem = typeNode(node.element_type_idx, depth + 1u);
-                if ([elem isKindOfClass:[NMV2StructType class]]) {
+                if (isEnclosing(node.element_type_idx)) {
+                    pt->_enclosingStructType = elem;
+                } else if ([elem isKindOfClass:[NMV2StructType class]]) {
                     pt->_elementStructType = elem;
                     if (pt->_elementIsArgumentBuffer) {
                         pt->_elementStructType->_isIndirectArgumentBuffer = YES;
@@ -24200,8 +24320,12 @@ struct NMV2ReflectionObjectBuilder {
                 result = tt;
                 break;
             }
-            default:
+            default: {
+                NMV2ValueType *vt = [[NMV2ValueType alloc] init];
+                vt->_dataType = (MTLDataType)node.data_type;
+                result = vt;
                 break;
+            }
         }
         visiting[idx] = 0u;
         built[idx] = result;
@@ -24222,11 +24346,18 @@ struct NMV2ReflectionObjectBuilder {
             a->_arrayLength = ra.array_length ? ra.array_length : 1u;
             a->_bufferAlignment = ra.buffer_alignment;
             a->_bufferDataSize = ra.buffer_data_size;
-            a->_bufferDataType = (MTLDataType)ra.buffer_data_type;
             id bt = typeNode(ra.buffer_type_idx, 0u);
-            if ([bt isKindOfClass:[NMV2StructType class]]) a->_bufferStructType = bt;
+            NMV2StructType *structType = [bt isKindOfClass:[NMV2StructType class]] ? bt : nil;
+            if (a->_type == MTLArgumentTypeThreadgroupMemory) {
+                a->_threadgroupMemoryDataType = (MTLDataType)ra.buffer_data_type;
+                a->_threadgroupMemoryStructType = structType;
+            } else {
+                a->_bufferDataType = (MTLDataType)ra.buffer_data_type;
+                a->_bufferStructType = structType;
+            }
             id pt = typeNode(ra.pointer_type_idx, 0u);
             if ([pt isKindOfClass:[NMV2PointerType class]]) a->_bufferPointerType = pt;
+            a->_typeDescription = typeNode(ra.type_idx, 0u);
             a->_threadgroupMemoryAlignment = ra.threadgroup_alignment;
             a->_threadgroupMemoryDataSize = ra.threadgroup_data_size;
             a->_textureType = (MTLTextureType)ra.texture_type;
@@ -24459,6 +24590,12 @@ struct NMV2ReflectionObjectBuilder {
         return _functionConstantsDictionary ?: @{};
     }
 }
+- (NSArray<MTLFunctionConstant *> *)functionConstants {
+    return [self.functionConstantsDictionary.allValues
+        sortedArrayUsingComparator:^NSComparisonResult(MTLFunctionConstant *a, MTLFunctionConstant *b) {
+            return a.index < b.index ? NSOrderedAscending : a.index > b.index ? NSOrderedDescending : NSOrderedSame;
+        }];
+}
 - (void)_ensureStitchReflection {
     NMV2_LOCK(self) {
         if (_stitchReflectionParsed) return;
@@ -24566,7 +24703,13 @@ static NMV2ArgumentEncoder *nm_v2_new_air_argument_encoder(id<MTLDevice> dev, NS
 - (id)reflectionWithOptions:(MTLPipelineOption)options {
     (void)options;
     NMV2FunctionReflection *refl = [[NMV2FunctionReflection alloc] init];
-    refl->_bindings = [self _airReflectionArguments];
+    if (_functionType == MTLFunctionTypeVisible) {
+        // Its parameters and its result. RealityKit reads from them what a material's functions want to have bound.
+        refl->_bindings = [self arguments];
+        refl->_returnType = [self returnType];
+    } else {
+        refl->_bindings = [self _airReflectionArguments];
+    }
     return refl;
 }
 - (id)reflectionWithOptions:(MTLPipelineOption)options binaryArchives:(NSArray *)binaryArchives {
@@ -24691,6 +24834,23 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
     }
     return enc;
 }
+// The layout comes from the function alone: there is nothing to look up in an archive.
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex pipelineLibrary:(id)library {
+    (void)library;
+    return [self newArgumentEncoderWithBufferIndex:bufferIndex];
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
+                                                 reflection:(MTLAutoreleasedArgument *)reflection
+                                            pipelineLibrary:(id)library {
+    (void)library;
+    return [self newArgumentEncoderWithBufferIndex:bufferIndex reflection:reflection];
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
+                                                 reflection:(MTLAutoreleasedArgument *)reflection
+                                             binaryArchives:(NSArray *)archives {
+    (void)archives;
+    return [self newArgumentEncoderWithBufferIndex:bufferIndex reflection:reflection];
+}
 @end
 
 #if NM_V2_HAS_AIR_COMPILER
@@ -24748,8 +24908,14 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
         case 116: // MTLDataTypeIntersectionFunctionTable
         case 117: // MTLDataTypePrimitiveAccelerationStructure
         case 118: // MTLDataTypeInstanceAccelerationStructure
-        case 132: // MTLDataTypeDepthStencilState
+        case 139: // MTLDataTypeDepthStencilState
             return setHandle(kNMV2ArgBufVft);
+        case MTLDataTypeNone:
+            // Metal's table of sizes has 0 for it. RealityKit describes with it what a material has but no encoder can write.
+            outSize = 0ULL;
+            outAlign = 1ULL;
+            outKind = kNMV2ArgBufConstant;
+            return true;
         case MTLDataTypeFloat:    scalar = 4; cols = 1; rows = 1; break;
         case MTLDataTypeFloat2:   scalar = 4; cols = 1; rows = 2; break;
         case MTLDataTypeFloat3:   scalar = 4; cols = 1; rows = 3; break;
@@ -24808,10 +24974,14 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
         case MTLDataTypeChar4:
         case MTLDataTypeUChar4:
         case MTLDataTypeBool4:    scalar = 1; cols = 1; rows = 4; break;
-        case 103: case 107:       scalar = 8; cols = 1; rows = 1; break; // Long / ULong
-        case 104: case 108:       scalar = 8; cols = 1; rows = 2; break; // Long2 / ULong2
-        case 105: case 109:       scalar = 8; cols = 1; rows = 3; break; // Long3 / ULong3
-        case 106: case 110:       scalar = 8; cols = 1; rows = 4; break; // Long4 / ULong4
+        case 81: case 85:         scalar = 8; cols = 1; rows = 1; break; // Long / ULong
+        case 82: case 86:         scalar = 8; cols = 1; rows = 2; break; // Long2 / ULong2
+        case 83: case 87:         scalar = 8; cols = 1; rows = 3; break; // Long3 / ULong3
+        case 84: case 88:         scalar = 8; cols = 1; rows = 4; break; // Long4 / ULong4
+        case 127: case 128: case 129: // BFloat2x2, 2x3, 2x4
+        case 130: case 131: case 132: // BFloat3x2, 3x3, 3x4
+        case 133: case 134: case 135: // BFloat4x2, 4x3, 4x4
+            scalar = 2; cols = 2 + (dt - 127) / 3; rows = 2 + (dt - 127) % 3; break;
         default:
             return false;
     }
@@ -25333,6 +25503,7 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         if (!nm_v2_argdesc_type_size_align(d.dataType, elemSize, natAlign, kind)) {
             return nil;
         }
+        if (elemSize == 0ULL) continue; // MTLDataTypeNone: no room, nothing to write
         uint64_t align = natAlign;
         if (kind == kNMV2ArgBufConstant) {
             const uint64_t blkAlign = (uint64_t)d.constantBlockAlignment;
@@ -26538,6 +26709,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
 }
+- (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                                                    resourceIndices:(const uint64_t *)indices
+                                                                              error:(NSError **)error {
+    (void)indices;
+    return [self newComputePipelineStateWithAdditionalBinaryFunctions:functions error:error];
+}
 - (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
                                                                     error:(NSError **)error {
     (void)functions;
@@ -26577,6 +26754,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (BOOL)usesMeshShaderEmulation { return NO; }
 - (id)vertexDebugInstrumentationData { return nil; }
 - (id)fragmentDebugInstrumentationData { return nil; }
+- (id)newVertexShaderDebugInfo { return nil; }
+- (id)newFragmentShaderDebugInfo { return nil; }
 - (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {
     return [self functionHandleWithFunction:function stage:MTLRenderStageVertex];
 }
@@ -26652,6 +26831,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     _binningSdsSlab = nil;
 }
 // No tile, object or mesh shaders.
+- (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return MTLSizeMake(0, 0, 0); }
@@ -32900,7 +33080,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
             baseTex->_bytesPerImage = (NSUInteger)ubwcLayout.total_bo_bytes;
             baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
             const uint32_t oldBaseSlot = __atomic_exchange_n(&baseTex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
-            if (oldBaseSlot != 0u) [st _freeTier2TexSlot:oldBaseSlot];
+            if (oldBaseSlot != 0u) [st _freeTier2TexSlots:oldBaseSlot count:[baseTex _tier2SlotCount]];
             baseTex->_wsUbwcCandidate = NO;
             if (createdNewComp && outCreatedNewCompanion) {
                 *outCreatedNewCompanion = true;
@@ -32934,7 +33114,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
                 tex->_bytesPerImage = baseTex->_bytesPerImage;
                 tex->_cachedA740DescState.store(0u, std::memory_order_release);
                 const uint32_t oldChildSlot = __atomic_exchange_n(&tex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
-                if (oldChildSlot != 0u) [st _freeTier2TexSlot:oldChildSlot];
+                if (oldChildSlot != 0u) [st _freeTier2TexSlots:oldChildSlot count:[tex _tier2SlotCount]];
             }
         }
         tex->_wsUbwcCandidate = NO;
@@ -43687,6 +43867,7 @@ regularIndexed:
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
+- (BOOL)separateCommits { return NO; }  // all parts end in one command buffer
 - (id<MTLRenderCommandEncoder>)renderCommandEncoder {
     NMV2DeferredRenderCommandEncoder *sub = nil;
     NMV2_LOCK_RAW(_lock) {
@@ -43795,6 +43976,13 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 // On gen8 (A830 / A840) every device answer upstream bd92010 changed keeps its f884d7e
+// value; other chips keep upstream's. bd92010 answers YES / more for: shader barycentric coordinates,
+// MTLGPUFamilyMetal3 (by default), extended XR10 and YUV formats, and a 5.5 GiB working set on >9 GiB devices.
+// None is backed on the A840: which vertices its barycentric coordinates belong to is a guess
+// (nm_v2_barycentric_order_flag); Metal 3 implies them and mesh shaders (supportsMeshShaders is NO); the XR10
+// formats have a size entry but no hardware format (nm_v2_map_mtl_pixel_format); no YUV format was added; the
+// working-set figure is upstream's for its 16 GB OPD2404. The per-process switches stay:
+// NM_V2_ENABLE_METAL3_FAMILY=1, NATIVE_METAL_WORKING_SET_MB. Argument buffers: nm_v2_argbuf_tier.
 static inline BOOL nm_v2_device_is_gen8(id device) {
     NMV2DeviceState *st = nm_v2_state(device);
     return (st && nm_chip_is_gen8(st->_devInfo.chip_id) != 0) ? YES : NO;
@@ -43805,6 +43993,19 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     if (!superCls || ![superCls instancesRespondToSelector:sel]) return NO;
     struct objc_super sup = { device, superCls };
     return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
+}
+
+// What the device says about argument buffers: 2 = tier 2, 1 = tier 1, 0 = tier 1 with supportsArgumentBuffers NO and no
+// samplers. Shaders read them the same way in every case (nm_v2_argbuf_lowering). It is 2 but for WindowServer on gen8, which
+// keeps 0. On gen8 NATIVE_METAL_ARGBUF_TIER=0|1|2 sets it for one process, the boot word nm-argbuf-tier=0|1 for all.
+static uint32_t nm_v2_argbuf_tier(id device) {
+    if (!nm_v2_device_is_gen8(device)) return 2u;
+    static const uint32_t tier = []() -> uint32_t {
+        const char *e = getenv("NATIVE_METAL_ARGBUF_TIER");
+        if (e && e[0] >= '0' && e[0] <= '2' && e[1] == '\0') return (uint32_t)(e[0] - '0');
+        return nm_v2_is_window_server_proc() ? 0u : std::min(nm_v2_boot_word_number("nm-argbuf-tier=", 2u), 2u);
+    }();
+    return tier;
 }
 
 @implementation NMV2DeviceMethods
@@ -44074,7 +44275,11 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (NSUInteger)bufferRobustnessSupport { return 0; }
 - (NSUInteger)sparseTexturesSupport { return 0; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport {
+    // The SDK enum has no value for "none": with tier 0 the NO is carried by supportsArgumentBuffers /
+    // supportsArgumentBuffersTier2 / maxArgumentBufferSamplerCount.
+    return nm_v2_argbuf_tier(self) >= 2u ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
+}
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return nm_v2_device_is_gen8(self) ? NO : YES; }
@@ -44171,8 +44376,8 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (BOOL)supportsViewportAndScissorArray { return YES; }
 - (BOOL)supportsArrayOfTextures { return YES; }
 - (BOOL)supportsArrayOfSamplers { return YES; }
-- (BOOL)supportsArgumentBuffers { return YES; }
-- (BOOL)supportsArgumentBuffersTier2 { return YES; }
+- (BOOL)supportsArgumentBuffers { return nm_v2_argbuf_tier(self) >= 1u; }
+- (BOOL)supportsArgumentBuffersTier2 { return nm_v2_argbuf_tier(self) >= 2u; }
 - (BOOL)supportsNativeHardwareFP16 { return YES; }
 - (BOOL)supportsSIMDGroup { return YES; }
 - (BOOL)supportsSIMDShufflesAndBroadcast { return YES; }
@@ -52619,10 +52824,19 @@ static void nm_v2_fill_base_limits(id device);
 // macOS 27 selectors that clients call without checking respondsToSelector: first (SecurityAgent's
 // AvatarKit / VFX), and `_MTLDeviceFeatureQueries` answers that the generic Mac2 feature profile
 // gets wrong for this driver.
-- (BOOL)depth24Stencil8PixelFormatSupported { return NO; }
-// sampleTimestamps:gpuTimestamp: reports nanoseconds.
-- (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
-- (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }
+- (BOOL)depth24Stencil8PixelFormatSupported {
+    NMV2DeviceState *st = nm_v2_state(self);
+    return nm_v2_a840_d24s8_enabled(st ? st->_devInfo.chip_id : 0u);
+}
+// sampleTimestamps:gpuTimestamp: reports raw 19.2 MHz GPU ticks (kernel method 7
+// GetTimestamp, GMU always-on counter; Turnip ALWAYS_ON_FREQUENCY 19200000). The CPU
+// fallback in sampleTimestamps: is scaled into the same tick units, so this frequency
+// is a hardware constant and never changes over a device's lifetime.
+- (uint64_t)queryTimestampFrequency { return NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ; }
+- (NSUInteger)maxArgumentBufferSamplerCount {
+    static const NSUInteger count[3] = {0u, 16u, 2048u};
+    return count[nm_v2_argbuf_tier(self)];
+}
 // No FP-capability bits are claimed for any precision.
 - (NSUInteger)singleFPConfig {
     static const NSUInteger v = []() -> NSUInteger {
