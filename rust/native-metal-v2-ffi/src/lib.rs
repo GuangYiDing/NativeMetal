@@ -106,6 +106,11 @@ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
+/// FAST_SUBMIT_END (adapted from 8a563a8 (A7xx) to A840): set when the kernel advertised
+/// `NM_ABI_FLAG_KERNEL_FULL_EPILOGUE` (AGXAbiParams.flags bit 512); the PM4 emitter then
+/// trims the final-segment close (`NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE` in pm4_a740_cabi.h).
+#[allow(dead_code)]
+const NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE: u32 = 1 << 3;
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 const NM_PM4_LRZ_MAX_SLOTS: usize = 12;
@@ -1878,6 +1883,8 @@ impl NmV2Device {
             }
             core::mem::take(&mut *pd)
         };
+        // Queued CPU writes of these tokens come first, else they leave cache entries of dead tokens behind.
+        self.drain_pending_cpu_writes(g);
         let mut removed_mirror_views: Vec<u64> = Vec::new();
         for tok in toks {
             let token_id = tok.id;
@@ -2359,6 +2366,39 @@ pub extern "C" fn nm_v2_device_memory_stats(
     })
 }
 
+/// Path counters: writes up to `cap` u64s to `out` and returns how many were written, or a
+/// negative error. Order: [0] G15 switch (0/1), [1] lock-free prepares, [2] snapshot-miss
+/// fallbacks, [3] pins dropped without a submit, [4] of those, not covering the prepared leases,
+/// [5] G14 switch (0/1), [6] submissions sent without the device lock, [7] of those, pinned in
+/// Phase 3, [8] submissions kept locked for want of a submit tunnel.
+/// Lock-free: never takes the device lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_get_w6_stats(dev: *mut NmV2Device, out: *mut u64, cap: u32) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let s = &d.w6_stats;
+        let vals = [
+            u64::from(s.lockfree_prep_on.load(Ordering::Relaxed)),
+            s.lockfree_prep.load(Ordering::Relaxed),
+            s.lockfree_fallback.load(Ordering::Relaxed),
+            s.lockfree_unpinned.load(Ordering::Relaxed),
+            s.lockfree_uncovered.load(Ordering::Relaxed),
+            u64::from(s.unlocked_submit_on.load(Ordering::Relaxed)),
+            s.unlocked_submits.load(Ordering::Relaxed),
+            s.unlocked_phase3_pins.load(Ordering::Relaxed),
+            s.unlocked_no_tunnel.load(Ordering::Relaxed),
+        ];
+        let n = vals.len().min(cap as usize);
+        for (i, v) in vals.iter().take(n).enumerate() {
+            unsafe { *out.add(i) = *v };
+        }
+        n as i32
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_get_telemetry(
     dev: *mut NmV2Device,
@@ -2428,6 +2468,16 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
         g.telemetry = DeviceTelemetry::default();
         NM_V2_OK
     })
+}
+
+/// Host mock only: while set, submitted work does not finish, so that a test can tell who waits for the GPU.
+#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+static HOST_MOCK_HOLD_FENCES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_mock_hold_fences(hold: i32) {
+    HOST_MOCK_HOLD_FENCES.store(hold != 0, Ordering::Release);
 }
 
 #[unsafe(no_mangle)]
@@ -2577,6 +2627,50 @@ pub extern "C" fn nm_v2_device_set_ws_mark(dev: *mut NmV2Device, on: u32) -> i32
         };
         g.backend.set_ws_mark(on != 0);
         NM_V2_OK
+    })
+}
+
+/// Display hold: one call of the kernel's method 22 (`op`: 0 take, 1 end, 2 abandon, 3 note sync; see
+/// `backend_xnu_adreno::abi::display_hold`). On success `*out_value` is the reply (the ticket of a take, the bound
+/// fence of an end). On a refusal NM_V2_ERR_BACKEND is returned and `*out_status` holds the kernel's IOReturn
+/// (`kIOReturnUnsupported` 0xe00002c7 when the kernel offers no hold), 0 for a failure that has no IOReturn.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_display_hold(
+    dev: *mut NmV2Device,
+    op: u32,
+    ticket: u64,
+    out_value: *mut u64,
+    out_status: *mut i32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_value.is_null() || out_status.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.display_hold(op, ticket) {
+            Ok(v) => {
+                unsafe {
+                    *out_value = v;
+                    *out_status = 0;
+                }
+                NM_V2_OK
+            }
+            Err(e) => {
+                let status = match e {
+                    backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. } => status,
+                    backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_) => 0xe000_02c7_u32 as i32,
+                    _ => 0,
+                };
+                unsafe {
+                    *out_value = 0;
+                    *out_status = status;
+                }
+                NM_V2_ERR_BACKEND
+            }
+        }
     })
 }
 
@@ -4582,6 +4676,56 @@ fn finish_unlocked_bo_frees(
     any_failed
 }
 
+/// Off-switches for unit tests. The tests run in parallel in one process, so a test that sets an environment variable
+/// changes the others too (a destroy waits for the device lock then, for example): a switch set here is seen by the
+/// thread that set it only.
+#[cfg(test)]
+mod test_switches {
+    use std::cell::RefCell;
+    thread_local! {
+        static ON: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+    pub fn get(name: &str) -> Option<&'static str> {
+        ON.with(|on| on.borrow().contains(&name).then_some("1"))
+    }
+    pub fn set(name: &'static str, on: bool) {
+        ON.with(|v| {
+            let mut v = v.borrow_mut();
+            v.retain(|n| *n != name);
+            if on {
+                v.push(name);
+            }
+        });
+    }
+}
+
+/// Pure env-value predicate for the pending-destroy queue off-switch:
+/// unset / empty / "0" leave the queue on; any other value disables it.
+fn destroy_queue_disabled_from(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if !v.is_empty() && v != "0")
+}
+
+/// Pending-destroy queue off-switch: `NATIVE_METAL_DISABLE_DESTROY_QUEUE` (any value
+/// except unset/empty/"0"; the ObjC boot word `nm-destroy-queue=0` sets it to "1" at dylib
+/// load). Cached in a OnceLock like the other DISABLE_ switches; unit tests use `test_switches`.
+fn destroy_queue_disabled() -> bool {
+    #[cfg(test)]
+    return destroy_queue_disabled_from(
+        test_switches::get("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
+    );
+    #[cfg(not(test))]
+    {
+        static DESTROY_QUEUE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DESTROY_QUEUE_DISABLED.get_or_init(|| {
+            destroy_queue_disabled_from(
+                std::env::var("NATIVE_METAL_DISABLE_DESTROY_QUEUE")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+}
+
 fn resource_destroy_impl(
     dev: *mut NmV2Device,
     token_id: u64,
@@ -4595,7 +4739,7 @@ fn resource_destroy_impl(
     }
     let d = unsafe { &*dev };
     let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
-    let mut g = if !track_ex_status {
+    let mut g = if !track_ex_status && !destroy_queue_disabled() {
         match d.inner.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -5355,6 +5499,9 @@ fn compile_pso_draw_state_impl(
         let mrt_pl = ext.map(|e| e.to_payload());
         let route = pm4_route_for_chip(g.backend.device_info().chip_id);
         drop(g);
+        if binning && matches!(route, Pm4Route::A8xx) && !binvs_strip_env() {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
@@ -5503,6 +5650,29 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags_mip(
             g.cache.mark_cpu_written(root_tok);
         }
         NM_V2_OK
+    })
+}
+
+/// Tells the kernel which IOSurface an imported buffer is (`XnuAdrenoBackend::name_iosurface`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_name_iosurface(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    surface_id: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 || surface_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        g.backend.name_iosurface(tok, surface_id).map_or(NM_V2_ERR_BACKEND, |()| NM_V2_OK)
     })
 }
 
@@ -8701,10 +8871,10 @@ pub extern "C" fn nm_v2_batch_use_resource(
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let mut mask = if (is_write & 1) != 0 {
-            ACCESS_READ | ACCESS_WRITE
-        } else {
-            ACCESS_READ
+        let mut mask = match is_write & 3 {
+            0 => ACCESS_READ,
+            2 => ACCESS_READ | ACCESS_MAY_WRITE,
+            _ => ACCESS_READ | ACCESS_WRITE,
         };
         if (is_write & 0x100) != 0 {
             mask |= metal_plan::USE_RESOURCE_STAGE_VERTEX;
@@ -11416,6 +11586,34 @@ fn gpu_class_disabled() -> bool {
     }
 }
 
+/// Pure env-value predicate for the empty-batch elision off-switch (upstream b4b92e9):
+/// unset / empty / "0" leave elision on; any other value disables it.
+fn empty_batch_elide_disabled_from(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if !v.is_empty() && v != "0")
+}
+
+/// Empty-batch elision off-switch: `NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE` (any value
+/// except unset/empty/"0"; the ObjC boot word `nm-empty-elide=0` sets it to "1" at dylib
+/// load). Cached in a OnceLock like the other DISABLE_ switches in `batch_commit_impl`;
+/// unit tests use `test_switches`.
+fn empty_batch_elide_disabled() -> bool {
+    #[cfg(test)]
+    return empty_batch_elide_disabled_from(
+        test_switches::get("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
+    );
+    #[cfg(not(test))]
+    {
+        static EMPTY_BATCH_ELIDE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
+            empty_batch_elide_disabled_from(
+                std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+}
+
 /// Drops the pins of a batch that is not submitted (`ResourceRegistry::pin_and_snapshot...`, or the pins Phase 3
 /// takes for an unlocked submit) and frees the BOs whose deferred destroy completes there. After a device reset
 /// (`as_gen` changed) the registry has already dropped every lease, so nothing is unpinned.
@@ -11429,6 +11627,18 @@ fn unpin_unsubmitted(
     if g.registry.address_space_generation() == as_gen {
         let freed = g.registry.unpin_prepared_leases(leases);
         g.finish_retired_tokens(freed);
+    }
+}
+
+/// Host builds: every lease of a batch must be registered and its root BO allocated right before the submit and
+/// after the unlocked window (a use-after-free otherwise). Counted for the stress tests.
+#[cfg(any(test, feature = "host-mock"))]
+fn count_dead_leases(d: &NmV2Device, g: &DeviceInner, leases: &metal_plan::ResourceLeaseSet) {
+    for (tok, _) in leases.iter() {
+        let root = g.root_bo_token(tok);
+        if g.registry.get_any(tok).is_none() || g.backend.bo_descriptor(root).is_none() {
+            d.w6_stats.host_dead_lease_submits.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -11515,7 +11725,10 @@ fn batch_commit_impl(
             let Ok(mut p) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            // nm-commit-wait: a plan with a render pass still open is not taken. Taking it would drop the pass
+            // (the freeze below fails) and everything recorded in it; leave the plan alone so the owner can end the pass.
             if p.active_pass_id() != 0 {
+                T1_OPEN_PASS_REFUSED.fetch_add(1, Ordering::Relaxed);
                 return NM_V2_ERR_PLAN;
             }
             core::mem::replace(&mut *p, replacement)
@@ -11608,10 +11821,9 @@ fn batch_commit_impl(
         };
         #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock"))))]
         let prof_t_plan: Option<std::time::Instant> = None;
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let pin_in_phase1 = d.wait_fence_handle.is_some();
-        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
-        let pin_in_phase1 = false;
+        // Lock-free prepare: always on A7XX when submits can leave `inner` (upstream), on A8XX behind
+        // `NATIVE_METAL_LOCKFREE_PREP` (see `NmV2Device::w6_stats`).
+        let pin_in_phase1 = d.w6_stats.lockfree_prep_on.load(Ordering::Relaxed);
         // v411: Checkout and reset `PrepareScratch` + `PreparedVecs` strictly OUTSIDE `d.inner.lock()`
         // on the macOS tunnel path so Phase 1 only holds `d.inner` for the single-pass resolve+pin.
         let mut opt_scratch = if pin_in_phase1 {
@@ -11626,10 +11838,7 @@ fn batch_commit_impl(
         } else {
             None
         };
-        static EMPTY_BATCH_ELIDE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let disable_empty_batch_elide = *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
-            matches!(std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE").as_deref(), Ok(v) if !v.is_empty() && v != "0")
-        });
+        let disable_empty_batch_elide = empty_batch_elide_disabled();
         static BL_DEDUP_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let dedup_off = *BL_DEDUP_DISABLED.get_or_init(|| {
             matches!(std::env::var("NM_DISABLE_BINDLESS_CONTENT_DEDUP").as_deref(), Ok(v) if !v.is_empty() && v != "0")
@@ -11686,6 +11895,7 @@ fn batch_commit_impl(
             if empty_poll_ok {
                 d.drain_pending_destroys(&mut g, true, None);
                 let reused_fence = g.last_submitted_fence;
+                g.elided_empty = g.elided_empty.saturating_add(1);
                 drop(g);
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -12402,6 +12612,7 @@ fn batch_commit_impl(
             match taken_plan.prepare_inprocess_unlocked_with_scratch(as_gen, scratch, pv) {
                 Ok(p) => {
                     used_unlocked = true;
+                    d.w6_stats.lockfree_prep.fetch_add(1, Ordering::Relaxed);
                     plan_to_checkin = Some(taken_plan);
                     p
                 }
@@ -12639,7 +12850,8 @@ fn batch_commit_impl(
                 max_segments: DESKTOP_MAX_SEGMENTS,
                 chip_id: d.chip_id,
                 flags: (if enable_ib2 { NM_PM4_EMIT_FLAG_GMEM_IB2 } else { 0 })
-                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES,
+                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES
+                    | (if kernel_full_epilogue { NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE } else { 0 }),
                 lrz_scratch_va,
                 lrz_scratch_bytes,
                 reserved_lrz: 0,
@@ -12647,6 +12859,9 @@ fn batch_commit_impl(
                 vsc_bo_va,
                 vsc_bo_bytes,
                 reserved_vsc: 0,
+                border_table_va,
+                border_table_bytes,
+                reserved_border: 0,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -12823,9 +13038,8 @@ fn batch_commit_impl(
         // `NATIVE_METAL_UNLOCKED_SUBMIT` (see `NmV2Device::w6_stats`).
         let unlocked_submit = d.w6_stats.unlocked_submit_on.load(Ordering::Relaxed);
         // Lock ordering: acquire `submit_ioctl_lock` BEFORE `d.inner` so we can release `d.inner`
-        // across the blocking kernel submit ioctl while preserving strict FIFO ring order.
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let _submit_ioctl_guard = if d.wait_fence_handle.is_some() {
+        // across the cache cleans and the blocking kernel submit ioctl while preserving strict FIFO ring order.
+        let _submit_ioctl_guard = if unlocked_submit || pin_in_phase1 {
             match d.submit_ioctl_lock.lock() {
                 Ok(guard) => Some(guard),
                 Err(_) => {
@@ -13029,7 +13243,7 @@ fn batch_commit_impl(
                                     );
                                 }
                             }
-                            None if (access & metal_plan::ACCESS_WRITE) != 0 => {
+                            None if (access & (ACCESS_WRITE | ACCESS_MAY_WRITE)) != 0 => {
                                 g.cache.mark_gpu_written(root_tok);
                             }
                             _ => {}
@@ -13282,6 +13496,11 @@ fn batch_commit_impl(
                 return NM_V2_ERR_PLAN;
             }
         };
+        if pre_pin_leases && !pin_in_phase1 {
+            d.w6_stats.unlocked_phase3_pins.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(any(test, feature = "host-mock"))]
+        count_dead_leases(d, &g, prepared_submit.leases());
 
         // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
         // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
@@ -13575,50 +13794,15 @@ fn batch_commit_impl(
                         })
                         .collect()
                 };
-                if let Some((connect, selector)) = d.wait_fence_handle {
-                    // Leases were already pinned in `prepare_and_pin_submit_in_place_with_scratch`
-                    // (when `pre_pin_leases == true`); prepare PM4 ring/IB BOs under `d.inner`,
-                    // then RELEASE `d.inner` during the blocking IOKit submit ioctl so concurrent
-                    // alloc/view/completion threads never stall behind kernel ring submission!
-                    if !pre_pin_leases {
-                        g.registry.pin_prepared_leases(prepared_submit.leases());
-                    }
-                    let prep = match g.backend.prepare_submit_ib_segments_with_manifest(
+                let r = if let Some(t) = submit_tunnel {
+                    match g.backend.prepare_submit_ib_segments_with_manifest(
                         &submit_segs,
                         &scoped_imports,
                         None,
                         5_000_000_000,
                     ) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
-                            g.finish_retired_tokens(freed);
-                            drop(borrowed_pm4);
-                            g.last_error = format!("prepare_submit_ibs failed: {:?}", e);
-                            return NM_V2_ERR_BACKEND;
-                        }
-                    };
-                    drop(borrowed_pm4);
-                    drop(g);
-                    let outcome = backend_xnu_adreno::execute_prepared_submit_tunnel_raw(
-                        connect, selector, &prep,
-                    );
-                    g = match d.inner.lock() {
-                        Ok(guard) => guard,
-                        Err(_) => return NM_V2_ERR_FAULT,
-                    };
-                    let r = g.backend.finish_prepared_submit(prep, outcome);
-                    if dump_commit {
-                        eprintln!("[NM-V2-RUST] COMMIT-STEP5 unlocked submit_ib_segments_with_manifest returned {:?}", r);
-                    }
-                    match r {
-                        Ok(f) => (f, true),
-                        Err(e) => {
-                            let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
-                            g.finish_retired_tokens(freed);
-                            g.last_error = format!("submit_ibs failed: {:?}", e);
-                            return NM_V2_ERR_BACKEND;
-                        }
+                        Ok(p) => SubmitStep::Prepared(p, t),
+                        Err(e) => SubmitStep::Done(Err(e)),
                     }
                 } else {
                     SubmitStep::Done(g.backend.submit_ib_segments_with_manifest(
@@ -13687,7 +13871,7 @@ fn batch_commit_impl(
         // kernel submit succeeds (so aborted Phase 2 or failed submit never leaves stale `GpuDirty`).
         if !g.managed_roots_phase3.is_empty() {
             for (tok, access) in prepared_submit.leases().iter() {
-                if (access & metal_plan::ACCESS_WRITE) != 0 {
+                if (access & (ACCESS_WRITE | ACCESS_MAY_WRITE)) != 0 {
                     let root_tok = g.root_bo_token(tok);
                     if g.managed_roots_phase3.contains(&root_tok.id) {
                         g.cache.mark_gpu_written(tok);
@@ -14370,6 +14554,14 @@ pub extern "C" fn nm_v2_wait_fence(
 
         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         {
+            let start = std::time::Instant::now();
+            while HOST_MOCK_HOLD_FENCES.load(Ordering::Acquire) {
+                let rem = std::time::Duration::from_nanos(timeout_ns).saturating_sub(start.elapsed());
+                if rem.is_zero() {
+                    return NM_V2_ERR_TIMEOUT;
+                }
+                std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
+            }
             if d.retired_fence.load(Ordering::Acquire) >= fence_value {
                 return NM_V2_OK;
             }
@@ -14894,6 +15086,162 @@ mod tests {
             );
             nm_v2_device_destroy(dev);
         }
+    }
+
+    #[test]
+    fn ffi_batch_has_write_to_respects_disjoint_slab_subranges() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut slab = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                256 * 1024,
+                4096,
+                PixelFormat::None as u16,
+                256 * 1024,
+                1,
+                256 * 1024,
+                0,
+                &mut slab,
+            ),
+            NM_V2_OK
+        );
+        let mut slice_a = NmV2ResourceInfo::default();
+        let mut slice_b = NmV2ResourceInfo::default();
+        let mut slice_overlap = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags,
+                ResourceKind::Buffer as u16,
+                0,
+                256,
+                PixelFormat::None as u16,
+                256,
+                1,
+                256,
+                &mut slice_a,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags,
+                ResourceKind::Buffer as u16,
+                512,
+                65536,
+                PixelFormat::None as u16,
+                65536,
+                1,
+                65536,
+                &mut slice_b,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags,
+                ResourceKind::Buffer as u16,
+                128,
+                256,
+                PixelFormat::None as u16,
+                256,
+                1,
+                256,
+                &mut slice_overlap,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_write_timestamp(
+                batch,
+                slice_a.token_id,
+                slice_a.token_generation,
+                slice_a.token_kind,
+                slice_a.token_flags,
+                0,
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(
+            nm_v2_batch_has_write_to(dev, batch, slice_a.token_id),
+            0,
+            "direct write to slice_a must be reported"
+        );
+        assert_ne!(
+            nm_v2_batch_has_write_to(dev, batch, slice_overlap.token_id),
+            0,
+            "overlapping slice must be reported as written"
+        );
+        assert_ne!(
+            nm_v2_batch_has_write_to(dev, batch, slab.token_id),
+            0,
+            "parent slab must be reported as written"
+        );
+        assert_eq!(
+            nm_v2_batch_has_write_to(dev, batch, slice_b.token_id),
+            0,
+            "disjoint sibling slice in the same small-buffer slab must NOT be flagged as written"
+        );
+
+        nm_v2_batch_destroy(batch);
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slice_overlap.token_id,
+                slice_overlap.token_generation,
+                slice_overlap.token_kind,
+                slice_overlap.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slice_b.token_id,
+                slice_b.token_generation,
+                slice_b.token_kind,
+                slice_b.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slice_a.token_id,
+                slice_a.token_generation,
+                slice_a.token_kind,
+                slice_a.token_flags
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                slab.token_id,
+                slab.token_generation,
+                slab.token_kind,
+                slab.token_flags
+            ),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
     }
 
     #[test]
@@ -18096,6 +18444,8 @@ mod tests {
 
         // Verify P0 pre-submit inflight validation: filling all 256 inflight slots rejects the
         // 257th commit BEFORE issuing any untracked kernel fence (out_fence stays 0!).
+        // Each fill batch carries a barrier op so it is non-empty (empty batches elide the
+        // submit and take no inflight slot; upstream b4b92e9 made the same test change).
         let mut last_ok_fence = 0u64;
         for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
             let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
@@ -20290,6 +20640,23 @@ mod tests {
         assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_OK);
         nm_v2_batch_destroy(open_pass);
         assert_eq!(pool_len(dev), 1);
+
+        // 3b. a commit with an open pass is counted.
+        let mut open_pass2: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut open_pass2), NM_V2_OK);
+        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(open_pass2, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+        nm_v2_set_commit_wait(1);
+        let refused_before = T1_OPEN_PASS_REFUSED.load(Ordering::Relaxed);
+        assert_eq!(nm_v2_batch_commit(dev, open_pass2, &mut fence), NM_V2_ERR_PLAN);
+        assert!(T1_OPEN_PASS_REFUSED.load(Ordering::Relaxed) > refused_before);
+        assert_eq!(nm_v2_batch_end_render_pass(open_pass2), NM_V2_OK);
+        assert_eq!(nm_v2_batch_commit(dev, open_pass2, &mut fence), NM_V2_OK);
+        let mut t1 = [0u64; 2];
+        assert_eq!(nm_v2_get_t1_stats(t1.as_mut_ptr(), 2), 2);
+        assert_eq!(t1[0], 1);
+        assert!(t1[1] > refused_before);
+        nm_v2_set_commit_wait(0);
+        nm_v2_batch_destroy(open_pass2);
         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
         assert_eq!(pool_len(dev), 0);
         nm_v2_device_destroy(dev);
@@ -21342,12 +21709,12 @@ mod tests {
             let mut g = d.inner.lock().unwrap();
             d.drain_pending_cpu_writes(&mut g);
             let as_gen = g.backend.address_space_generation();
-            let mut aborted_plan = g.checkout_plan(999_001);
+            let mut aborted_plan = d.checkout_plan(999_001);
             aborted_plan.use_resource(
                 token_from_raw(res_view.token_id, res_view.token_generation, res_view.token_kind, res_view.token_flags),
                 metal_plan::ACCESS_READ,
             );
-            let vecs = g.checkout_prepared_vecs();
+            let vecs = d.checkout_prepared_vecs();
             let DeviceInner {
                 ref registry,
                 ref mut cache,
@@ -21392,12 +21759,12 @@ mod tests {
             let mut g = d.inner.lock().unwrap();
             d.drain_pending_cpu_writes(&mut g);
             let as_gen = g.backend.address_space_generation();
-            let mut cb1_plan = g.checkout_plan(999_002);
+            let mut cb1_plan = d.checkout_plan(999_002);
             cb1_plan.use_resource(
                 token_from_raw(res_view.token_id, res_view.token_generation, res_view.token_kind, res_view.token_flags),
                 metal_plan::ACCESS_READ,
             );
-            let vecs = g.checkout_prepared_vecs();
+            let vecs = d.checkout_prepared_vecs();
             let DeviceInner {
                 ref registry,
                 ref mut cache,

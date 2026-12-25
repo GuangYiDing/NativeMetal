@@ -3587,12 +3587,23 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if outcome.manifest_used {
             self.manifest_submit_count += 1;
         }
-        let rep = match outcome.res {
+        let gen_moved = self.address_space_generation != prep.as_generation;
+        let res = if gen_moved {
+            self.unlocked_submit_gen_moved += 1;
+            if self.pm4_ring.as_ref().is_some_and(|r| r.as_generation != self.address_space_generation) {
+                self.purge_pm4_ring(true);
+            }
+            outcome.res.and(Err(XnuAdrenoError::InvalidArgument(
+                "address-space generation changed during an unlocked submit",
+            )))
+        } else {
+            outcome.res
+        };
+        let rep = match res {
             Ok(r) => r,
             Err(e) => {
-                let g = self.address_space_generation;
                 for (h, tok, ptr, va, sz) in prep.uploaded {
-                    self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);
+                    self.release_or_quarantine_ib(h, tok, ptr, va, sz, prep.as_generation);
                 }
                 return Err(e);
             }
@@ -4523,6 +4534,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .is_some_and(|b| b.token == token && b.is_imported)
     }
 
+    /// Names the IOSurface whose memory `token` has imported, from its first page on. The kernel then knows the last GPU
+    /// write of the surface. A kernel that does not know the text ignores it.
+    pub fn name_iosurface(&mut self, token: NmResourceToken, surface_id: u32) -> Result<(), XnuAdrenoError> {
+        let handle = self
+            .bos
+            .get(&token.id)
+            .filter(|b| b.token == token && b.is_imported)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?
+            .handle;
+        let req = NativeAdrenoAbiMetadata::iosurface(handle, surface_id);
+        self.transport.call_tunnel(method::SET_METADATA, as_bytes(&req), &mut []).map(|_| ())
+    }
+
     pub fn pending_ib_count(&self) -> usize {
         self.pending_ibs.len()
             + self
@@ -4558,6 +4582,8 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             }
             return;
         }
+        // The queue is closed: no prepared submission can still be read by the GPU.
+        self.pm4_ring_submit_pinned = false;
         let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
         for t in tokens {
             let _ = self.free_bo(t);
@@ -5649,6 +5675,14 @@ mod tests {
         assert_eq!(backend.transport().last_mapped_permissions, Some(map_perm::READ));
         assert_eq!(ro_a.visibility.gpu_access_mask, map_perm::READ);
         assert_eq!(ro_a.visibility.coherency_mode, CoherencyMode::OwnedCoherent as u32);
+
+        // 1b. The kernel is told which surface it is, by the handle of the import.
+        backend.name_iosurface(ro_a.token, 0x0102_0304).unwrap();
+        let m = backend.transport().last_metadata.unwrap();
+        assert_eq!((m.bytes, m.reserved), (12, 0));
+        assert_eq!(&m.text[..12], b"IOSurfID\x04\x03\x02\x01");
+        assert!(m.text[12..].iter().all(|&b| b == 0));
+        assert_eq!(m.handle, backend.bos[&ro_a.token.id].handle);
         assert_eq!(
             ro_a.visibility.capability_flags
                 & (visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
@@ -5973,11 +6007,11 @@ mod tests {
         let tag_rw = (1u64 << 63) | 22u64;
         let mut accesses: Vec<ScopedImportAccess> = ro_tokens
             .iter()
-            .map(|&t| ScopedImportAccess { token: t, is_write: false, cpu_tag: tag_ro })
+            .map(|&t| ScopedImportAccess { token: t, access: ImportAccess::Read, cpu_tag: tag_ro })
             .collect();
         // rw_tokens[0] read-only access + rw_tokens[1] write access: BOTH must remain in manifest!
-        accesses.push(ScopedImportAccess { token: rw_tokens[0], is_write: false, cpu_tag: tag_rw });
-        accesses.push(ScopedImportAccess { token: rw_tokens[1], is_write: true, cpu_tag: tag_rw });
+        accesses.push(ScopedImportAccess { token: rw_tokens[0], access: ImportAccess::Read, cpu_tag: tag_rw });
+        accesses.push(ScopedImportAccess { token: rw_tokens[1], access: ImportAccess::Write, cpu_tag: tag_rw });
 
         let f = backend
             .submit_ibs_with_manifest(&[&ib], &accesses, None, 5_000_000_000)
@@ -6011,7 +6045,7 @@ mod tests {
                 external_handle: Some(p.0.as_mut_ptr() as u64),
             };
             let d = backend.allocate_or_import(&req).unwrap();
-            rw42_acc.push(ScopedImportAccess { token: d.token, is_write: false, cpu_tag: tag_rw });
+            rw42_acc.push(ScopedImportAccess { token: d.token, access: ImportAccess::Read, cpu_tag: tag_rw });
         }
         let f2 = backend
             .submit_ibs_with_manifest(&[&ib], &rw42_acc, None, 5_000_000_000)
@@ -6592,7 +6626,7 @@ mod tests {
                 external_handle: Some(base),
             };
             let d = backend.allocate_or_import(&req).unwrap();
-            out.push(ScopedImportAccess { token: d.token, is_write: false, cpu_tag: (1u64 << 63) | 9 });
+            out.push(ScopedImportAccess { token: d.token, access: ImportAccess::Read, cpu_tag: (1u64 << 63) | 9 });
         }
         out
     }
@@ -6662,6 +6696,137 @@ mod tests {
         assert_eq!((t.manifest_flex_submit_calls, t.manifest_submit_calls), (0, 2));
         assert_ne!(t.last_manifest_flags & manifest_flags::COMPLETE, 0);
         assert_eq!(br.manifest_flex_submit_count, 0);
+    }
+
+    /// The three-step submission (prepare under the lock, send, finish under the lock).
+    #[test]
+    fn g14_split_submit_fallbacks_ring_reservation_and_generation_move() {
+        let nop = [0x7010_0001u32, 0u32];
+        let mut pages: Vec<Box<[u8; 8192]>> = (0..4).map(|_| Box::new([0u8; 8192])).collect();
+        let mut tr = MockXnuTransport::default();
+        tr.params_flags |= params_flags::STATUS_PAGE
+            | params_flags::SUBMIT_MANIFEST
+            | params_flags::SUBMIT_MANIFEST_SEED
+            | params_flags::SUBMIT_MANIFEST_FLEX;
+        tr.reject_manifest_flex = true;
+        tr.auto_retire_status_page = false;
+        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(matches!(b.submit_tunnel(), Some(crate::transport::SubmitTunnel::Deferred)));
+        let acc = import_written_surfaces(&mut b, &mut pages, 4);
+
+        // 1. The records go out in the single-step order: Method 21 refused -> Method 19, and the
+        //    refusal is booked at the finish.
+        let seq0 = b.manifest_seq;
+        let p = b.prepare_submit_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
+        assert!(b.pm4_ring_active() && b.pm4_ring_submit_pinned, "the IB sits in a pinned ring slice");
+        assert_eq!(b.manifest_seq, seq0 + 1, "one sequence number for whichever record the kernel takes");
+        // A purge while the slice is pinned (memory pressure, idle trim, fault) is deferred.
+        b.purge_pm4_ring(true);
+        assert!(b.pm4_ring_active(), "ring kept while a prepared submission holds a slice");
+        let mut sent = Vec::new();
+        let o = {
+            let t = &mut b.transport;
+            send_prepared_submit(&p, &mut |m, i, out| {
+                sent.push(m);
+                t.call_tunnel(m, i, out)
+            })
+        };
+        assert_eq!(sent, vec![method::SUBMIT_MANIFEST_FLEX, method::SUBMIT_MANIFEST]);
+        let f1 = b.finish_prepared_submit(p, o).unwrap();
+        assert!(!b.pm4_ring_submit_pinned);
+        assert!(!b.manifest_flex_active(), "the Method 21 refusal is booked");
+        assert_eq!((b.transport().manifest_flex_attempts, b.transport().manifest_submit_calls), (1, 1));
+        assert_eq!(b.manifest_submit_count, 1);
+        assert_eq!(b.pm4_ring_in_flight_count(), 1);
+
+        // 2. Same through `send_and_finish_prepared_submit` (the Deferred finish): Method 19 only now.
+        let p = b.prepare_submit_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
+        let f2 = b.send_and_finish_prepared_submit(p).unwrap();
+        assert!(f2.value > f1.value);
+        assert_eq!(b.manifest_seq, seq0 + 2);
+        assert_eq!((b.transport().manifest_flex_attempts, b.transport().manifest_submit_calls), (1, 2));
+
+        // A full ring (Busy, nothing queued): the same record is sent again until there is room. No other error is repeated.
+        let p = b.prepare_submit_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
+        let mut sent = Vec::new();
+        let o = {
+            let t = &mut b.transport;
+            send_prepared_submit(&p, &mut |m, i, out| {
+                sent.push((m, i.to_vec()));
+                if sent.len() <= 4 {
+                    return Err(XnuAdrenoError::IoKitError { method: m, status: K_IORETURN_BUSY });
+                }
+                t.call_tunnel(m, i, out)
+            })
+        };
+        assert!(sent.len() == 5 && sent.iter().all(|s| *s == sent[0]), "the record is unchanged");
+        assert_eq!(sent[0].0, method::SUBMIT_MANIFEST);
+        let f3 = b.finish_prepared_submit(p, o).unwrap();
+        assert!(f3.value > f2.value);
+        assert_eq!((b.manifest_seq, b.transport().manifest_submit_calls), (seq0 + 3, 3));
+
+        // The ring purge asked for in step 1 completes once the ring drains (it is not reused).
+        assert!(b.pm4_ring.as_ref().is_none_or(|r| r.pending_purge));
+
+        // 3. A device reset while the call ran unlocked: the submission fails, its ring slice is
+        //    not committed, and the stale ring is freed at the finish.
+        let mut tr3 = MockXnuTransport::default();
+        tr3.params_flags |= params_flags::STATUS_PAGE | params_flags::SUBMIT_MANIFEST;
+        tr3.auto_retire_status_page = false;
+        let mut b3 = XnuAdrenoBackend::new(tr3, 1).unwrap();
+        let f = b3.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
+        let live_before = b3.transport().live_bo_count();
+        let p = b3.prepare_submit_ibs_with_manifest(&[&nop], &[], None, 5_000_000_000).unwrap();
+        assert!(b3.pm4_ring_submit_pinned);
+        b3.transport_mut().faults += 1;
+        b3.transport_mut()
+            .publish_mock_status_page(status_page::FLAG_POISONED, f.value as u32, 0, [0, 0], 1, 0);
+        assert!(b3.poll_status().is_err());
+        assert!(b3.pm4_ring_active(), "the fault purge waits for the prepared submission");
+        let o = {
+            let t = &mut b3.transport;
+            send_prepared_submit(&p, &mut |m, i, out| t.call_tunnel(m, i, out))
+        };
+        assert!(b3.finish_prepared_submit(p, o).is_err());
+        assert_eq!(b3.unlocked_submit_gen_moved_count(), 1);
+        assert!(!b3.pm4_ring_active(), "stale ring freed once the submission let go of it");
+        assert!(b3.transport().live_bo_count() < live_before);
+        let _ = f1;
+    }
+
+    /// The display-hold ticket cycle against the mock kernel, and a kernel without method 22.
+    #[test]
+    fn display_hold_ticket_cycle_and_a_kernel_without_it() {
+        use crate::abi::display_hold;
+        let nop = [0x7010_0001u32, 0u32];
+
+        // 1. A kernel without the hold refuses every operation as unsupported.
+        let mut old = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        assert!(matches!(
+            old.display_hold(display_hold::TAKE, 0),
+            Err(XnuAdrenoError::UnsupportedMethod(m)) if m == method::DISPLAY_HOLD
+        ));
+
+        // 2. With the hold: tickets increase; END binds the last submission since TAKE, 0 when there was none.
+        let mut tr = MockXnuTransport::default();
+        tr.display_hold_offered = true;
+        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
+        let t1 = b.display_hold(display_hold::TAKE, 0).unwrap();
+        let t2 = b.display_hold(display_hold::TAKE, 0).unwrap();
+        assert!(t1 != 0 && t2 > t1);
+        assert_eq!(b.display_hold(display_hold::END, t1).unwrap(), 0);
+        let f = b.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
+        assert_eq!(b.display_hold(display_hold::END, t2).unwrap(), f.value);
+
+        // 3. A ticket ends once; ABANDON releases without a fence; a bad request is refused.
+        assert!(b.display_hold(display_hold::END, t2).is_err());
+        let t3 = b.display_hold(display_hold::TAKE, 0).unwrap();
+        assert_eq!(b.display_hold(display_hold::ABANDON, t3).unwrap(), 0);
+        assert!(b.display_hold(display_hold::ABANDON, t3).is_err());
+        assert!(b.display_hold(display_hold::TAKE, 7).is_err());
+        assert!(b.display_hold(display_hold::END, 0).is_err());
+        assert_eq!(b.display_hold(display_hold::NOTE_SYNC, 0).unwrap(), 1);
+        assert_eq!(b.transport().display_hold_open, 0);
     }
 
     /// The compositor mark is bit 30 of the Submit's `reserved` word, sent only when the
@@ -6952,6 +7117,60 @@ mod tests {
         ));
         let va_64k_4k = alloc3.alloc(ALIGN_64K, PAGE).unwrap();
         assert_eq!(va_64k_4k, PAGE);
+    }
+}
+
+#[cfg(test)]
+mod ring_full_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn error(status: i32) -> Result<usize, XnuAdrenoError> {
+        Err(XnuAdrenoError::IoKitError { method: method::SUBMIT, status })
+    }
+
+    #[test]
+    fn a_ring_that_never_empties_gives_the_error_back() {
+        let (mut calls, limit, began) = (0u32, Duration::from_millis(20), Instant::now());
+        let res = submit_while_ring_full(limit, || {
+            calls += 1;
+            error(K_IORETURN_BUSY)
+        });
+        assert!(matches!(res, Err(XnuAdrenoError::IoKitError { status: K_IORETURN_BUSY, .. })));
+        assert!(began.elapsed() >= limit && calls > 1, "{calls} calls in {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn the_desktop_stands_still_for_three_frames_at_most() {
+        let (limit, began) = (ring_full_limit(true), Instant::now());
+        assert!(limit <= Duration::from_micros(3 * 16_667) && ring_full_limit(false) == RING_FULL_LIMIT);
+        let res = submit_while_ring_full(limit, || error(K_IORETURN_BUSY));
+        assert!(res.is_err() && began.elapsed() < Duration::from_millis(500), "gave up after {:?}", began.elapsed());
+        // room comes with the next piece of work that retires: a submission found busy for some milliseconds goes through
+        let mut calls = 0;
+        let res = submit_while_ring_full(limit, || {
+            calls += 1;
+            if calls < 9 { error(K_IORETURN_BUSY) } else { Ok(8) }
+        });
+        assert_eq!(res.unwrap(), 8);
+    }
+
+    #[test]
+    fn only_busy_is_repeated() {
+        for (answers, calls_made) in [
+            (vec![Ok(8)], 1),
+            (vec![error(-7)], 1),
+            (vec![error(K_IORETURN_BUSY), error(-7)], 2),
+            (vec![error(K_IORETURN_BUSY), error(K_IORETURN_BUSY), Ok(8)], 3),
+        ] {
+            let want = format!("{:?}", answers.last().unwrap());
+            let (mut calls, mut it) = (0, answers.into_iter());
+            let res = submit_while_ring_full(RING_FULL_LIMIT, || {
+                calls += 1;
+                it.next().unwrap()
+            });
+            assert_eq!((format!("{res:?}"), calls), (want, calls_made));
+        }
     }
 }
 

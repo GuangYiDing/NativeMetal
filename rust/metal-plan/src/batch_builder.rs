@@ -35,9 +35,7 @@ fn disable_cache_clean_only() -> bool {
 fn disable_cs_tex_membarrier() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {
-        std::env::var_os("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false)
+        env_switch_on(std::env::var("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER").ok().as_deref())
     })
 }
 
@@ -65,9 +63,7 @@ fn fbf_gmem_enabled() -> bool {
 fn disable_useresource_sp_stages() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {
-        std::env::var_os("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false)
+        env_switch_on(std::env::var("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES").ok().as_deref())
     })
 }
 
