@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// A kernel "for every thread i: out[i] = body(in0[i], in1[i], ...)", built as AIR, compiled by the real pipeline for an Adreno and
+// run on the CPU just before ir3 takes over (nir_exec.hpp).
+#pragma once
+
+#include "air_to_nir_internal.hpp"
+#include "mod_builder.hpp"
+#include "nir_exec.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace nm::air::test {
+
+// The driver's compiler (air_to_nir_cabi.cpp) for one chip; it lives as long as the process.
+inline struct ir3_compiler *test_compiler(uint32_t chip) {
+    struct Destroy { void operator()(struct ir3_compiler *c) const { ir3_compiler_destroy(c); } };
+    struct Made { struct fd_dev_info info{}; std::unique_ptr<struct ir3_compiler, Destroy> compiler; }; // The compiler keeps a pointer to info
+    static std::map<uint32_t, Made> made;
+    auto &[info, c] = made[chip];
+    if (c) return c.get();
+    glsl_type_singleton_init_or_ref();
+    struct fd_dev_id id{};
+    id.chip_id = chip;
+    info = *fd_dev_info_raw(&id);
+    info.props.load_shader_consts_via_preamble = false;
+    struct ir3_compiler_options opts{};
+    opts.disable_cache = true;
+    opts.push_ubo_with_preamble = true;
+    opts.bindless_fb_read_descriptor = -1;
+    opts.bindless_fb_read_slot = -1;
+    opts.storage_16bit = info.props.storage_16bit;
+    opts.storage_8bit = false;
+    opts.uche_trap_base = 0x0001fffffffff000ull;
+    c.reset(ir3_compiler_create(nullptr, &id, &info, &opts));
+    return c.get();
+}
+
+// The A7XX has no slots for single levels of the textures in the heap.
+inline bool has_level_slots(uint32_t chip) { return chip != NM_AIR_CHIP_ADRENO_740 && chip != NM_AIR_CHIP_ADRENO_750; }
+
+// NM_AIR_TEST_CHIP=43050a01 runs the tests that name no chip on the Adreno 740.
+inline uint32_t default_chip() {
+    const char *e = std::getenv("NM_AIR_TEST_CHIP");
+    return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 16)) : NM_AIR_CHIP_ADRENO_829;
+}
+
+enum class Scalar : uint8_t { Int, BF16, F16, F32 };
+struct Type {
+    Scalar s = Scalar::Int;
+    uint32_t bits = 32; // Of an integer: 1 to 128
+    uint32_t n = 1;
+    bool operator<(const Type &o) const { return std::tie(s, bits, n) < std::tie(o.s, o.bits, o.n); }
+    uint32_t scalar_bytes() const { return bits <= 8 ? 1u : bits <= 16 ? 2u : bits <= 32 ? 4u : 8u; }
+    uint32_t bytes() const { return scalar_bytes() * (n == 3 ? 4 : n); }
+    Type of(uint32_t lanes) const { return {s, bits, lanes}; }
+};
+constexpr Type I1{Scalar::Int, 1}, I8{Scalar::Int, 8}, I16{Scalar::Int, 16}, I32{Scalar::Int, 32}, I64{Scalar::Int, 64};
+constexpr Type BF16{Scalar::BF16, 16}, F16{Scalar::F16, 16}, F32{Scalar::F32, 32};
+
+using Bytes = std::vector<uint8_t>;
+template <class T> Bytes to_bytes(const std::vector<T> &v) {
+    Bytes b(v.size() * sizeof(T));
+    if (!b.empty()) std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+template <class T> std::vector<T> from_bytes(const Bytes &b) {
+    std::vector<T> v(b.size() / sizeof(T));
+    if (!v.empty()) std::memcpy(v.data(), b.data(), v.size() * sizeof(T));
+    return v;
+}
+
+constexpr uint32_t kFast = 0xFEu; // The bits LLVM's "fast" sets in a bitcode record
+
+class Kernel {
+public:
+    using Values = std::vector<uint32_t>; // Value ids
+    using Body = std::function<Values(Kernel &, const Values &)>;
+
+    bool fast_math = false;           // The module is compiled with fast math
+    bool hardware = false;            // NirExec::hardware
+    uint32_t workgroup = 64;
+    std::array<uint32_t, 3> grid{};         // Threads to dispatch, instead of a row of count threads; thread i is the one at i in x, y, z order
+    std::array<uint32_t, 3> grid_group{};   // and their threadgroups' size
+    uint32_t wave = 64;               // Lanes of the hardware's wave: 64 or, not on every chip, 128
+    std::vector<AirArgKind> builtins; // uint arguments after the inputs
+    std::vector<AirArgKind> builtins3; // uint3 arguments after those
+    struct StageInArg { AirArgKind kind; uint32_t location; Type type; const char *type_name; };
+    std::vector<StageInArg> stage_in; // Arguments after those
+    const NmAirStageIn *stage_in_from = nullptr; // LoweringOptions::stage_in
+    std::map<uint32_t, Bytes> memory; // Buffers that no argument names. 31 is the table of the others' addresses
+    bool input_is_constant = false;   // Input 0 is a `constant` array of 64 KiB
+    bool input_is_argbuf = false;     // Input 0 is a `device` argument buffer
+    uint32_t global_buffers = 0;      // LoweringOptions::global_addr_buffer_mask
+    struct TextureArg { Texture texture; uint32_t access = 1; bool shader_write = true; }; // access: 0 sample, 1 read, 2 write, 3 read_write; shader_write: MTLTextureUsageShaderWrite
+    std::vector<TextureArg> textures; // [[texture(n)]]; run() writes to them
+    bool texture_levels = true;       // LoweringOptions::texture_level_slots
+    bool textures_in_heap = false;    // The textures are not arguments: they are in the heap, one right after the other, and heap_id(n) is their resource id
+    bool vertex = false;              // A vertex function: its argument is the number of the vertex, out[0] the position and the rest user(locn0), ...
+    bool invariant = false;           // [[position, invariant]]
+    uint32_t chip = default_chip();
+    LoweringResult compiled;          // Of the last run
+    std::set<uint64_t> constant_buffers; // and the buffers that it read through the descriptor of a constant buffer
+
+    uint32_t type(Type t) {
+        auto it = types_.find(t);
+        if (it != types_.end()) return it->second;
+        uint32_t id = 0;
+        if (t.n > 1) id = mb_->t_vec(type(t.of(1)), t.n);
+        else if (t.s == Scalar::Int) id = mb_->t_int(t.bits);
+        else if (t.s == Scalar::F16) id = mb_->t_half();
+        else if (t.s == Scalar::F32) id = mb_->t_float();
+        else {
+            AirType b;
+            b.kind = TypeKind::BFloat16;
+            id = mb_->add_type(b);
+        }
+        return types_[t] = id;
+    }
+    uint32_t pointer(Type t, uint32_t address_space) {
+        const auto key = std::make_pair(t, address_space);
+        auto it = pointers_.find(key);
+        return it != pointers_.end() ? it->second : pointers_[key] = mb_->t_ptr(type(t), address_space);
+    }
+    uint32_t constant(Type t, uint64_t bits) { // The same in every lane; an integer of up to 64 bits as LLVM stores it: sign-extended
+        if (t.s == Scalar::Int && t.bits < 64) bits = static_cast<uint64_t>(static_cast<int64_t>(bits << (64 - t.bits)) >> (64 - t.bits));
+        const auto key = std::make_pair(t, bits);
+        auto it = constants_.find(key);
+        if (it != constants_.end()) return it->second;
+        const uint32_t tid = type(t);
+        const uint32_t v = t.n > 1 ? mb_->add_const_agg(tid, Values(t.n, constant(t.of(1), bits)))
+                         : t.s == Scalar::Int ? mb_->add_const_int(tid, bits) : mb_->add_const_float_bits(tid, bits);
+        if (t.s == Scalar::Int && t.bits > 64 && t.n == 1) mb_->mod.constants.back().data.assign(1, bits); // Bitcode leaves out the upper words that are zero
+        return constants_[key] = v;
+    }
+    uint32_t call(const std::string &name, Type ret, const Values &args, const std::vector<Type> &arg_types, uint32_t flags = 0) {
+        return call(name, type(ret), args, arg_types, flags);
+    }
+    uint32_t call(const std::string &name, uint32_t ret_type, const Values &args, const std::vector<Type> &arg_types, uint32_t flags) {
+        auto it = callees_.find(name);
+        if (it == callees_.end()) {
+            Values t;
+            for (const Type &a : arg_types) t.push_back(type(a));
+            it = callees_.emplace(name, mb_->add_func(name, mb_->t_fn(ret_type, t), true)).first;
+        }
+        AirInst c{};
+        c.kind = InstKind::Call;
+        c.type_id = ret_type;
+        c.aux_type_id = mb_->mod.functions[it->second].func_type_id;
+        c.flags = flags;
+        c.callee_val_id = mb_->mod.functions[it->second].value_id;
+        c.operands = args;
+        if (ret_type != void_) return emit(c);
+        emit_void(c);
+        return 0;
+    }
+    void call_void(const std::string &name, const Values &args, const std::vector<Type> &arg_types) { call(name, void_, args, arg_types, 0); }
+    // A function that returns { first, second }, and one of the two.
+    uint32_t call_pair(const std::string &name, Type first, Type second, const Values &args, const std::vector<Type> &arg_types) {
+        const auto key = std::make_pair(first, second);
+        auto it = pairs_.find(key);
+        if (it == pairs_.end()) it = pairs_.emplace(key, mb_->t_struct({type(first), type(second)})).first;
+        return call(name, it->second, args, arg_types, 0);
+    }
+    uint32_t extract(uint32_t pair, uint32_t field, Type t) {
+        AirInst e{};
+        e.kind = InstKind::ExtractValue;
+        e.type_id = type(t);
+        e.operands = {pair};
+        e.indices = {field};
+        return emit(e);
+    }
+    uint32_t op(InstKind kind, uint32_t opcode, Type ret, const Values &args, uint32_t flags = 0) {
+        AirInst i{};
+        i.kind = kind;
+        i.opcode = opcode;
+        i.type_id = type(ret);
+        i.flags = flags;
+        i.operands = args;
+        return emit(i);
+    }
+    // As the driver's gpuResourceID: the slot, and in the high word how many slots with a level each follow it.
+    uint32_t heap_levels(uint32_t n) const {
+        const TextureArg &t = textures[n];
+        return has_level_slots(chip) && t.shader_write && (t.texture.dim == 4 || t.texture.levels.size() > 1) ? static_cast<uint32_t>(t.texture.levels.size()) : 0;
+    }
+    uint32_t heap_slot(uint32_t n) const { return n ? heap_slot(n - 1) + 1 + heap_levels(n - 1) : 1; }
+    uint64_t heap_id(uint32_t n) const { return heap_slot(n) | uint64_t(heap_levels(n)) << 32; }
+    uint32_t to_pointer(uint32_t address, uint32_t address_space) {
+        AirInst i{};
+        i.kind = InstKind::Cast;
+        i.opcode = 10;
+        i.type_id = pointer(I8, address_space);
+        i.operands = {address};
+        return emit(i);
+    }
+    uint32_t bin(uint32_t opcode, Type t, uint32_t a, uint32_t b, uint32_t flags = 0) { return op(InstKind::BinOp, opcode, t, {a, b}, flags); }
+    uint32_t cast(uint32_t opcode, Type to, uint32_t a) { return op(InstKind::Cast, opcode, to, {a}); }
+    uint32_t splat(uint32_t v, Type to) {
+        for (uint32_t i = 0, all = constant(to, 0); ; all = op(InstKind::InsertElement, 0, to, {all, v, constant(I32, i++)}))
+            if (i == to.n) return all;
+    }
+    uint32_t local(Type t) {
+        AirInst a{};
+        a.kind = InstKind::Alloca;
+        a.type_id = pointer(t, 0);
+        a.aux_type_id = type(t);
+        return emit(a);
+    }
+    // Pointers as values: a choice between two, and a local array of n of them
+    uint32_t choose(uint32_t cond, uint32_t yes, uint32_t no, uint32_t type_id) {
+        AirInst s{};
+        s.kind = InstKind::Select;
+        s.type_id = type_id;
+        s.operands = {cond, yes, no};
+        return emit(s);
+    }
+    uint32_t local_pointers(uint32_t type_id, uint32_t n) {
+        AirInst a{};
+        a.kind = InstKind::Alloca;
+        a.aux_type_id = mb_->t_arr(type_id, n);
+        a.type_id = mb_->t_ptr(a.aux_type_id, 0);
+        return emit(a);
+    }
+    uint32_t load_pointer(uint32_t type_id, uint32_t ptr) {
+        AirInst l{};
+        l.kind = InstKind::Load;
+        l.type_id = type_id;
+        l.alignment = 8;
+        l.operands = {ptr};
+        return emit(l);
+    }
+    uint32_t gep(Type pointee, uint32_t ptr, uint32_t byte_offset, uint32_t address_space) {
+        AirInst g{};
+        g.kind = InstKind::Gep;
+        g.type_id = pointer(pointee, address_space);
+        g.aux_type_id = type(I8);
+        g.operands = {ptr, byte_offset};
+        return emit(g);
+    }
+    uint32_t load(Type t, uint32_t ptr, uint32_t align = 0) {
+        AirInst l{};
+        l.kind = InstKind::Load;
+        l.type_id = type(t);
+        l.alignment = align;
+        l.operands = {ptr};
+        return emit(l);
+    }
+    void store(uint32_t ptr, uint32_t v, uint32_t align = 0) {
+        AirInst s{};
+        s.kind = InstKind::Store;
+        s.alignment = align;
+        s.operands = {ptr, v};
+        emit_void(s);
+    }
+
+    // Blocks: the body starts in block 0; what follows it goes to the block it ends in.
+    uint32_t block() {
+        std::vector<AirBasicBlock> &b = mb_->mod.functions[fidx_].blocks;
+        b.emplace_back();
+        b.back().index = static_cast<uint32_t>(b.size()) - 1;
+        return b.back().index;
+    }
+    void at(uint32_t block) { block_ = block; }
+    void branch(uint32_t to) {
+        AirInst b{};
+        b.kind = InstKind::Br;
+        b.br_true_bb = to;
+        emit_void(b);
+    }
+    void branch(uint32_t cond, uint32_t yes, uint32_t no) {
+        AirInst b{};
+        b.kind = InstKind::Br;
+        b.br_is_cond = true;
+        b.br_cond_val = cond;
+        b.br_true_bb = yes;
+        b.br_false_bb = no;
+        emit_void(b);
+    }
+    void switch_on(uint32_t v, uint32_t otherwise, const std::vector<AirSwitchCase> &cases) { // Case values sign-extended
+        AirInst b{};
+        b.kind = InstKind::Switch;
+        b.operands = {v};
+        b.br_false_bb = otherwise;
+        b.sw_cases = cases;
+        emit_void(b);
+    }
+    uint32_t phi(Type t, const std::vector<AirPhiIncoming> &from) { return phi(type(t), from); }
+    uint32_t phi(uint32_t type_id, const std::vector<AirPhiIncoming> &from) {
+        AirInst p{};
+        p.kind = InstKind::Phi;
+        p.type_id = type_id;
+        p.phi = from;
+        return emit(p);
+    }
+    void set_phi(uint32_t phi, uint32_t n, uint32_t v) { // An incoming value that did not exist yet when the phi was made
+        for (AirBasicBlock &b : mb_->mod.functions[fidx_].blocks)
+            for (AirInst &i : b.insts) if (i.kind == InstKind::Phi && i.value_id == phi) i.phi[n].val_id = v;
+    }
+    uint32_t texture(uint32_t n) const { return params_[params_.size() - textures.size() + n]; }
+    uint32_t buffer(uint32_t n) const { return params_[n]; } // Pointer to element 0 of input n, then of output n - inputs
+
+    // Runs the body for count threads. Throws std::runtime_error when the front end refuses it.
+    std::vector<Bytes> run(const std::vector<Type> &in, const std::vector<Bytes> &data, const std::vector<Type> &out, uint32_t count, const Body &body,
+                           std::vector<Bytes> *inputs_after = nullptr) {
+        mb_ = std::make_unique<ModBuilder>();
+        types_.clear();
+        pointers_.clear();
+        constants_.clear();
+        callees_.clear();
+        pairs_.clear();
+        void_ = mb_->t_void();
+        build(in, out, body); // Constants and callees are numbered before the kernel's own values: the first pass only finds them
+        build(in, out, body);
+        NirExec exec;
+        exec.hardware = hardware;
+        exec.subgroup_size = wave;
+        exec.workgroup_size = {workgroup, 1, 1};
+        exec.num_workgroups = {(count + workgroup - 1) / workgroup, 1, 1};
+        uint32_t threads = exec.num_workgroups[0] * workgroup;
+        if (grid[0]) {
+            exec.grid = grid;
+            exec.workgroup_size = grid_group;
+            for (uint32_t c = 0; c < 3; ++c) exec.num_workgroups[c] = (grid[c] + grid_group[c] - 1) / grid_group[c];
+            threads = grid[0] * grid[1] * grid[2];
+        }
+        if (vertex) {
+            exec.workgroup_size = {count, 1, 1};
+            exec.num_workgroups = {1, 1, 1};
+        }
+        for (size_t i = 0; i < in.size(); ++i) {
+            exec.buffers[i] = data[i];
+            exec.buffers[i].resize(whole_words(std::max<size_t>(data[i].size(), size_t(threads) * in[i].bytes())));
+        }
+        for (size_t i = 0; i < out.size(); ++i) exec.buffers[in.size() + i].resize(whole_words(size_t(threads) * out[i].bytes()));
+        for (const auto &[slot, bytes] : memory) exec.buffers[slot] = bytes;
+        struct Free { void operator()(nir_shader *n) const { ralloc_free(n); } };
+        std::unique_ptr<nir_shader, Free> nir; // Of the attempt that was kept
+        LoweringOptions opts;
+        opts.texture_level_slots = texture_levels && has_level_slots(chip); // As the driver
+        opts.tier2_argbuf = textures_in_heap;
+        opts.stage_in = stage_in_from;
+        opts.global_addr_buffer_mask = global_buffers;
+        opts.capture_disasm = std::getenv("NM_AIR_TEST_ASM") != nullptr;
+        opts.inspect_nir = [&](const nir_shader *n) {
+            nir.reset(nir_shader_clone(nullptr, n));
+            nir_index_ssa_defs(nir_shader_get_entrypoint(nir.get()));
+        };
+        compiled = compile_air_entry_to_ir3(test_compiler(chip), chip, mb_->mod, entry_, opts);
+        if (compiled.status != NM_AIR_OK) throw std::runtime_error("refused: " + compiled.error_detail);
+        if (std::getenv("NM_AIR_TEST_NIR")) std::fputs(text(nir.get()).c_str(), stderr);
+        if (opts.capture_disasm) std::fputs(compiled.disasm_text.c_str(), stderr);
+        static Texture empty; // Slot 0 of the heap
+        exec.views[2 * NirExec::kSetStep] = {&empty, 0};
+        for (uint32_t i = 0; i < textures.size(); ++i) {
+            Texture &t = textures[i].texture;
+            const uint32_t slot = textures_in_heap ? 2 * NirExec::kSetStep + heap_slot(i) : 32 + i;
+            exec.views[slot] = {&t, 0};
+            for (uint32_t l = 0; textures_in_heap && l < heap_levels(i); ++l) exec.views[slot + 1 + l] = {&t, l};
+        }
+        for (const NmAirBinding &b : compiled.meta.bindings) {
+            if (b.kind != NM_AIR_BIND_TEXTURE && b.kind != NM_AIR_BIND_TEXTURE_LEVELS && b.kind != NM_AIR_BIND_TEX_MIP_TABLE) continue;
+            Texture *t = &textures[b.metal_index].texture;
+            if (b.kind == NM_AIR_BIND_TEXTURE) exec.views[b.desc_slot] = {t, 0}; // A7XX moves the textures of a kernel together
+            else if (b.kind == NM_AIR_BIND_TEXTURE_LEVELS) for (uint32_t l = 1; l <= NM_AIR_TEXTURE_LEVEL_SLOTS; ++l) exec.views[b.desc_slot + l - 1] = {t, l}; // Nothing past the last
+            else for (uint32_t l = 0; l < b.buffer_size; ++l) exec.views[b.desc_slot + l] = {t, l};
+        }
+        const bool finished = exec.run(nir.get());
+        constant_buffers = exec.constant_buffers;
+        if (!finished) throw std::runtime_error("not run: " + exec.error + "\n" + text(nir.get()));
+        std::vector<Bytes> r;
+        if (vertex) {
+            for (size_t i = 0; i < out.size(); ++i) r.push_back(to_bytes(exec.outputs[i ? static_cast<uint32_t>(VARYING_SLOT_VAR0 + i - 1) : uint32_t(VARYING_SLOT_POS)]));
+            return r;
+        }
+        for (size_t i = 0; i < out.size(); ++i) {
+            r.push_back(exec.buffers[in.size() + i]);
+            r.back().resize(size_t(count) * out[i].bytes());
+        }
+        if (inputs_after) for (size_t i = 0; i < in.size(); ++i) inputs_after->push_back(exec.buffers[i]);
+        return r;
+    }
+
+    // out[i] = name(in0[i], in1[i], ...)
+    Bytes run_call(const std::string &name, Type ret, const std::vector<Type> &in, const std::vector<Bytes> &data, uint32_t count) {
+        return run(in, data, {ret}, count, [&](Kernel &k, const Values &a) { return Values{k.call(name, ret, a, in, k.fast_math ? kFast : 0u)}; })[0];
+    }
+
+private:
+    std::unique_ptr<ModBuilder> mb_;
+    std::map<Type, uint32_t> types_;
+    std::map<std::pair<Type, uint32_t>, uint32_t> pointers_;
+    std::map<std::pair<Type, uint64_t>, uint32_t> constants_;
+    std::map<std::string, uint32_t> callees_;
+    std::map<std::pair<Type, Type>, uint32_t> pairs_;
+    Values params_;
+    AirEntryPointMeta entry_;
+    uint32_t fidx_ = 0, block_ = 0, void_ = 0;
+
+    static size_t whole_words(size_t bytes) { return (bytes + 15) & ~size_t(15); } // Bytes are read as parts of a word
+
+    static std::string text(const nir_shader *nir) {
+        char *t = nir_shader_as_str(const_cast<nir_shader *>(nir), nullptr);
+        std::string s = t;
+        ralloc_free(t);
+        return s;
+    }
+
+    uint32_t emit(const AirInst &i) { return mb_->emit(fidx_, block_, i); }
+    void emit_void(AirInst i) {
+        i.type_id = void_;
+        mb_->emit(fidx_, block_, std::move(i), false);
+    }
+
+    void build_vertex(const std::vector<Type> &out, const Body &body) {
+        Values fields;
+        for (const Type &t : out) fields.push_back(type(t));
+        const uint32_t result = mb_->t_struct(fields);
+        fidx_ = mb_->add_func("k", mb_->t_fn(result, {type(I32)}), false);
+        mb_->mod.fast_math_enabled = fast_math;
+        const uint32_t undef = mb_->add_const_undef(result);
+        mb_->begin_func_body(fidx_, 1);
+        block_ = 0;
+        params_ = mb_->mod.functions[fidx_].arg_value_ids;
+        const Values r = body(*this, params_);
+        AirInst ret{};
+        ret.kind = InstKind::Ret;
+        ret.type_id = result;
+        ret.operands = {undef};
+        entry_ = AirEntryPointMeta{};
+        entry_.stage = AirStage::Vertex;
+        entry_.func_val_id = mb_->mod.functions[fidx_].value_id;
+        entry_.func_name = "k";
+        entry_.inputs = {make_sys_arg(0, AirArgKind::VertexId)};
+        for (uint32_t i = 0; i < out.size(); ++i) {
+            AirInst put{};
+            put.kind = InstKind::InsertValue;
+            put.type_id = result;
+            put.operands = {ret.operands[0], r[i]};
+            put.indices = {i};
+            ret.operands = {emit(put)};
+            AirOutputMeta o;
+            o.struct_elem_index = i;
+            o.kind = i ? AirOutputKind::VertexOutput : AirOutputKind::Position;
+            o.invariant = !i && invariant;
+            if (i) o.stage_io_tag = "user(locn" + std::to_string(i - 1) + ")";
+            o.type_name = "float4";
+            entry_.outputs.push_back(o);
+        }
+        mb_->emit(fidx_, block_, ret, false);
+        mb_->mod.entries = {entry_};
+        mb_->mod.precompute_type_layouts();
+    }
+
+    void build(const std::vector<Type> &in, const std::vector<Type> &out, const Body &body) {
+        if (vertex) return build_vertex(out, body);
+        Values params;
+        const uint32_t space0 = input_is_constant ? 2 : 1;
+        for (size_t i = 0; i < in.size(); ++i) params.push_back(pointer(in[i], i ? 1 : space0));
+        for (const Type &t : out) params.push_back(pointer(t, 1));
+        params.push_back(type(I32.of(grid[0] ? 3 : 1)));
+        for (size_t i = 0; i < builtins.size(); ++i) params.push_back(type(I32));
+        for (size_t i = 0; i < builtins3.size(); ++i) params.push_back(type(I32.of(3)));
+        for (const StageInArg &a : stage_in) params.push_back(type(a.type));
+        for (size_t i = 0; i < textures.size() && !textures_in_heap; ++i) params.push_back(pointer(I8, 1));
+        fidx_ = mb_->add_func("k", mb_->t_fn(void_, params), false);
+        mb_->mod.fast_math_enabled = fast_math;
+        mb_->begin_func_body(fidx_, 1);
+        block_ = 0;
+        params_ = mb_->mod.functions[fidx_].arg_value_ids;
+        uint32_t tid = params_[in.size() + out.size()];
+        if (grid[0]) {
+            const auto axis = [&](uint32_t c) { return op(InstKind::ExtractElement, 0, I32, {tid, constant(I32, c)}); };
+            tid = bin(0, I32, axis(0), bin(2, I32, constant(I32, grid[0]), bin(0, I32, axis(1), bin(2, I32, constant(I32, grid[1]), axis(2)))));
+        }
+        auto at = [&](uint32_t ptr, Type t, uint32_t space = 1) {
+            AirInst g{};
+            g.kind = InstKind::Gep;
+            g.type_id = pointer(t, space);
+            g.aux_type_id = type(t);
+            g.operands = {ptr, tid};
+            return emit(g);
+        };
+        Values v;
+        for (size_t i = 0; i < in.size(); ++i) v.push_back(load(in[i], at(params_[i], in[i], i ? 1 : space0)));
+        for (size_t i = 0; i < builtins.size() + builtins3.size() + stage_in.size(); ++i) v.push_back(params_[in.size() + out.size() + 1 + i]);
+        const Values r = body(*this, v);
+        for (size_t i = 0; i < out.size(); ++i) store(at(params_[in.size() + i], out[i]), r[i]);
+        AirInst ret{};
+        ret.kind = InstKind::Ret;
+        emit_void(ret);
+        entry_ = AirEntryPointMeta{};
+        entry_.stage = AirStage::Compute;
+        entry_.func_val_id = mb_->mod.functions[fidx_].value_id;
+        entry_.func_name = "k";
+        entry_.reqd_workgroup_size[0] = workgroup;
+        entry_.reqd_workgroup_size[1] = entry_.reqd_workgroup_size[2] = 1;
+        if (grid[0]) for (uint32_t c = 0; c < 3; ++c) entry_.reqd_workgroup_size[c] = 0; // Known at the dispatch
+        uint32_t n = 0;
+        for (const Type &t : in) { entry_.inputs.push_back(make_buf_arg(n, n, 1, 0, t.bytes())); ++n; }
+        for (const Type &t : out) { entry_.inputs.push_back(make_buf_arg(n, n, 1, 0, t.bytes())); ++n; }
+        if (input_is_constant) entry_.inputs[0] = make_buf_arg(0, 0, 2, 65536, in[0].bytes()), entry_.inputs[0].access = 1;
+        if (input_is_argbuf) entry_.inputs[0].kind = AirArgKind::ArgumentBuffer;
+        entry_.inputs.push_back(make_sys_arg(n++, AirArgKind::ThreadPosInGrid));
+        for (AirArgKind k : builtins) entry_.inputs.push_back(make_sys_arg(n++, k));
+        for (AirArgKind k : builtins3) entry_.inputs.push_back(make_sys_arg(n++, k));
+        for (const StageInArg &a : stage_in) {
+            entry_.inputs.push_back(make_sys_arg(n++, a.kind));
+            entry_.inputs.back().location_index = a.location;
+            entry_.inputs.back().has_location_index = a.kind == AirArgKind::VertexInput;
+            entry_.inputs.back().type_name = a.type_name;
+        }
+        for (uint32_t i = 0; i < textures.size() && !textures_in_heap; ++i) {
+            AirArgMeta a = make_sys_arg(n++, AirArgKind::Texture);
+            a.location_index = i;
+            a.has_location_index = true;
+            a.access = textures[i].access;
+            a.tex_dim = textures[i].texture.dim;
+            a.tex_array = textures[i].texture.array;
+            entry_.inputs.push_back(a);
+        }
+        mb_->mod.entries = {entry_};
+        mb_->mod.precompute_type_layouts();
+    }
+};
+
+} // namespace nm::air::test

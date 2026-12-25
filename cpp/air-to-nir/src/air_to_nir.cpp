@@ -2871,6 +2871,7 @@ private:
 
     // A type of floating point values in NIR: not bfloat.
     bool is_fp_type(uint32_t tid) const {
+        if (tid == kRawFloatType) return true;
         if (tid >= cur_mod_->types.size()) return false;
         const AirType &t = cur_mod_->types[tid];
         if (t.kind == TypeKind::Vector) return is_fp_type(t.elem_type);
@@ -3064,13 +3065,18 @@ private:
     }
 
     bool get_vec_info(uint32_t tid, uint32_t &ncomp, uint32_t &bit_size, bool &is_fp) const {
-        if (tid >= cur_mod_->types.size()) return false;
-        if (is_simdgroup_matrix_type(tid)) {
-            const AirType &t = cur_mod_->types[tid];
-            const AirType &et = cur_mod_->types[t.elem_type];
+        if (tid >= kRawIntType) {
+            ncomp = 1;
+            bit_size = tid - kRawIntType;
+            is_fp = false;
+            return true;
+        }
+        if (tid >= cur_mod_->types.size() || is_too_wide_int(tid)) return false;
+        if (is_simdgroup_matrix_type(tid)) { // A lane holds two of the 64
+            const uint32_t elem = cur_mod_->types[tid].elem_type;
             ncomp = 2u;
-            bit_size = nir_bit_size_for_scalar(et);
-            is_fp = is_fp_type(t.elem_type);
+            bit_size = nir_bit_size_for_scalar(cur_mod_->types[elem]);
+            is_fp = is_fp_type(elem);
             return true;
         }
         if (is_simdgroup_event_ptr_type(tid)) {
@@ -3085,9 +3091,8 @@ private:
                                   t.count == 4 || t.count == 8 || t.count == 16);
             if (t.elem_type >= cur_mod_->types.size() || !valid_w) return false;
             const AirType &et = cur_mod_->types[t.elem_type];
-            if (et.kind != TypeKind::Half && et.kind != TypeKind::Float &&
-                et.kind != TypeKind::Double && et.kind != TypeKind::Integer &&
-                !(bf16_lowering_enabled() && et.kind == TypeKind::BFloat16)) {
+            if (et.kind != TypeKind::Half && et.kind != TypeKind::BFloat16 && et.kind != TypeKind::Float &&
+                et.kind != TypeKind::Double && et.kind != TypeKind::Integer) {
                 return false;
             }
             ncomp = static_cast<uint32_t>(t.count);
@@ -3095,12 +3100,11 @@ private:
             is_fp = is_fp_type(t.elem_type);
             return true;
         }
-        if (t.kind == TypeKind::Half || t.kind == TypeKind::Float ||
-            t.kind == TypeKind::Double || t.kind == TypeKind::Integer ||
-            (bf16_lowering_enabled() && t.kind == TypeKind::BFloat16)) {
-            ncomp = 1;
+        if (t.kind == TypeKind::Half || t.kind == TypeKind::BFloat16 || t.kind == TypeKind::Float ||
+            t.kind == TypeKind::Double || t.kind == TypeKind::Integer) {
+            ncomp = (t.kind == TypeKind::Integer && t.bit_width > 64u) ? 2 : 1; // Two words of 64 bits (air_int.hpp)
             bit_size = nir_bit_size_for_scalar(t);
-            is_fp = (t.kind != TypeKind::Integer && t.kind != TypeKind::BFloat16);
+            is_fp = is_fp_type(tid);
             return true;
         }
         return false;
@@ -3832,7 +3836,8 @@ private:
                 } else if (((arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
                              arg.buffer_size > 0u && arg.buffer_size <= 65536u) ||
                             (arg.arg_name == "spvDynamicOffsets" && !(arg.access & NM_AIR_ACCESS_WRITE) &&
-                             arg.buffer_size <= 65536u && can_use_direct_st6_ubo()))) {
+                             arg.buffer_size <= 65536u && can_use_direct_st6_ubo())) &&
+                           !(arg.location_index < 31u && (stage_in_buffers_ >> arg.location_index & 1u))) {
                     av.ptr.kind = PtrKind::ConstantBuffer;
                     av.ptr.argbuf_name = arg.arg_name;
                     const uint32_t direct_ubo_idx = alloc_direct_st6_ubo_idx();
@@ -4702,29 +4707,30 @@ private:
             uint32_t nc = 1, bs = 32;
             bool fp = false;
             get_vec_info(c.type_id, nc, bs, fp);
-            av.ssa = nir_undef(&b_, nc, bs);
+            av.ssa = undef_lanes(nc, bs, int_width(c.type_id));
             return av;
         }
         if (c.kind == ValueKind::ConstInt) {
-            const uint32_t bs = nir_bit_size_for_scalar(cur_mod_->types[c.type_id]);
-            if (bs == 1) av.ssa = nir_imm_bool(&b_, (c.int_val & 1u) != 0);
-            else av.ssa = nir_imm_intN_t(&b_, c.int_val, bs);
+            const uint32_t w = int_width(c.type_id);
+            if (w > 64u) {
+                nir_def *hi = nir_imm_int64(&b_, static_cast<int64_t>(high_word(c, w)));
+                av.ssa = nir_vec2(&b_, nir_imm_int64(&b_, static_cast<int64_t>(c.int_val)), hi);
+            } else {
+                av.ssa = nir_imm_intN_t(&b_, c.int_val & ints::mask(w), ints::container(w)); // The constant is stored sign-extended
+            }
             return av;
         }
         if (c.kind == ValueKind::ConstFloat) {
             av.ssa = make_scalar_const_float(c.type_id, c.int_val);
             return av;
         }
-        if (!bf16_lowering_enabled() && type_uses_bfloat(c.type_id)) {
-            (void)fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat constant (BF16 lowering not implemented)");
-            return av;
-        }
         if (c.kind == ValueKind::ConstDataSeq) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            const uint32_t held = (t.kind == TypeKind::Vector) ? held_places(c.type_id) : 0u;
+            if (held > 0u && held <= 16u) {
                 const AirType &et = cur_mod_->types[t.elem_type];
                 nir_def *lanes[16];
-                for (size_t i = 0; i < t.count; ++i) {
+                for (size_t i = 0; i < held; ++i) {
                     const uint64_t dv = i < c.data.size() ? c.data[i] : 0;
                     if (is_fp_type(t.elem_type)) {
                         lanes[i] = make_scalar_const_float(t.elem_type, dv);
@@ -4734,7 +4740,7 @@ private:
                                              : nir_imm_intN_t(&b_, dv, bs);
                     }
                 }
-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
+                av.ssa = vec_or_fail(lanes, held);
                 return av;
             }
             if (t.kind == TypeKind::Array) {
@@ -4751,14 +4757,15 @@ private:
         }
         if (c.kind == ValueKind::ConstAggregate) {
             const AirType &t = cur_mod_->types[c.type_id];
-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
+            const uint32_t held = (t.kind == TypeKind::Vector) ? held_places(c.type_id) : 0u;
+            if (held > 0u && held <= 16u) {
                 nir_def *lanes[16];
-                for (size_t i = 0; i < t.count; ++i) {
+                for (size_t i = 0; i < held; ++i) {
                     AirVal ev = get_val(fn, empty_map_, i < c.elems.size() ? c.elems[i] : 0);
                     lanes[i] = ev.ssa ? nir_channel(&b_, ev.ssa, 0)
                                       : nir_imm_zero(&b_, 1, nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]));
                 }
-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
+                av.ssa = vec_or_fail(lanes, held);
                 return av;
             }
             av.is_agg = true;
@@ -4956,7 +4963,12 @@ private:
             }
         };
         const AirType &t = cur_mod_->types[c.type_id];
-        if (c.kind == ValueKind::ConstInt || c.kind == ValueKind::ConstFloat) {
+        if (c.kind == ValueKind::ConstInt) {
+            const uint32_t w = int_width(c.type_id);
+            const uint64_t lo = c.int_val & ints::mask(w), hi = high_word(c, w);
+            write_bytes(byte_off, &lo, std::min<size_t>((w + 7u) / 8u, 8));
+            if (w > 64u && w <= 128u) write_bytes(byte_off + 8u, &hi, (w - 64u + 7u) / 8u);
+        } else if (c.kind == ValueKind::ConstFloat) {
             const uint32_t sz = cur_mod_->type_size_bytes(c.type_id);
             write_bytes(byte_off, &c.int_val, std::min<size_t>(sz, 8));
         } else if (c.kind == ValueKind::ConstDataSeq) {
@@ -5303,9 +5315,7 @@ private:
         uint32_t nc = 1, bs = 32;
         bool fp = false;
         if (!get_vec_info(res_tid, nc, bs, fp) || nc > 16) return nullptr;
-        const bool is_half = (cur_mod_->types[res_tid].kind == TypeKind::Half ||
-                              (cur_mod_->types[res_tid].kind == TypeKind::Vector &&
-                               cur_mod_->types[cur_mod_->types[res_tid].elem_type].kind == TypeKind::Half));
+        const bool is_half = is_half_type(res_tid);
         const uint32_t mem_bs = is_half ? 16u : bs;
         const uint32_t elem_bytes = std::max(1u, mem_bs / 8u);
         const auto &words = it->second;
@@ -5761,9 +5771,23 @@ private:
         if (!get_vec_info(res_tid, nc, bs, fp)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported load result type");
         }
-        const bool is_half_mem = (cur_mod_->types[res_tid].kind == TypeKind::Half ||
-                                  (cur_mod_->types[res_tid].kind == TypeKind::Vector &&
-                                   cur_mod_->types[cur_mod_->types[res_tid].elem_type].kind == TypeKind::Half));
+        if (is_written_argbuf(ptr)) return lower_load(address_of_argbuf(ptr), res_tid, align, out);
+        if (is_odd_memory_int(ptr, res_tid, nc)) {
+            const uint32_t w = int_width(res_tid), bytes = (w + 7u) / 8u;
+            if (nc != 1u || w > 64u) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported load of " + std::to_string(nc) + " integers of " + std::to_string(w) + " bits");
+            nir_def *all = nullptr;
+            for (uint32_t at = 0; at < bytes;) {
+                const uint32_t n = odd_piece(bytes - at, bytes, align);
+                AirVal piece;
+                if (!lower_load(advanced(&b_, ptr, at), raw_int_type(n * 8u), align ? std::min(align, n) : n, piece)) return false;
+                nir_def *v = nir_ishl_imm(&b_, ints::resize_unsigned(&b_, piece.ssa, bs), static_cast<int>(at * 8u));
+                all = all ? nir_ior(&b_, all, v) : v;
+                at += n;
+            }
+            out.ssa = ints::wrap(&b_, all, w);
+            return true;
+        }
+        const bool is_half_mem = is_half_type(res_tid);
         const uint32_t load_bs = (is_half_mem && !opts_.allow_fp16) ? 16u : (bs == 1 ? 8u : bs);
         const uint32_t eff_align = std::max(1u, align ? align : (load_bs / 8u));
         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
@@ -8481,7 +8505,7 @@ private:
             decode_air_barrier_args(is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, modes, sem, mscope);
             idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
             if (modes != 0 && sem != 0 && mscope > SCOPE_INVOCATION) {
-                idx.memory_scope = (is_simd && func_uses_sgm_ && mscope < SCOPE_WORKGROUP)
+                idx.memory_scope = (is_simd && simd32() && mscope < SCOPE_WORKGROUP)
                                        ? SCOPE_WORKGROUP
                                        : mscope;
                 idx.memory_semantics = sem;
@@ -9479,13 +9503,13 @@ private:
         if (op == "air.simd_all" && a0()) {
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_all(&b_, 1, cond);
+            out.ssa = simd32_vote_all(cond);
             return true;
         }
         if (op == "air.simd_any" && a0()) {
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_any(&b_, 1, cond);
+            out.ssa = simd32() ? nir_ine_imm(&b_, simd32_ballot(cond), 0) : _nir_build_vote_any(&b_, 1, cond);
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
@@ -10383,11 +10407,8 @@ private:
                     if (inst.opcode == 32 || inst.opcode == 33) {
                         const bool is_ne = (inst.opcode == 33);
                         auto cmp_ptrs_eq = [&](auto &self, const PointerRef &a, const PointerRef &b) -> nir_def * {
-                            if (a.kind == PtrKind::Invalid && b.kind == PtrKind::Invalid) {
-                                return nir_imm_true(&b_);
-                            }
-                            if (a.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, b);
-                            if (b.kind == PtrKind::Invalid) return ptr_is_null(ptr_is_null, a);
+                            if (points_to_nothing(a)) return ptr_is_null(ptr_is_null, b);
+                            if (points_to_nothing(b)) return ptr_is_null(ptr_is_null, a);
                             if (a.kind == PtrKind::Selected && a.sel_cond && a.sel_true && a.sel_false) {
                                 PointerRef at = *a.sel_true, af = *a.sel_false;
                                 if (!at.byte_offset) at.byte_offset = a.byte_offset;
@@ -13644,12 +13665,12 @@ private:
             if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
                 return nir_bcsel(&b_, p.sel_cond, self(self, *p.sel_true), self(self, *p.sel_false));
             }
-            return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid);
+            return nir_imm_bool(&b_, p.is_null_tex || points_to_nothing(p));
         };
         auto resolve_ptr_base_id = [&](auto &self, const PointerRef &p,
                                        const std::vector<PointerRef> &bases,
                                        nir_def *&out_id) -> bool {
-            if (p.kind == PtrKind::Invalid || (p.kind == PtrKind::Texture && p.is_null_tex)) {
+            if (points_to_nothing(p) || (p.kind == PtrKind::Texture && p.is_null_tex)) {
                 out_id = nir_imm_int(&b_, 0);
                 return true;
             }
@@ -13708,14 +13729,14 @@ private:
                     ss.has_ptr_tmpl = true;
                     if (vid != 0u) ptr_templates[vid] = tmpl;
                 }
-                if (dv.ptr.null_tex_cond || dv.ptr.is_null_tex || dv.ptr.kind == PtrKind::Invalid) {
+                if (dv.ptr.null_tex_cond || dv.ptr.is_null_tex || points_to_nothing(dv.ptr)) {
                     ss.has_null_state = true;
                 }
                 // The address of a global pointer holds its byte offset already, so none is kept next to it. A selection can
                 // have global pointers among its places: whoever loads the slot finds their address here as well.
                 nir_def *slot_offset = dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0);
                 if (ss.global_va_var) {
-                    if (dv.ptr.kind == PtrKind::Invalid) {
+                    if (points_to_nothing(dv.ptr)) {
                         nir_store_var(&b_, ss.global_va_var, nir_imm_int64(&b_, 0), 1);
                     } else if (dv.ptr.kind == PtrKind::GlobalAddr) {
                         nir_store_var(&b_, ss.global_va_var, effective_global_va(dv.ptr), 1);

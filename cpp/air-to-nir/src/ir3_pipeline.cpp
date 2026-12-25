@@ -11833,6 +11833,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (opts.capture_nir) {
         res.nir_text = nir_to_string(nir);
     }
+    if (opts.inspect_nir) opts.inspect_nir(nir);
 
     static const bool s_small_tpg_single = []() {
         const char *e = std::getenv("NM_AIR_SMALL_TPG_SINGLE");
