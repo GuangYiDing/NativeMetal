@@ -12,13 +12,14 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", 
 AIR_DIR = os.path.join(REPO_ROOT, "cpp", "air-to-nir")
 GOLDEN_DIR = "/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture"
 IR3_DISASM = os.path.join(GOLDEN_DIR, "tools", "ir3-disasm")
+BUILD_TAG = '-DNM_AIR_BUILD_TAG="aaaaaaaaaaaa"'  # any 12 hex digits (compiler_revision.h)
 
 
 def find_mesa_host(mesa_src, mesa_build):
     if mesa_src and mesa_build and os.path.isfile(os.path.join(mesa_build, "src/compiler/nir/libnir.a")):
         return mesa_src, mesa_build
-    cand_src = "/tmp/mesa-host-85fda3b36405/src"
-    cand_bld = "/tmp/mesa-host-85fda3b36405/build"
+    cand_src = "/tmp/mesa-host-1b7dfc3d56f4/src"
+    cand_bld = "/tmp/mesa-host-1b7dfc3d56f4/build"
     if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
         return cand_src, cand_bld
     return None, None
@@ -58,7 +59,7 @@ def main():
         # 2. Test C ABI stub mode (no Mesa) compiles cleanly with -Wall -Wextra -Werror
         cabi_nomesa = os.path.join(tmp, "libair_to_nir_nomesa.o")
         subprocess.check_call([
-            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
+            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", BUILD_TAG, "-c",
             "-I", os.path.join(AIR_DIR, "include"),
             "-I", os.path.join(AIR_DIR, "src"),
             os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
@@ -66,13 +67,43 @@ def main():
         ])
         cache_nomesa = os.path.join(tmp, "libair_cache_nomesa.o")
         subprocess.check_call([
-            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
+            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", BUILD_TAG, "-c",
             "-I", os.path.join(AIR_DIR, "include"),
             "-I", os.path.join(AIR_DIR, "src"),
             os.path.join(AIR_DIR, "src", "air_cache.cpp"),
             "-o", cache_nomesa,
         ])
         print("[PASS] Zero-Mesa C ABI + Atomic Cache build check")
+
+        # Many threads and one compiler, and the read-only pack from store to reader: stand-ins for the compiler, no Mesa.
+        # clang++, because the thread checker of older g++ does not start on kernels with a wide address layout.
+        shared_bin, shared_dir = os.path.join(tmp, "test_air_shared_compile"), os.path.join(tmp, "shared")
+        for sanitizer in ("address,undefined", "thread"):
+            subprocess.check_call([
+                "clang++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror", BUILD_TAG, f"-fsanitize={sanitizer}",
+                "-I", os.path.join(AIR_DIR, "include"), "-I", os.path.join(AIR_DIR, "src"),
+                os.path.join(AIR_DIR, "tests", "test_air_shared_compile.cpp"),
+                *(os.path.join(AIR_DIR, "src", f) for f in ("air_cache.cpp", "mtlb_parser.cpp", "bitcode_reader.cpp", "air_metadata.cpp")),
+                "-lpthread", "-o", shared_bin,
+            ])
+            os.makedirs(os.path.join(shared_dir, sanitizer))
+            subprocess.check_call([shared_bin, os.path.join(shared_dir, sanitizer)])
+        subprocess.check_call([sys.executable, os.path.join(AIR_DIR, "tests", "test_air_pack.py")])
+
+        # The programs of a binary archive, by two versions of the driver
+        archive_dir = os.path.join(tmp, "archive")
+        os.makedirs(archive_dir)
+        for tag, args_of_version in (("a" * 12, []), ("b" * 12, ["other"])):
+            archive_bin = os.path.join(tmp, "test_air_archive_" + tag)
+            subprocess.check_call([
+                "clang++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror",
+                f'-DNM_AIR_BUILD_TAG="{tag}"', "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-I", os.path.join(AIR_DIR, "include"), "-I", os.path.join(AIR_DIR, "src"),
+                os.path.join(AIR_DIR, "tests", "test_air_archive.cpp"),
+                *(os.path.join(AIR_DIR, "src", f) for f in ("air_cache.cpp", "mtlb_parser.cpp")),
+                "-lpthread", "-o", archive_bin,
+            ])
+            subprocess.check_call([archive_bin, archive_dir] + args_of_version)
 
         if not mesa_src:
             print("[SKIP] Live Mesa NIR->IR3 test (pass --mesa-src/--mesa-build to enable)")
@@ -85,7 +116,7 @@ def main():
         mesa_cxxflags = [
             "g++", "-std=c++20", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined",
-            "-DNM_AIR_HAS_MESA=1", "-DNDEBUG",
+            "-DNM_AIR_HAS_MESA=1", "-DNDEBUG", BUILD_TAG,
             "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
             "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
             "-I", os.path.join(AIR_DIR, "include"),
@@ -298,10 +329,26 @@ def main():
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_cache.cpp")] + cache_objs + mesa_libs + ["-o", cache_bin])
         subprocess.check_call([cache_bin, args.boundary_metallib, args.suite_metallib, cache_dir])
 
+        # The real compiler by 1, 4 and 8 threads: the machine code of one thread alone
+        shared_bin = os.path.join(tmp, "test_air_shared_compile_mesa")
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_shared_compile.cpp")] + cache_objs + mesa_libs + ["-o", shared_bin])
+        subprocess.check_call([shared_bin, args.boundary_metallib, args.suite_metallib])
+
         # 6. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
         v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + cache_objs + mesa_libs + ["-o", v6_unit_bin])
         subprocess.check_call([v6_unit_bin])
+
+        # 7. Single operations run on the CPU as the front end built them, against 128-bit integers and long double of the host
+        exec_bin = os.path.join(tmp, "test_air_exec")
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_exec.cpp")] + cache_objs + mesa_libs + ["-o", exec_bin])
+        subprocess.check_call([exec_bin])
+
+        # 8. Whole functions run on the CPU in the same way
+        for name in ("test_air_indirect", "test_air_patch", "test_air_stage_in", "test_air_barycentric"):
+            test_bin = os.path.join(tmp, name)
+            subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", name + ".cpp")] + cache_objs + mesa_libs + ["-o", test_bin])
+            subprocess.check_call([test_bin])
 
     print("\nALL AIR -> NIR -> ADRENO 740 IR3 TESTS PASSED!")
     return 0

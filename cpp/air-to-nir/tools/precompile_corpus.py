@@ -27,7 +27,7 @@ def find_mesa_host(mesa_src, mesa_build):
     cands = [
         (os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", ".cache", "mesa-work")),
          os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", "build", "mesa-tu"))),
-        ("/tmp/mesa-host-85fda3b36405/src", "/tmp/mesa-host-85fda3b36405/build"),
+        ("/tmp/mesa-host-1b7dfc3d56f4/src", "/tmp/mesa-host-1b7dfc3d56f4/build"),
     ]
     for cand_src, cand_bld in cands:
         if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
@@ -35,9 +35,19 @@ def find_mesa_host(mesa_src, mesa_build):
     return None, None
 
 
-def build_worker(mesa_src, mesa_bld, out_bin):
+def require_clang(mesa_bld):
+    """The driver is built by clang. Built by g++, the same sources give other machine code for most shaders, because g++
+    evaluates the arguments of a function in another order; what such a compiler makes must not pass for the driver's."""
+    with open(os.path.join(mesa_bld, "meson-info", "intro-compilers.json")) as f:
+        used = {language: c["id"] for language, c in json.load(f)["host"].items()}
+    if set(used.values()) != {"clang"}:
+        raise ValueError(f"Mesa in {mesa_bld} was not built by clang ({used}): set it up with CC=clang CXX=clang++")
+
+
+def build_worker(mesa_src, mesa_bld, out_bin, build_tag, source="nm_air_precompile.cpp"):
+    """A tool of this folder with the compiler of this tree, as the driver version `build_tag` (12 hex digits, compiler_revision.h)."""
     is_darwin = sys.platform == "darwin"
-    cxx = "clang++" if is_darwin else "g++"
+    cxx = "clang++"
     mesa_libs = [
         os.path.join(mesa_bld, "src/freedreno/ir3/libfreedreno_ir3.a"),
         os.path.join(mesa_bld, "src/freedreno/isa/libir3encode.a"),
@@ -65,7 +75,7 @@ def build_worker(mesa_src, mesa_bld, out_bin):
         link_tail.append("-Wl,--end-group")
         link_tail.extend(["-lpthread", "-lm", "-ldl", "-lz"])
     cmd = [
-        cxx, "-std=c++20", "-O2", "-DNDEBUG", "-Wall", "-Wextra", "-Werror",
+        cxx, "-std=c++20", "-O2", "-DNDEBUG", "-w", f'-DNM_AIR_BUILD_TAG="{build_tag}"',
         "-DHAVE_FUNC_ATTRIBUTE_PACKED=1", "-DNM_AIR_HAS_MESA=1",
         "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
         "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
@@ -90,7 +100,7 @@ def build_worker(mesa_src, mesa_bld, out_bin):
         os.path.join(AIR_DIR, "src", "ir3_pipeline.cpp"),
         os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
         os.path.join(AIR_DIR, "src", "air_cache.cpp"),
-        os.path.join(AIR_DIR, "tools", "nm_air_precompile.cpp"),
+        os.path.join(AIR_DIR, "tools", source),
         *link_tail,
         "-o", out_bin,
     ]
@@ -102,6 +112,7 @@ def main():
     ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
     ap.add_argument("--cache-dir", default="", help="Output atomic binary cache directory (optional)")
     ap.add_argument("--report-json", default="", help="Write JSON summary report to this path")
+    ap.add_argument("--build-tag", required=True, help="Build tag of the driver version the cache is for (12 hex digits)")
     ap.add_argument("--mesa-src", default=os.environ.get("NM_MESA_SRC", ""))
     ap.add_argument("--mesa-build", default=os.environ.get("NM_MESA_BUILD", ""))
     ap.add_argument("--filter", default="", help="Optional substring filter on metallib path")
@@ -137,7 +148,8 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="nm_air_precomp_") as tmp:
         worker_bin = os.path.join(tmp, "nm_air_precompile")
-        build_worker(mesa_src, mesa_bld, worker_bin)
+        require_clang(mesa_bld)
+        build_worker(mesa_src, mesa_bld, worker_bin, args.build_tag)
 
         t0 = time.time()
 

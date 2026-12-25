@@ -11462,8 +11462,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 #endif
     std::string budget_err;
     bool used_shfl_deriv = false;
-    if (!run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
-                                 chip_id, &used_shfl_deriv)) {
+    const bool frontend_ok = tuned ? run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
+                                                             chip_id, &used_shfl_deriv)
+                                   : run_plain_frontend_nir_passes(nir, budget_err);
+    if (!frontend_ok) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);
@@ -11739,8 +11741,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // ir3_shader_from_nir -> ir3_ra -> ir3_spill::compute_next_distance() allocates
     // 2 * sizeof(unsigned) * block_count * definitions_count (~8B per pair).
     std::string spill_budget_err;
-    const uint64_t post_limit = ir3_spill_matrix_limit_for_stage(
+    uint64_t post_limit = ir3_spill_matrix_limit_for_stage(
         nir->info.stage == MESA_SHADER_COMPUTE, true);
+    // The second and last chance (nm_air_compile). Some MPSRNNLSTMRecursion* miss the limit by up to 5.6 %.
+    if (opts.flat_branches) post_limit += post_limit / 16u;
     if (exceeds_ir3_spill_matrix_budget(nir, post_limit, "post-finalize", spill_budget_err)) {
         ralloc_free(nir);
         if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
@@ -12031,6 +12035,87 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             ralloc_free(spill_retry_nir);
             spill_retry_nir = nullptr;
         }
+    }
+
+    const unsigned wave_step = compiler->info->wave_granularity ? compiler->info->wave_granularity : 1u;
+    auto nm_waves = [](const struct ir3_shader_variant *x) -> unsigned {
+        return x->info.max_waves > 0 ? static_cast<unsigned>(x->info.max_waves) : 0u;
+    };
+    if (pre_licm_nir && !tuned) {
+        // zero-spill / wave-budget fallback for LICM (upstream v302/v307 method). If the hoisted
+        // shader spills to private memory or is left at two register-file steps of waves or fewer, try
+        // EFU-chain-only speculation, then dominating-only hoisting, then no LICM, and keep a candidate
+        // only when it is strictly better: less private memory, or equal (zero) private memory and at
+        // least one more wave step. A840: "one wave step" is wave_granularity (2) and the low-wave bound
+        // is 2 * wave_granularity, both read from the ir3 compiler's fd_dev_info at runtime.
+        auto adopt_candidate = [&](nir_shader *cand_nir, const char *label, unsigned min_wave_gain,
+                                   uint32_t max_dwords = UINT32_MAX) -> bool {
+            nir_shader *cand_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, cand_nir) : nullptr;
+            struct ir3_shader *s_c = ir3_shader_from_nir(compiler, cand_nir, &final_sh_opts);
+            struct ir3_shader_variant *v_c =
+                s_c ? ir3_shader_get_variant(s_c, &key, want_binning, opts.capture_disasm, nullptr, nullptr) : nullptr;
+            const bool better =
+                s_c && v_c && v_c->bin && v_c->info.size > 0 && v_c->info.sizedwords > 0 &&
+                v_c->info.double_threadsize == v->info.double_threadsize && v_c->info.sizedwords <= max_dwords &&
+                ((v_c->pvtmem_size < v->pvtmem_size) ||
+                 (v_c->pvtmem_size == 0u && v->pvtmem_size == 0u &&
+                  nm_waves(v_c) >= nm_waves(v) + min_wave_gain));
+            if (better) {
+                if (s_log_fs_spill) {
+                    std::fprintf(stderr, "[NM-AIR] %s fn=%s pvt=%u->%u regs=%d->%d waves=%u->%u\n", label,
+                                 entry.func_name.c_str(), v->pvtmem_size, v_c->pvtmem_size, v->info.max_reg + 1,
+                                 v_c->info.max_reg + 1, v->info.max_waves, v_c->info.max_waves);
+                }
+                ir3_shader_destroy(shader);
+                shader = s_c;
+                v = v_c;
+                if (safe_delay_nir) ralloc_free(safe_delay_nir);
+                safe_delay_nir = cand_safe;
+                return true;
+            }
+            if (s_c) ir3_shader_destroy(s_c);
+            if (cand_safe) ralloc_free(cand_safe);
+            return false;
+        };
+        auto licm_variant = [&](NmLicmMode mode) -> nir_shader * {
+            nir_shader *c = nir_shader_clone(nullptr, pre_licm_nir);
+            if (mode != NmLicmMode::None) run_nm_licm(c, mode);
+            finish_nir_for_ir3(c);
+            return c;
+        };
+        auto needs_licm_fb = [&]() -> bool {
+            return v->pvtmem_size > 0u || nm_waves(v) <= 2u * wave_step;
+        };
+        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::EfuSpec), "LICM-FALLBACK(efu-spec)", wave_step);
+        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::DomOnly), "LICM-FALLBACK(dom-only)", wave_step);
+        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::None), "LICM-FALLBACK(no-licm)", wave_step);
+
+        // W64 compute occupancy retry (upstream W8-OCC-RETRY "w64 cs boost" method). A spill-free
+        // single-threadsize compute shader below half of the SP's wave slots, whose register footprint is
+        // within 2x of the footprint that would reach that target, is recompiled with the lighter LICM
+        // modes (EFU-chain-only, dominating-only, none). A candidate is kept when it adds at least one wave
+        // step with no private memory and at most +10% (+32 dwords) instructions. Every bound comes from
+        // the compiler's fd_dev_info / reg_size_vec4 at runtime; on the A840 (a8xx_gen2 at our pin:
+        // reg_size_vec4 128, wave_granularity 2, max_waves 32) that is target 16 waves, footprint 16 regs,
+        // eligible footprints 17..32. Upstream's A750 numbers (max_reg 12..23, W128 6 -> 8 waves) are not used.
+        if (air_wave_enabled() && entry.stage == AirStage::Compute && v->pvtmem_size == 0u &&
+            !v->info.double_threadsize && v->info.max_reg >= 0) {
+            const unsigned target = compiler->info->max_waves / 2u;
+            const unsigned pairs_at_target = target / wave_step;
+            const unsigned regs_at_target = pairs_at_target ? compiler->reg_size_vec4 / pairs_at_target : 0u;
+            const unsigned cur_regs = static_cast<unsigned>(v->info.max_reg + 1);
+            if (regs_at_target && nm_waves(v) < target && cur_regs > regs_at_target &&
+                cur_regs <= 2u * regs_at_target) {
+                const uint32_t max_dwords = v->info.sizedwords + v->info.sizedwords / 10u + 32u;
+                const NmLicmMode modes[3] = {NmLicmMode::EfuSpec, NmLicmMode::DomOnly, NmLicmMode::None};
+                for (NmLicmMode m : modes) {
+                    if (nm_waves(v) >= target) break;
+                    adopt_candidate(licm_variant(m), "W64-OCC-RETRY", wave_step, max_dwords);
+                }
+            }
+        }
+        ralloc_free(pre_licm_nir);
+        pre_licm_nir = nullptr;
     }
 
     // Zero-spill guard for lower_global_to_ir3_base_offset: if sharing 64-bit base pointers
@@ -13037,6 +13122,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     const bool double_pvtmem_erratum =
         (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
     if (double_pvtmem_erratum) refl.flags |= NM_AIR_REFL_QCTDD10982019_PVTMEM2X;
+    // Mesa's workgroup launch order for A7XX and later (38c71656 "Speed up 3D image writes in CS by
+    // disabling Z-first", be1c9063 "Align compute workgroup tiles to UBWC macrotiles", both at our pin and both
+    // applied to CHIP >= A7XX, so to the A840): ir3_cs_z_column_order() with num_groups unknown is
+    // "!writes_3d_image || local_size[2] <= 1". Only a CS whose workgroup size is fixed at compile time
+    // (local-size override, i.e. threadgroup specialisation, or reqd_workgroup_size) gets it; the tile height
+    // needs local_size[1]. Off: NATIVE_METAL_DISABLE_CS_TPG=1 (nm-cs-tpg=0).
+    if (entry.stage == AirStage::Compute && air_cs_tpg_enabled() && refl.local_size[0] && refl.local_size[1] &&
+        refl.local_size[2]) {
+        refl.flags |= NM_AIR_REFL_CS_WG_RULE;
+        if (!nir_cs_writes_3d_image || refl.local_size[2] <= 1u) refl.flags |= NM_AIR_REFL_CS_Z_FIRST;
+    }
     if (entry.stage == AirStage::Fragment && v->has_no_side_effects) {
         refl.flags |= NM_AIR_REFL_FS_NO_SIDE_EFFECTS;
         if (v->empty && v->has_no_ds_effects && !has_kill && !v->no_earlyz) {

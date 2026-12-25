@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Cross-compile & archive NativeMetal/cpp/air-to-nir for arm64e-apple-macos27.0 on the macOS VM
-against Mesa 85fda3b36405 static compiler headers & verify zero m2v/Vulkan/LLVM linkage."""
+against Mesa 1b7dfc3d56f4 static compiler headers & verify zero m2v/Vulkan/LLVM linkage."""
 import os
 import subprocess
 import sys

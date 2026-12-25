@@ -376,6 +376,20 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (!compare_shaders_exact(sh_miss, sh_hit, cs.fn)) return 1;
+        {
+            NmAirCacheKey akey{};
+            NmAirCompiledShader kept{};
+            NmAirArchive *archive = nm_air_archive_create();
+            const bool found = nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &req, &akey) == NM_AIR_OK &&
+                               nm_air_archive_add(archive, &akey, &sh_miss) == NM_AIR_CACHE_STORED &&
+                               nm_air_archive_load(archive, NM_AIR_CHIP_ADRENO_740, &akey, &kept) == NM_AIR_CACHE_HIT;
+            nm_air_archive_destroy(archive);
+            if (!found || !compare_shaders_exact(sh_miss, kept, cs.fn)) {
+                std::fprintf(stderr, "FAIL: %s did not survive an archive\n", cs.fn);
+                return 1;
+            }
+            nm_air_shader_free(&kept);
+        }
         std::printf("[PASS] Atomic cache round-trip exact match: %-22s (ir3=%zuB, binds=%u, ubo=%d, prefetch=%u, imm=%u)\n",
                     cs.fn, sh_hit.ir3_byte_count, sh_hit.reflection.binding_count,
                     sh_hit.reflection.consts_ubo_idx, sh_hit.reflection.num_sampler_prefetch,
@@ -656,9 +670,9 @@ int main(int argc, char **argv) {
     //     sharing the single NmAirCompiler* (Mesa Turnip immutable ir3_compiler contract).
     {
         NmAirCompileRequest creq{};
-        creq.metallib_bytes = mtlb.data();
-        creq.metallib_size = mtlb.size();
-        creq.function_name = fn_name;
+        creq.metallib_bytes = bnd.data();
+        creq.metallib_size = bnd.size();
+        creq.function_name = "solid_fs";
         creq.flags = 0u;
 
         NmAirCompiledShader ref_sh{};

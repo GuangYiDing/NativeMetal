@@ -18,7 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <unistd.h>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #if defined(__APPLE__)
@@ -131,6 +131,19 @@ struct NmAirCompiler {
 #endif
 };
 
+namespace {
+// What nm_air_compile_shared() keeps for the process. Never destroyed: threads may still compile while the process ends.
+struct SharedCompile {
+    nm::air::SharedCompilers compilers;
+    nm::air::RunningCompiles running;
+    nm::air::LargeCompileGate gate;
+};
+SharedCompile &shared_compile() {
+    static auto *const s = new SharedCompile;
+    return *s;
+}
+} // namespace
+
 extern "C" {
 
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
@@ -237,17 +250,17 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             return NM_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }
-    ctx->ir3_nosalu = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
-    ctx->ir3_nosalu_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
-    if (!ctx->ir3_nosalu || !ctx->ir3_nosalu_safe) {
-        if (ctx->ir3_nosalu_safe) ir3_compiler_destroy(ctx->ir3_nosalu_safe);
-        if (ctx->ir3_nosalu) ir3_compiler_destroy(ctx->ir3_nosalu);
-        if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
-        if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
-        ir3_compiler_destroy(ctx->ir3_safe);
-        ir3_compiler_destroy(ctx->ir3);
-        std::free(ctx);
-        return NM_AIR_ERR_IR3_COMPILE_FAILED;
+    // Off with NATIVE_METAL_DISABLE_AIR_WAVE=1; without this pair such a kernel uses the normal compiler.
+    const char *wave_off = std::getenv("NATIVE_METAL_DISABLE_AIR_WAVE");
+    if (!(wave_off && wave_off[0] == '1') && ctx->dev_info.props.has_scalar_alu) {
+        ctx->ir3_nosalu = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
+        ctx->ir3_nosalu_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
+        if (!ctx->ir3_nosalu || !ctx->ir3_nosalu_safe) {
+            if (ctx->ir3_nosalu_safe) ir3_compiler_destroy(ctx->ir3_nosalu_safe);
+            if (ctx->ir3_nosalu) ir3_compiler_destroy(ctx->ir3_nosalu);
+            ctx->ir3_nosalu = nullptr;
+            ctx->ir3_nosalu_safe = nullptr;
+        }
     }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
@@ -2705,6 +2718,18 @@ NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
     return NM_AIR_OK;
+}
+
+void nm_air_shared_stats(NmAirSharedStats *out) {
+    if (!out) return;
+    SharedCompile &s = shared_compile();
+    s.gate.meter.read(*out);
+    out->joined = s.running.joined();
+    out->waited = s.gate.waited();
+}
+
+uint64_t nm_air_shared_compilers_trim(uint64_t idle_ns) {
+    return shared_compile().compilers.trim(idle_ns);
 }
 
 void nm_air_shader_free(NmAirCompiledShader *shader) {
