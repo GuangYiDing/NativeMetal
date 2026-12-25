@@ -6506,6 +6506,36 @@ impl CommandPlan {
                                     }
                                 }
                             }
+                            // Autotune groundwork (instrumentation only,
+                            // see autotune_note_fetch_pass): count COLOR_FEEDBACK /
+                            // FB-fetch passes and their would-be sysmem fetch-read
+                            // bytes. Never changes pl.render_mode; a no-op unless
+                            // NM_A840_AUTOTUNE_COST=1 (streams identical either way).
+                            {
+                                let color_feedback = has_pass_flag(
+                                    pass_flags,
+                                    pass_id,
+                                    PASS_FLAG_COLOR_FEEDBACK,
+                                );
+                                if color_feedback || has_fb_fetch_barrier {
+                                    let color_bpp: Vec<u32> = pl.colors
+                                        [..(pl.color_count as usize).min(8)]
+                                        .iter()
+                                        .map(|c| bytes_per_pixel(c.pixel_format))
+                                        .collect();
+                                    let _ = autotune_note_fetch_pass(
+                                        autotune_cost_enabled(),
+                                        pass_id,
+                                        color_feedback,
+                                        has_fb_fetch_barrier,
+                                        rp.render_width,
+                                        rp.render_height,
+                                        samples,
+                                        &color_bpp,
+                                        pl.render_mode == RenderMode::Sysmem as u32,
+                                    );
+                                }
+                            }
                         }
                         // Contract 7 (#228.1 & #228.2 & C1-P0.1) strict Adreno 740 HW guards:
                         if pl.render_mode == RenderMode::Sysmem as u32 {
@@ -10027,6 +10057,137 @@ fn set_pass_flag(flags: &mut Vec<u8>, pass_id: u32, bit: u8) {
 #[inline]
 fn has_pass_flag(flags: &[u8], pass_id: u32, bit: u8) -> bool {
     (flags.get(pass_id as usize).copied().unwrap_or(0) & bit) != 0
+}
+
+/// Autotune groundwork:
+/// count framebuffer-fetch reads so a future cost model can weigh them.
+///
+/// Design (deliberately instrumentation-only in this step):
+/// - A pass with `PASS_FLAG_COLOR_FEEDBACK` (it uses its own colour
+///   attachments; scan above) or `PASS_FLAG_FB_FETCH_BARRIER` (a pipeline
+///   reads `[[color(0..7)]]`) reads its colour targets back, at least once
+///   per covered sample. In SYSMEM that read goes to DDR, exactly like
+///   blending's destination read; Turnip's autotuner counts it in
+///   `drawcall_bandwidth_per_sample_sum` (yzddmr6 c0f4136 shape). NM has no
+///   autotuner learner yet, and the perfctr backend (opcode 34,
+/// `NM_A840_PERFCTR`) has no consumer, so there is nothing safe to
+///   LEARN from yet -- counting first is the least-risk scaffold.
+/// - Why this does not flip any decision here: `PASS_FLAG_COLOR_FEEDBACK`
+///   implies `PASS_FLAG_SELF_FEEDBACK`, and `decide_render_mode_*` already
+///   returns Sysmem for self-feedback before the single-draw sysmem-first
+///   vendor path is reached, so a planner-side mode flip keyed on
+///   COLOR_FEEDBACK would be dead code at best and a raster-order
+///   correctness risk at worst (the flag streams `RASTER_ORDER_FEEDBACK`).
+///   The mode flip that fetch cost should eventually feed is the A840
+///   sysmem-first gate in the C++ emitter, once perfctr samples can A/B it.
+/// - Switch: `NM_A840_AUTOTUNE_COST=1` enables counting/logging. Unset (the
+///   default) or any other value: no counting, no logging, streams
+///   identical. Even enabled, `autotune_note_fetch_pass` never changes a
+///   render mode; it only records the would-be fetch-read cost below.
+/// `NM_A840_AUTOTUNE_LEARN=1` enables the same counting (the
+///   phase-1 learner's input; the emitter gate itself lives in emitter.cpp).
+///
+/// Cost rule (rule-based, no learned state): one fetch read per covered
+/// sample per fetched colour attachment, i.e.
+/// `width * height * samples * sum(bytes_per_pixel(colour attachments))`,
+/// saturating. This is a lower bound (a shader may fetch more than once),
+/// matching Turnip's one extra `color_bandwidth_per_sample` per draw.
+static AUTOTUNE_FETCH_PASS_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static AUTOTUNE_FETCH_COST_BYTES_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn autotune_cost_enabled_value(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
+/// `NM_A840_AUTOTUNE_LEARN=1` (the emitter's static
+/// cost-model gate, default OFF) also turns this counting on: the counted
+/// fetch bytes above are the learner's input where the shapes match (the
+/// emitter's phase-1 fetch term is the same pixels x samples x colour-cpp
+/// product, clipped to active tiles). Counting still never flips a planner
+/// mode (see autotune_note_fetch_pass: a planner-side flip on COLOR_FEEDBACK
+/// would be dead code; the mode choice lives in the C++ emitter).
+pub(crate) fn autotune_learn_enabled_value(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
+pub(crate) fn autotune_counting_enabled_value(cost: Option<&str>, learn: Option<&str>) -> bool {
+    autotune_cost_enabled_value(cost) || autotune_learn_enabled_value(learn)
+}
+
+fn autotune_cost_enabled() -> bool {
+    autotune_counting_enabled_value(
+        std::env::var("NM_A840_AUTOTUNE_COST").ok().as_deref(),
+        std::env::var("NM_A840_AUTOTUNE_LEARN").ok().as_deref(),
+    )
+}
+
+pub(crate) fn autotune_sysmem_fetch_cost_bytes(
+    width: u32,
+    height: u32,
+    samples: u32,
+    color_bytes_per_pixel: &[u32],
+) -> u64 {
+    let pixels = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(samples.max(1) as u64);
+    let bpp: u64 = color_bytes_per_pixel.iter().map(|b| *b as u64).sum();
+    pixels.saturating_mul(bpp)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutotuneFetchSample {
+    pub pass_id: u32,
+    pub color_feedback: bool,
+    pub fb_fetch_barrier: bool,
+    pub cost_bytes: u64,
+    pub mode_is_sysmem: bool,
+}
+
+/// Record one fetching pass. Returns `None` (and counts nothing) when the
+/// scaffold is disabled or the pass does not fetch; otherwise bumps the
+/// process counters, logs the first few (then every 500th, like the
+/// NATIVE_METAL_LOG_VSC sysmem log), and returns the sample.
+pub(crate) fn autotune_note_fetch_pass(
+    enabled: bool,
+    pass_id: u32,
+    color_feedback: bool,
+    fb_fetch_barrier: bool,
+    width: u32,
+    height: u32,
+    samples: u32,
+    color_bytes_per_pixel: &[u32],
+    mode_is_sysmem: bool,
+) -> Option<AutotuneFetchSample> {
+    if !enabled || (!color_feedback && !fb_fetch_barrier) {
+        return None;
+    }
+    let cost_bytes = autotune_sysmem_fetch_cost_bytes(width, height, samples, color_bytes_per_pixel);
+    let n = AUTOTUNE_FETCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let total = AUTOTUNE_FETCH_COST_BYTES_TOTAL
+        .fetch_add(cost_bytes, std::sync::atomic::Ordering::Relaxed)
+        + cost_bytes;
+    if n <= 15 || (n % 500) == 0 {
+        eprintln!(
+            "[NM-AUTOTUNE] fetch pass #{n} pass={pass_id} color_feedback={color_feedback} fb_fetch={fb_fetch_barrier} sysmem={mode_is_sysmem} fetch_cost_bytes={cost_bytes} total_cost_bytes={total}"
+        );
+    }
+    Some(AutotuneFetchSample {
+        pass_id,
+        color_feedback,
+        fb_fetch_barrier,
+        cost_bytes,
+        mode_is_sysmem,
+    })
+}
+
+pub fn autotune_fetch_pass_count() -> u64 {
+    AUTOTUNE_FETCH_PASS_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn autotune_fetch_cost_bytes_total() -> u64 {
+    AUTOTUNE_FETCH_COST_BYTES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Reusable scratch storage for `CommandPlan::prepare_inprocess_in_place_with_scratch` (R14-1A).
@@ -13932,5 +14093,475 @@ mod occlusion_query_tests {
             .iter()
             .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
         assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
+    }
+
+    #[test]
+    fn explicit_barrier_untracked_tag_bit5() {
+        // N5 (upstream 0c9f0bf): untracked explicit barriers carry resource_hints bit 5
+        // (32u) so PM4 cleans dirty CCU conservatively; cs_buf_only keeps hints=4 and
+        // fb_fetch_only keeps [1,0,0] (both bit-5 clear, hazard semantics unchanged).
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let _buf = reg_buf(&mut reg, 1, 64);
+        let mut plan = CommandPlan::new(30, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        plan.explicit_barrier_scoped(true, true, false, false);
+        plan.explicit_barrier_scoped(true, true, false, true);
+        plan.explicit_barrier_scoped(true, true, true, false);
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let barriers: Vec<&NmCommandRecord> = cmds
+            .iter()
+            .filter(|c| c.opcode == CommandOpcode::Barrier as u16)
+            .collect();
+        assert!(
+            barriers
+                .iter()
+                .any(|c| c.inline_args[0] == 0 && c.inline_args[1] == 0 && c.inline_args[2] == 32),
+            "untracked explicit barrier must emit [0, 0, 32]"
+        );
+        assert!(
+            barriers.iter().any(|c| c.inline_args[2] == 4),
+            "cs_buf_only keeps hints=4 (bit 5 clear)"
+        );
+        assert!(
+            barriers
+                .iter()
+                .any(|c| c.inline_args[0] == 1 && c.inline_args[2] == 0),
+            "fb_fetch_only keeps [1, 0, 0]"
+        );
+    }
+
+    #[test]
+    fn scoped_fence_and_staged_barrier_packing() {
+        // Stage-scoped MTLFence + staged explicit barrier (upstream UniXNU/NativeMetal
+        // 8a563a8 cd88bu shape; adapted from 8a563a8 (A7xx) to A840 in the emitter):
+        // fence_sync_scoped packs [src,dst] into inline_args[1] and hints into [2];
+        // explicit_barrier_stages emits [src,dst,hints]. The callers' word is pm4-a740's: its
+        // bit 7 (untracked) and bit 6 (INDIRECT_READ) become the gen8 emitter's bits 5 and 4.
+        assert_eq!(explicit_res_hints(true, 1 | 2 | 128), 1 | 2 | 32);
+        assert_eq!(explicit_res_hints(true, 4 | 64), 4 | 16);
+        assert_eq!(explicit_res_hints(true, 16), 1 | 2 | 32);
+        assert_eq!(explicit_res_hints(false, 1 | 16 | 32 | 64 | 128), 1 | 16 | 32 | 64 | 128);
+        let reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut plan = CommandPlan::new(88, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        plan.fence_sync_scoped(true, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
+        plan.fence_sync_scoped(false, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
+        plan.explicit_barrier_stages(true, true, stage_mask::VERTEX, stage_mask::FRAGMENT, 4);
+        plan.fence_sync(true);
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let packed_cs = u64::from(stage_mask::COMPUTE) | (u64::from(stage_mask::COMPUTE) << 32);
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::SignalFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 32)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::WaitFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 32)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::VERTEX
+                && c.inline_args[1] as u32 == stage_mask::FRAGMENT
+                && c.inline_args[2] == 4
+        }));
+        // Unscoped fence_sync stays untagged ([0,0,0]) so the emitter keeps the full barrier.
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::SignalFence as u16
+                && c.inline_args[1] == 0
+                && c.inline_args[2] == 0
+        }));
+    }
+
+    #[test]
+    fn a_possible_write_keeps_the_caches_right_and_makes_nobody_wait() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        for (write, barriers) in [(ACCESS_WRITE, 1), (crate::ACCESS_MAY_WRITE, 0)] {
+            let mut plan = CommandPlan::new(76, BackendKind::XnuAdreno, 0, 0);
+            plan.use_resource(buf, ACCESS_READ | write);
+            plan.use_resource(buf, ACCESS_READ);
+            let mut cache = CacheOwnershipTracker::default();
+            let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+            let (cmds, _) = decode_batch(&frozen.batch_bytes);
+            let found = cmds.iter().filter(|c| c.opcode == CommandOpcode::Barrier as u16).count();
+            assert_eq!(found, barriers, "access {write}");
+            let desc = &reg.get_live(buf).unwrap().descriptor;
+            cache.prepare_for_gpu(desc, ACCESS_READ | write);
+            assert_eq!(cache.owner(buf), crate::CacheOwner::GpuDirty, "access {write}");
+        }
+    }
+
+    #[test]
+    fn use_resource_sp_stages_cs_tex_barrier() {
+        // Upstream UniXNU/NativeMetal 06331be (squashed in e82098e), host plan test
+        // `cd88bs_use_resource_sp_stages_cs_tex_barrier_and_indirect_clean_only`,
+        // adapted: the indirect-clean-only part is A740-specific and not ported, and
+        // the cs_tex hints keep bit 5 (32u, untracked explicit scope per the gen8
+        // hazard model / e82098e final tagging) where 06331be tagged
+        // 1|2 before bit 5 existed.
+        // Off-switch predicates: unset/empty/"0" keep both gains on (built-in ON).
+        assert!(!env_switch_on(None));
+        assert!(!env_switch_on(Some("")));
+        assert!(!env_switch_on(Some("0")));
+        assert!(env_switch_on(Some("1")));
+        // nm-fbf-gmem: default off, on only with NM_A840_FBF_GMEM=1, never over an explicit force-sysmem.
+        assert!(!fbf_gmem_enabled_from(None, None));
+        assert!(!fbf_gmem_enabled_from(Some("0"), None));
+        assert!(fbf_gmem_enabled_from(Some("1"), None));
+        assert!(fbf_gmem_enabled_from(Some("1"), Some("0")));
+        assert!(!fbf_gmem_enabled_from(Some("1"), Some("1")));
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+
+        let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        // 1. Write buf via UseResource, then read buf via UseResource -> SP stages.
+        plan.use_resource(buf, ACCESS_READ | ACCESS_WRITE);
+        plan.use_resource(buf, ACCESS_READ);
+        // 2. Explicit compute texture-scope memory barrier -> [COMPUTE, COMPUTE, 1|2|32].
+        plan.explicit_barrier_scoped_ex(true, true, false, false, true);
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+
+        let sp_stages = stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
+        let has_use_sp_bar = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == sp_stages
+                && c.inline_args[1] as u32 == sp_stages
+                && c.inline_args[2] == 4
+        });
+        assert!(has_use_sp_bar, "UseResource RAW must use SP stages without ALL_COMMANDS");
+
+        let has_cs_tex_mb = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::COMPUTE
+                && c.inline_args[1] as u32 == stage_mask::COMPUTE
+                && c.inline_args[2] == (1 | 2 | 32)
+        });
+        assert!(
+            has_cs_tex_mb,
+            "cs_tex_scope ExplicitBarrier must emit [COMPUTE, COMPUTE, 1|2|32] (gen8 untracked)"
+        );
+
+        // Safety of the narrowing under the gen8 hazard model: non-shader producers /
+        // consumers record their true stages, so a Blit write before a UseResource
+        // read still barriers [BLIT, SP], and a UseResource write before a Blit fill
+        // still barriers [SP, BLIT]. The narrowing only changes the UseResource
+        // declaration's own recorded stages, never drops the barrier.
+        let mut plan = CommandPlan::new(78, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        plan.blit_fill_buffer(buf, 0, 64, 0);
+        plan.use_resource(buf, ACCESS_READ);
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        assert!(
+            cmds.iter().any(|c| {
+                c.opcode == CommandOpcode::Barrier as u16
+                    && c.inline_args[0] as u32 == stage_mask::BLIT
+                    && c.inline_args[1] as u32 == sp_stages
+            }),
+            "Blit write -> UseResource read must barrier [BLIT, SP]"
+        );
+
+        let mut plan = CommandPlan::new(79, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        plan.use_resource(buf, ACCESS_WRITE);
+        plan.blit_fill_buffer(buf, 0, 64, 0);
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        assert!(
+            cmds.iter().any(|c| {
+                c.opcode == CommandOpcode::Barrier as u16
+                    && c.inline_args[0] as u32 == sp_stages
+                    && c.inline_args[1] as u32 == stage_mask::BLIT
+            }),
+            "UseResource write -> Blit fill must barrier [SP, BLIT]"
+        );
+    }
+
+    #[test]
+    fn indirect_dispatch_barrier_tagged_clean_only() {
+        // Cache-clean-only indirect tag, adapted from 06331be (A7xx) to A840: a
+        // DispatchComputeIndirect after a write to the indirect buffer barriers with
+        // dst TOP_OF_PIPE and resource_hints bit 4 (16u, INDIRECT_READ) set on top of
+        // the buffer hint (4), so the A840 per-domain barrier can CACHE_CLEAN + WFI
+        // with no CACHE_INVALIDATE7/CCU_INVALIDATE.
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let ind = reg_buf(&mut reg, 11, 4096);
+        let cs_pso = reg_buf(&mut reg, 12, 4096);
+
+        let mut plan = CommandPlan::new(80, BackendKind::XnuAdreno, 0, 0);
+        plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        plan.use_resource(ind, ACCESS_WRITE);
+        plan.bind_compute_pipeline(cs_pso, 0, 8, 8, 1, 1);
+        plan.dispatch_compute_indirect(ind, 0, [8, 8, 1], 0, None, Vec::new(), Vec::new())
+            .unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        assert!(
+            cmds.iter().any(|c| {
+                c.opcode == CommandOpcode::Barrier as u16
+                    && c.inline_args[1] as u32 == stage_mask::TOP_OF_PIPE
+                    && (c.inline_args[2] & 16) != 0
+            }),
+            "DispatchComputeIndirect must tag TOP_OF_PIPE + INDIRECT_READ (16u)"
+        );
+    }
+
+    #[test]
+    fn w3_g13_ubo_stage_bump_slices_before_active_pass() {
+        // (method of UniXNU/NativeMetal PR #74 ade6b0b5 / 093bd685, BSD-2-Clause-Patent):
+        // the ObjC driver stages unaligned UBO slices into 64 B-bumped slices of ONE per-CB
+        // staging BO, copied before the active pass's BeginPass. The plan must (1) never
+        // count a CB holding only such a staging copy as empty (upstream adds "no pending UBO
+        // patches" to its empty test; our staging is a recorded BlitCopyBuffer op, so the op
+        // itself keeps the batch from being elided), (2) keep the copies in call order ahead
+        // of BeginPass with each slice's own dst offset, and (3) order the copies before the
+        // pass's UBO read with a BLIT-sourced barrier ahead of BeginPass.
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let rt = reg_rt(&mut reg, 1);
+        let src = reg_buf(&mut reg, 3, 4096);
+        let stage = reg_buf(&mut reg, 4, 16384);
+        let stage_va = ADRENO740_VA_START + 4 * 0x10_0000;
+        let src_va = ADRENO740_VA_START + 3 * 0x10_0000;
+
+        let mut only_copy = CommandPlan::new(40, BackendKind::XnuAdreno, 0, 0);
+        assert!(only_copy.is_empty());
+        only_copy.blit_copy_buffer_before_active_pass(src, 4, stage, 0, 256);
+        assert!(
+            !only_copy.is_empty(),
+            "a CB carrying only a UBO staging copy must not count as empty"
+        );
+
+        let color = [RenderPassAttachment {
+            texture: rt,
+            resolve_texture: None,
+            load_action: LoadAction::Clear,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        let mut plan = CommandPlan::new(41, BackendKind::XnuAdreno, 0, 0);
+        plan.begin_render_pass_from_parts_with_visibility(
+            &color,
+            None,
+            256,
+            256,
+            1,
+            RenderMode::Sysmem,
+            0,
+            0,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+        // Two staged slices of the same per-CB BO: 64 B-bumped offsets 0 and 256.
+        plan.blit_copy_buffer_before_active_pass(src, 4, stage, 0, 256);
+        plan.blit_copy_buffer_before_active_pass(src, 1028, stage, 256, 64);
+        plan.set_shader_ubo(0, 0, stage, 0, 256).unwrap();
+        plan.set_shader_ubo(0, 1, stage, 256, 64).unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+            .unwrap();
+        plan.end_render_pass().unwrap();
+        assert!(!plan.is_empty());
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+        let b_idx = cmds
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BeginPass as u16)
+            .unwrap();
+        let copies: Vec<(usize, &NmCommandRecord)> = cmds
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.opcode == CommandOpcode::BlitCopyBuffer as u16)
+            .collect();
+        assert_eq!(copies.len(), 2);
+        assert!(copies.iter().all(|(i, _)| *i < b_idx), "staging copies run before BeginPass");
+        assert!(copies[0].0 < copies[1].0, "staging copies keep their call order");
+        assert_eq!(copies[0].1.inline_args[0], src_va + 4);
+        assert_eq!(copies[0].1.inline_args[1], stage_va);
+        assert_eq!(copies[0].1.inline_args[2], 256);
+        assert_eq!(copies[1].1.inline_args[0], src_va + 1028);
+        assert_eq!(copies[1].1.inline_args[1], stage_va + 256);
+        assert_eq!(copies[1].1.inline_args[2], 64);
+        let last_copy = copies[1].0;
+        assert!(
+            cmds[last_copy..b_idx].iter().any(|c| {
+                c.opcode == CommandOpcode::Barrier as u16
+                    && (c.inline_args[0] as u32 & stage_mask::BLIT) != 0
+            }),
+            "a BLIT-sourced barrier orders the staging copies before the pass reads them"
+        );
+    }
+}
+
+#[cfg(test)]
+mod autotune_tests {
+    use super::*;
+
+    #[test]
+    fn autotune_cost_switch_defaults_off() {
+        // NM_A840_AUTOTUNE_COST: only the exact word "1" enables counting.
+        assert!(!autotune_cost_enabled_value(None));
+        assert!(!autotune_cost_enabled_value(Some("0")));
+        assert!(!autotune_cost_enabled_value(Some("")));
+        assert!(!autotune_cost_enabled_value(Some("on")));
+        assert!(autotune_cost_enabled_value(Some("1")));
+    }
+
+    #[test]
+    fn autotune_counting_enabled_by_cost_or_learn() {
+        // Counting runs when either switch is exactly "1"; both
+        // unset/other = off (the byte-identical default).
+        assert!(!autotune_counting_enabled_value(None, None));
+        assert!(!autotune_counting_enabled_value(Some("0"), Some("on")));
+        assert!(!autotune_learn_enabled_value(None));
+        assert!(!autotune_learn_enabled_value(Some("0")));
+        assert!(autotune_counting_enabled_value(Some("1"), None));
+        assert!(autotune_counting_enabled_value(None, Some("1")));
+        assert!(autotune_counting_enabled_value(Some("1"), Some("1")));
+    }
+
+    #[test]
+    fn autotune_fetch_cost_rule() {
+        // 100x100, 1 sample, one BGRA8 colour attachment read back once per
+        // covered sample: 100*100*4 bytes.
+        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 1, &[4]), 40_000);
+        // Two fetched attachments double the read traffic.
+        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 1, &[4, 4]), 80_000);
+        // MSAA coverage multiplies reads per pixel.
+        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 4, &[4]), 160_000);
+        // No colour bytes -> no fetch cost; huge areas saturate, never wrap.
+        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 1, &[]), 0);
+        assert_eq!(
+            autotune_sysmem_fetch_cost_bytes(u32::MAX, u32::MAX, 8, &[8, 8]),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn autotune_note_counts_only_when_enabled_and_fetching() {
+        let passes0 = autotune_fetch_pass_count();
+        let bytes0 = autotune_fetch_cost_bytes_total();
+        // Disabled: nothing counted, no sample (the default-off invariant).
+        assert!(autotune_note_fetch_pass(false, 7, true, false, 10, 10, 1, &[4], true).is_none());
+        assert_eq!(autotune_fetch_pass_count(), passes0);
+        assert_eq!(autotune_fetch_cost_bytes_total(), bytes0);
+        // Enabled but the pass does not fetch: nothing counted.
+        assert!(autotune_note_fetch_pass(true, 7, false, false, 10, 10, 1, &[4], true).is_none());
+        assert_eq!(autotune_fetch_pass_count(), passes0);
+        // Enabled COLOR_FEEDBACK pass: counted, cost recorded, mode untouched
+        // (the sample is observational only).
+        let s = autotune_note_fetch_pass(true, 7, true, false, 10, 10, 1, &[4], true)
+            .expect("fetching pass must be sampled when enabled");
+        assert_eq!(s.pass_id, 7);
+        assert!(s.color_feedback && !s.fb_fetch_barrier && s.mode_is_sysmem);
+        assert_eq!(s.cost_bytes, 400);
+        assert_eq!(autotune_fetch_pass_count(), passes0 + 1);
+        assert_eq!(autotune_fetch_cost_bytes_total(), bytes0 + 400);
+        // FB_FETCH_BARRIER-only pass is sampled the same way.
+        let s = autotune_note_fetch_pass(true, 8, false, true, 10, 10, 1, &[4], false)
+            .expect("fb-fetch pass must be sampled when enabled");
+        assert!(!s.color_feedback && s.fb_fetch_barrier && !s.mode_is_sysmem);
+        assert_eq!(autotune_fetch_pass_count(), passes0 + 2);
+        assert_eq!(autotune_fetch_cost_bytes_total(), bytes0 + 800);
+    }
+}
+
+#[cfg(test)]
+mod gpu_class_features_tests {
+    use super::*;
+    use native_metal_schema::ResourceKind;
+
+    fn tok(id: u64) -> NmResourceToken {
+        NmResourceToken {
+            id,
+            generation: 1,
+            kind: ResourceKind::Texture2D as u16,
+            flags: 0,
+        }
+    }
+
+    fn rp(mode: RenderMode, load: LoadAction, w: u32, h: u32) -> RenderPassDescriptor {
+        RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: tok(1),
+                resolve_texture: None,
+                load_action: load,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+            }],
+            depth_stencil_attachment: None,
+            render_width: w,
+            render_height: h,
+            sample_count: 1,
+            render_mode: mode,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        }
+    }
+
+    #[test]
+    fn gpu_class_features_buckets_passes_and_ops() {
+        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+        // SYSMEM scissored pass: draws + explicit scissor, Clear load.
+        plan.begin_render_pass_with_desc(rp(RenderMode::Sysmem, LoadAction::Clear, 100, 50), true)
+            .unwrap();
+        plan.set_viewport_and_scissor(
+            ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 100.0, height: 50.0, znear: 0.0, zfar: 1.0 },
+            ScissorRect { x: 0, y: 0, width: 10, height: 10 },
+            0,
+        )
+        .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+        // SYSMEM fb-fetch pass: Load attachment + draws.
+        plan.begin_render_pass_with_desc(rp(RenderMode::Sysmem, LoadAction::Load, 20, 20), true)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+        // Clear-only pass: Clear load, no draws.
+        plan.begin_render_pass_with_desc(rp(RenderMode::Sysmem, LoadAction::Clear, 8, 8), true)
+            .unwrap();
+        plan.end_render_pass().unwrap();
+        // GMEM pass: counts toward total area only (classifier `other`).
+        plan.begin_render_pass_with_desc(rp(RenderMode::Gmem, LoadAction::Clear, 4, 4), true)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+        // Blit / barrier signals outside passes.
+        plan.blit_copy_buffer(tok(2), 0, tok(3), 0, 4096);
+        plan.blit_clear_texture(tok(4), [0; 4]);
+        plan.explicit_barrier_ex(false, false, true);
+
+        let f = plan.gpu_class_features();
+        assert_eq!(f.pass_total_area, 100 * 50 + 20 * 20 + 8 * 8 + 4 * 4);
+        assert_eq!(f.sysmem_scissored_area, 100 * 50);
+        assert_eq!(f.sysmem_fb_fetch_area, 20 * 20);
+        assert_eq!(f.clear_only_area, 8 * 8);
+        assert_eq!(f.blit_copy_count, 1);
+        assert_eq!(f.blit_clear_count, 1);
+        assert_eq!(f.compute_dispatch_count, 0);
+        assert_eq!(f.draw_count, 3);
+        assert_eq!(f.fb_fetch_barrier_count, 1);
+        // The scan is read-only: a second scan returns the same features and the
+        // plan still reports its ops (prepare/wire path untouched).
+        assert_eq!(plan.gpu_class_features(), f);
     }
 }

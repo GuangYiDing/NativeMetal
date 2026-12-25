@@ -330,6 +330,16 @@ unsafe extern "C" {
         out_capacity_words: u32,
         out_word_count: *mut u32,
     ) -> i32;
+    fn nm_pm4_a8xx_batch_times_arm(va: u64);
+    // From PR #71 ff59e20: pass profiler arm/take on the A8XX instance only.
+    fn nm_pm4_a8xx_profile_arm(ts_bo_va: u64, max_slots: u32);
+    fn nm_pm4_a8xx_profile_take(
+        out_entries: *mut NmPm4PassProfileEntry,
+        max_entries: u32,
+        out_total_slots: *mut u32,
+        out_batch_start_slot: *mut u32,
+        out_batch_end_slot: *mut u32,
+    ) -> u32;
 }
 
 #[repr(C)]
@@ -434,6 +444,13 @@ pub enum Pm4Route {
     A7xx,
     A8xx,
     Refuse,
+}
+
+/// Chips whose live emit config carries the LRZ scratch and tracker: the A7XX route and, of the gen8 chips, the
+/// Adreno 840 (the A8XX emitter has that chip's LRZ layout).
+#[must_use]
+pub fn pm4_lrz_for_chip(chip_id: u32) -> bool {
+    pm4_route_for_chip(chip_id) == Pm4Route::A7xx || native_metal_schema::is_a8xx_gen2_chip(chip_id)
 }
 
 /// Depth buffers whose LRZ state a batch keeps at the same time, same values as `nm_pm4_lrz_active_slots`.
@@ -702,6 +719,37 @@ pub struct NmV2TelemetrySnapshot {
     pub gmem_fused_pass_count: u64,
     pub active_resources: u32,
     pub inflight_batches: u32,
+    // NMNATIVE (append-only): RO status-page fast-path hits counted by the backend
+    // (backend-xnu-adreno status_page_poll_hits / status_page_wait_hits). Zero while
+    // the kernel does not offer the status page (Query STATUS_PAGE flag clear).
+    pub status_page_poll_hits: u64,
+    pub status_page_wait_hits: u64,
+    // Empty-batch elision (upstream b4b92e9 Phase-1 fast path): empty CB commits that
+    // reused `last_submitted_fence` without issuing a SUBMIT ioctl.
+    pub elided_empty: u64,
+    // (append-only): log-only per-pass-class GPU time buckets. Each retired
+    // submit contributes its submit->retire observation time (us) to exactly one
+    // class bucket: n / sum_us / max_us, cumulative since device create (or the
+    // last `nm_v2_device_reset_telemetry`). Zero when
+    // `NATIVE_METAL_DISABLE_GPU_CLASS` is set (no pending samples are recorded).
+    pub gpu_class_sysmem_scissored_n: u64,
+    pub gpu_class_sysmem_scissored_sum_us: u64,
+    pub gpu_class_sysmem_scissored_max_us: u64,
+    pub gpu_class_sysmem_fb_fetch_n: u64,
+    pub gpu_class_sysmem_fb_fetch_sum_us: u64,
+    pub gpu_class_sysmem_fb_fetch_max_us: u64,
+    pub gpu_class_blur_vfx_n: u64,
+    pub gpu_class_blur_vfx_sum_us: u64,
+    pub gpu_class_blur_vfx_max_us: u64,
+    pub gpu_class_copy_blit_n: u64,
+    pub gpu_class_copy_blit_sum_us: u64,
+    pub gpu_class_copy_blit_max_us: u64,
+    pub gpu_class_clear_only_n: u64,
+    pub gpu_class_clear_only_sum_us: u64,
+    pub gpu_class_clear_only_max_us: u64,
+    pub gpu_class_other_n: u64,
+    pub gpu_class_other_sum_us: u64,
+    pub gpu_class_other_max_us: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1027,6 +1075,9 @@ impl Drop for DeviceInner {
         for tok in core::mem::take(&mut self.pending_vsc_bo_frees) {
             let _ = self.backend.free_bo(tok);
         }
+        if let Some((_, tok, _, _)) = self.border_table_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
         if let Some((_, tok, _, _, _)) = self.profile_ts_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
@@ -1267,6 +1318,26 @@ impl DeviceInner {
         fallback_fence: NmFenceToken,
         mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
     ) {
+        // Fold each retired submit's submit->retire observation time
+        // (same `start_time` clock as `last_submit_ns`/`last_complete_ns`) into
+        // its class bucket. No-op when the off-switch left nothing pending.
+        // This is the CPU observation time, not a GPU timestamp: it includes
+        // any delay before the retire was noticed (poll cadence / wait
+        // return), so it overstates pure GPU execution time.
+        if !self.gpu_class_pending.is_empty() {
+            let now_ns = self.start_time.elapsed().as_nanos() as u64;
+            let keys: Vec<u64> = self
+                .gpu_class_pending
+                .range(..=fence_value)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in keys {
+                if let Some((cls, submit_ns)) = self.gpu_class_pending.remove(&k) {
+                    let dt_us = now_ns.saturating_sub(submit_ns) / 1000;
+                    self.gpu_class_agg.record(cls, dt_us);
+                }
+            }
+        }
         let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
         let keys_to_drain: Vec<u64> = self
             .submitted_fences
@@ -1379,6 +1450,9 @@ impl DeviceInner {
     fn sync_registry_generation(&mut self) {
         let bg = self.backend.address_space_generation();
         if bg > self.registry.address_space_generation() {
+            // Fences abandoned by the reset never retire; drop their
+            // pending attributions instead of leaking or timing them.
+            self.gpu_class_pending.clear();
             if let Ok(mut hm) = self.heap_meta_mirror.write() {
                 hm.clear();
             }
@@ -2035,6 +2109,8 @@ impl NmV2Device {
 pub struct NmV2CommandBatch {
     owner_device_id: u64,
     plan: FastMutex<CommandPlan>,
+    /// Where the next commit writes the GPU's counter at its begin and end, 0: nowhere (`nm_v2_batch_set_times_va`).
+    times_va: AtomicU64,
 }
 
 fn guard_ffi<F>(f: F) -> i32
@@ -2324,6 +2400,102 @@ pub extern "C" fn nm_v2_device_get_info(
     })
 }
 
+/// GPU timestamp counter rate in Hz.
+///
+/// The kernel's GetTimestamp (method 7, `AGXAccelerator.cpp` `mGetTimestamp`)
+/// returns GMU always-on-counter ticks (`agx_ticks`): a fixed
+/// 19.2 MHz XO counter (measured at kernel power-up into `ao_hz`,
+/// `the kernel's GPU driver:1686-1692`, logged "19.2 MHz expected"). That is the
+/// same rate as Turnip's `CP_ALWAYS_ON_COUNTER` (`ALWAYS_ON_FREQUENCY 19200000`,
+/// `tu_device.cc:1198`; `timestampPeriod = 1e9/19200000`, `tu_device.cc:1314`),
+/// but the GMU and CP counters are different registers whose phase offset is
+/// unknown, so durations are exact only within one domain — never subtract a
+/// GMU tick reading from a WriteTimestamp (CP counter) entry, or vice versa.
+/// The kernel does not yet carry the rate in DeviceInfo (`reserved` is 0), so
+/// the rate is a documented constant here; a future kernel tick-rate field
+/// should replace it.
+pub const NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ: u64 = 19_200_000;
+
+/// Convert GPU ticks (19.2 MHz) to nanoseconds. Splits seconds/remainder so no
+/// intermediate overflows for any realistic counter value; the seconds term
+/// saturates instead of wrapping for absurd inputs.
+#[must_use]
+pub fn gpu_ticks_to_ns(ticks: u64) -> u64 {
+    (ticks / NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((ticks % NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ) * 1_000_000_000 / NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ)
+}
+
+/// Convert CPU nanoseconds to 19.2 MHz ticks. This is ONLY the fallback
+/// scaling (kernel counter unavailable): it keeps `queryTimestampFrequency`
+/// honest and constant at 19.2 MHz while the underlying clock is the CPU's.
+/// Splits seconds/remainder because `cpu_ns * 19_200_000` would overflow u64
+/// after ~16 minutes of uptime.
+#[must_use]
+pub fn cpu_ns_to_gpu_ticks(cpu_ns: u64) -> u64 {
+    (cpu_ns / 1_000_000_000).saturating_mul(NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ)
+        + (cpu_ns % 1_000_000_000) * NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ / 1_000_000_000
+}
+
+/// The GPU output of one `sampleTimestamps:` pair: raw kernel ticks when the
+/// counter answered, otherwise the CPU clock scaled into tick units so the
+/// reported 19.2 MHz frequency stays consistent with the values.
+#[must_use]
+pub fn timestamp_gpu_out(cpu_ns: u64, gpu_ticks: Result<u64, i32>) -> u64 {
+    match gpu_ticks {
+        Ok(ticks) => ticks,
+        Err(_) => cpu_ns_to_gpu_ticks(cpu_ns),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_gpu_ticks_to_ns(ticks: u64) -> u64 {
+    gpu_ticks_to_ns(ticks)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_cpu_ns_to_gpu_ticks(cpu_ns: u64) -> u64 {
+    cpu_ns_to_gpu_ticks(cpu_ns)
+}
+
+/// The fixed GPU timestamp frequency (Hz), independent of device state:
+/// the counter rate is a hardware constant (see `NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ`),
+/// and the CPU-clock fallback in `timestamp_gpu_out` is scaled to the same
+/// rate, so the answer never changes over a device's lifetime.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_timestamp_frequency(_dev: *mut NmV2Device) -> u64 {
+    NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ
+}
+
+/// Read the kernel GPU timestamp (method 7 GetTimestamp) into `out_ticks`.
+/// The kernel answers `kIOReturnNotReady` while the GPU/API is down (its
+/// `ticks() == 0` sentinel), which surfaces here as `NM_V2_ERR_BACKEND`; the
+/// caller then applies the documented CPU-clock fallback (`timestamp_gpu_out`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_query_timestamp(dev: *mut NmV2Device, out_ticks: *mut u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_ticks.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.query_timestamp() {
+            Ok(ticks) => {
+                unsafe {
+                    *out_ticks = ticks;
+                }
+                NM_V2_OK
+            }
+            Err(e) => {
+                g.last_error = format!("query_timestamp (GetTimestamp) failed: {e:?}");
+                NM_V2_ERR_BACKEND
+            }
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_device_memory_stats(
     dev: *mut NmV2Device,
@@ -2447,6 +2619,27 @@ pub extern "C" fn nm_v2_device_get_telemetry(
                     gmem_fused_pass_count: t.gmem_fused_pass_count,
                     active_resources: acc.active_resource_count as u32,
                     inflight_batches: g.lifecycle.inflight_count() as u32,
+                    status_page_poll_hits: g.backend.status_page_poll_hits,
+                    status_page_wait_hits: g.backend.status_page_wait_hits,
+                    elided_empty: g.elided_empty,
+                    gpu_class_sysmem_scissored_n: g.gpu_class_agg.bucket(GpuClass::SysmemScissored).n,
+                    gpu_class_sysmem_scissored_sum_us: g.gpu_class_agg.bucket(GpuClass::SysmemScissored).sum_us,
+                    gpu_class_sysmem_scissored_max_us: g.gpu_class_agg.bucket(GpuClass::SysmemScissored).max_us,
+                    gpu_class_sysmem_fb_fetch_n: g.gpu_class_agg.bucket(GpuClass::SysmemFbFetch).n,
+                    gpu_class_sysmem_fb_fetch_sum_us: g.gpu_class_agg.bucket(GpuClass::SysmemFbFetch).sum_us,
+                    gpu_class_sysmem_fb_fetch_max_us: g.gpu_class_agg.bucket(GpuClass::SysmemFbFetch).max_us,
+                    gpu_class_blur_vfx_n: g.gpu_class_agg.bucket(GpuClass::BlurVfx).n,
+                    gpu_class_blur_vfx_sum_us: g.gpu_class_agg.bucket(GpuClass::BlurVfx).sum_us,
+                    gpu_class_blur_vfx_max_us: g.gpu_class_agg.bucket(GpuClass::BlurVfx).max_us,
+                    gpu_class_copy_blit_n: g.gpu_class_agg.bucket(GpuClass::CopyBlit).n,
+                    gpu_class_copy_blit_sum_us: g.gpu_class_agg.bucket(GpuClass::CopyBlit).sum_us,
+                    gpu_class_copy_blit_max_us: g.gpu_class_agg.bucket(GpuClass::CopyBlit).max_us,
+                    gpu_class_clear_only_n: g.gpu_class_agg.bucket(GpuClass::ClearOnly).n,
+                    gpu_class_clear_only_sum_us: g.gpu_class_agg.bucket(GpuClass::ClearOnly).sum_us,
+                    gpu_class_clear_only_max_us: g.gpu_class_agg.bucket(GpuClass::ClearOnly).max_us,
+                    gpu_class_other_n: g.gpu_class_agg.bucket(GpuClass::Other).n,
+                    gpu_class_other_sum_us: g.gpu_class_agg.bucket(GpuClass::Other).sum_us,
+                    gpu_class_other_max_us: g.gpu_class_agg.bucket(GpuClass::Other).max_us,
                 };
             }
         }
@@ -2466,6 +2659,88 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
             return NM_V2_ERR_FAULT;
         };
         g.telemetry = DeviceTelemetry::default();
+        // The class buckets are telemetry too; reset them (and any
+        // in-flight samples, which would otherwise land after the reset).
+        g.gpu_class_agg = GpuClassAgg::default();
+        g.gpu_class_pending.clear();
+        NM_V2_OK
+    })
+}
+
+/// What the kernel says about the GPU, asked outside a fence wait.
+pub const NM_V2_DEVICE_STATE_OK: u32 = 0;
+/// A GPU restart failed since the last poll: the address-space generation moved and in-flight batches were abandoned.
+pub const NM_V2_DEVICE_STATE_LOST: u32 = 1;
+/// The kernel did not answer the status call (the accelerator is gone or the call failed).
+pub const NM_V2_DEVICE_STATE_NO_ANSWER: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NmV2DeviceStatus {
+    /// GPU restarts that failed (the kernel's `faults`).
+    pub faults: u64,
+    /// GPU restarts that worked (the kernel's `suspends`): every client goes on, nothing is reset here.
+    pub suspends: u64,
+    pub address_space_generation: u64,
+    pub inflight_batches: u32,
+    pub state: u32,
+}
+
+/// Polls the kernel's GPU status (`XnuAdrenoBackend::poll_status`: no trap while the shared status page is
+/// unchanged) for a caller that is not inside `nm_v2_wait_fence`, e.g. after a wait that timed out.
+/// A failed restart is reported once as `NM_V2_ERR_FAULT` / `NM_V2_DEVICE_STATE_LOST`, after the same reset the
+/// fence wait runs: the registry follows the backend's new generation and in-flight batches are abandoned
+/// (`sync_registry_generation` -> `on_device_reset`). A restart that worked returns `NM_V2_OK` with `suspends` moved.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_poll_status(
+    dev: *mut NmV2Device,
+    out_status: *mut NmV2DeviceStatus,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_status.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let (rc, state, faults, suspends) = match g.backend.poll_status() {
+            Ok(st) => (NM_V2_OK, NM_V2_DEVICE_STATE_OK, st.faults, st.suspends),
+            Err(backend_xnu_adreno::XnuAdrenoError::GpuFault { faults_after, .. }) => {
+                g.sync_registry_generation();
+                d.retired_fence.store(0, Ordering::Release);
+                let suspends = g.backend.poll_status().map(|s| s.suspends).unwrap_or(0);
+                (NM_V2_ERR_FAULT, NM_V2_DEVICE_STATE_LOST, faults_after, suspends)
+            }
+            Err(_) => (NM_V2_ERR_BACKEND, NM_V2_DEVICE_STATE_NO_ANSWER, 0, 0),
+        };
+        let status = NmV2DeviceStatus {
+            faults,
+            suspends,
+            address_space_generation: g.backend.address_space_generation(),
+            inflight_batches: g.lifecycle.inflight_count() as u32,
+            state,
+        };
+        unsafe { *out_status = status };
+        rc
+    })
+}
+
+/// Host mock only: sets the status the mock kernel answers (the ObjC host test's way in).
+#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_mock_set_status(dev: *mut NmV2Device, faults: u64, suspends: u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let t = g.backend.transport_mut();
+        t.faults = faults;
+        t.suspends = suspends;
         NM_V2_OK
     })
 }
@@ -5547,7 +5822,7 @@ fn compile_pso_draw_state_impl(
                 return NM_V2_ERR_INVALID_ARG;
             }
             unsafe {
-                *out_dwords.add(0) = 0x7010_0001;
+                *out_dwords.add(0) = if a8xx_binning { 0x7010_0002 } else { 0x7010_0001 };
                 *out_dwords.add(1) = vs_va as u32;
                 *out_dwords.add(2) = if binning && !a8xx_binning { 0 } else { fs_va as u32 };
                 *out_dwords.add(3) = if a8xx_binning { 0x0000_A840 } else { 0x0000_A740 };
@@ -5833,10 +6108,24 @@ pub extern "C" fn nm_v2_batch_create(
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: d.device_id,
             plan: FastMutex::new(plan),
+            times_va: AtomicU64::new(0),
         });
         unsafe {
             *out_batch = Box::into_raw(batch);
         }
+        NM_V2_OK
+    })
+}
+
+/// The next commit of `batch` writes the GPU's always-on counter (u64, 19.2 MHz) at `va` when the work before it is done and
+/// at `va + 8` when its own is. `va` is a mapped address that outlives the commit. Gen8 only; elsewhere nothing is written.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_times_va(batch: *mut NmV2CommandBatch, va: u64) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || va == 0 || va % 8 != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe { &*batch }.times_va.store(va, Ordering::Relaxed);
         NM_V2_OK
     })
 }
@@ -9347,6 +9636,33 @@ pub extern "C" fn nm_v2_batch_write_timestamp(
     })
 }
 
+/// Record one gen8 perf-counter sample (88-byte entry: timestamp +
+/// 10-counter fixed catalogue, see `PlanarCommandBatch::sample_perf_counters`) into `dst` at
+/// `dst_offset` (8-byte aligned) at this point of the batch. Gen8-only in the emitter
+/// (`NM_A840_PERFCTR`, default on); A7XX rejects the command. No ObjC caller yet:
+/// `MTLCounterSampleBuffer` stays unimplemented (see STATUS).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_sample_perf_counters(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.sample_perf_counters(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_wait_event(
@@ -11482,6 +11798,26 @@ struct GpuClassAgg {
     buckets: [GpuClassBucket; 6],
 }
 
+impl GpuClassAgg {
+    fn record(&mut self, class: GpuClass, dt_us: u64) {
+        let b = &mut self.buckets[class as usize];
+        b.n = b.n.saturating_add(1);
+        b.sum_us = b.sum_us.saturating_add(dt_us);
+        if dt_us > b.max_us {
+            b.max_us = dt_us;
+        }
+    }
+
+    fn bucket(&self, class: GpuClass) -> GpuClassBucket {
+        self.buckets[class as usize]
+    }
+}
+
+/// Upper bound on in-flight attribution samples. Inflight batches are already
+/// capped (256), so this only guards a never-retiring device; samples past the
+/// cap are dropped rather than growing memory without bound.
+const GPU_CLASS_PENDING_CAP: usize = 8192;
+
 /// Classifier inputs: the final prepared-telemetry pass counts (post planner
 /// decision, `prepared.telemetry`) plus the plan-time feature scan
 /// (`CommandPlan::gpu_class_features`, encoder-requested modes). Only fields
@@ -11706,6 +12042,10 @@ fn batch_commit_impl(
         if b.owner_device_id != d.device_id {
             return NM_V2_ERR_INVALID_ARG;
         }
+        let gen8 = native_metal_schema::is_gen8_adreno_chip(d.chip_id);
+        let times_va = b.times_va.swap(0, Ordering::Relaxed);
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+        let _ = (gen8, times_va);
         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
         let mut replacement = CommandPlan::empty_for_retired(
             next_id,
@@ -12897,15 +13237,20 @@ fn batch_commit_impl(
                     }
                 }
             }
-            unsafe {
-                nm_pm4_a740_linear_fb_adapt_arm(
-                    fb_adapt_cfg.0.as_ptr(),
-                    fb_adapt_cfg.1,
-                    fb_adapt_cfg.2.as_ptr(),
-                    fb_adapt_cfg.3,
-                    fb_adapt_cfg.4,
-                    if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
-                );
+            if times_va != 0 && route == Pm4Route::A8xx {
+                unsafe { nm_pm4_a8xx_batch_times_arm(times_va); }
+            }
+            if route == Pm4Route::A7xx {
+                unsafe {
+                    nm_pm4_a740_linear_fb_adapt_arm(
+                        fb_adapt_cfg.0.as_ptr(),
+                        fb_adapt_cfg.1,
+                        fb_adapt_cfg.2.as_ptr(),
+                        fb_adapt_cfg.3,
+                        fb_adapt_cfg.4,
+                        if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
+                    );
+                }
             }
             let rc = unsafe {
                 if route == Pm4Route::A8xx {
@@ -13003,13 +13348,23 @@ fn batch_commit_impl(
             let mut b_start = u32::MAX;
             let mut b_end = u32::MAX;
             let n = unsafe {
-                nm_pm4_a740_profile_take(
-                    entries.as_mut_ptr(),
-                    entries.len() as u32,
-                    &mut total_slots,
-                    &mut b_start,
-                    &mut b_end,
-                )
+                if borrowed_pm4.1 == Pm4Route::A8xx {
+                    nm_pm4_a8xx_profile_take(
+                        entries.as_mut_ptr(),
+                        entries.len() as u32,
+                        &mut total_slots,
+                        &mut b_start,
+                        &mut b_end,
+                    )
+                } else {
+                    nm_pm4_a740_profile_take(
+                        entries.as_mut_ptr(),
+                        entries.len() as u32,
+                        &mut total_slots,
+                        &mut b_start,
+                        &mut b_end,
+                    )
+                }
             } as usize;
             entries.truncate(n);
             Some((entries, total_slots, b_start, b_end))
@@ -13905,6 +14260,14 @@ fn batch_commit_impl(
             }
         }
         g.submitted_fences.insert(fence.value, fence);
+        // Stamp this submit for its class bucket (submit ns on the
+        // `start_time` clock, drained at retire). No fence/ring/PM4 change.
+        if let Some(cls) = gpu_class {
+            if g.gpu_class_pending.len() < GPU_CLASS_PENDING_CAP {
+                let submit_ns = g.start_time.elapsed().as_nanos() as u64;
+                g.gpu_class_pending.insert(fence.value, (cls, submit_ns));
+            }
+        }
         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
         d.submitted_fence.store(g.last_submitted_fence, Ordering::Release);
         d.drain_pending_destroys(&mut g, true, None);
@@ -14854,6 +15217,120 @@ mod tests {
         assert_eq!(nm_v2_batch_barrier(batch, 1, 0), NM_V2_OK);
         assert_eq!(nm_v2_batch_write_timestamp(batch, id, g, k, f, 8), NM_V2_OK);
         assert_ne!(nm_v2_batch_has_write_to(dev, batch, id), 0, "a timestamp is a GPU write to dst");
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn a_batch_takes_a_place_for_its_times_once() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(nm_v2_batch_set_times_va(core::ptr::null_mut(), 0x1000), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_set_times_va(batch, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_set_times_va(batch, 0x1004), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_set_times_va(batch, 0x1008), NM_V2_OK);
+        assert_eq!(unsafe { &*batch }.times_va.load(Ordering::Relaxed), 0x1008);
+        let mut fence = 0u64;
+        let _ = nm_v2_batch_commit(dev, batch, &mut fence);
+        assert_eq!(unsafe { &*batch }.times_va.load(Ordering::Relaxed), 0, "one commit, one place");
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn w1_timestamp_conversions_are_exact_and_overflow_safe() {
+        // 19.2 MHz: 19_200_000 ticks == exactly one second.
+        assert_eq!(NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ, 19_200_000);
+        assert_eq!(gpu_ticks_to_ns(0), 0);
+        assert_eq!(gpu_ticks_to_ns(19_200_000), 1_000_000_000);
+        assert_eq!(gpu_ticks_to_ns(192), 10_000);
+        assert_eq!(gpu_ticks_to_ns(1), 52); // floor(1e9 / 19_200_000)
+        assert_eq!(cpu_ns_to_gpu_ticks(0), 0);
+        assert_eq!(cpu_ns_to_gpu_ticks(1_000_000_000), 19_200_000);
+        assert_eq!(cpu_ns_to_gpu_ticks(10_000), 192);
+        // One day of uptime: the naive cpu_ns * 19_200_000 overflows u64
+        // (~16 minutes), the split conversion must stay exact.
+        assert_eq!(cpu_ns_to_gpu_ticks(86_400_000_000_000), 86_400 * 19_200_000);
+        assert_eq!(gpu_ticks_to_ns(86_400 * 19_200_000), 86_400_000_000_000);
+        // Fallback pair: kernel ticks pass through untouched; the error branch
+        // scales the CPU clock into tick units so the 19.2 MHz frequency the
+        // device reports stays consistent with the values it hands out.
+        assert_eq!(timestamp_gpu_out(999_000_000_000, Ok(12_345)), 12_345);
+        assert_eq!(timestamp_gpu_out(1_000_000_000, Err(NM_V2_ERR_BACKEND)), 19_200_000);
+        assert_eq!(timestamp_gpu_out(10_000, Err(NM_V2_ERR_BACKEND)), 192);
+        // The exported wrappers are the same functions.
+        assert_eq!(nm_v2_gpu_ticks_to_ns(19_200_000), 1_000_000_000);
+        assert_eq!(nm_v2_cpu_ns_to_gpu_ticks(10_000), 192);
+    }
+
+    #[test]
+    fn w1_device_query_timestamp_uses_kernel_counter_and_validates() {
+        let mut ticks = 0u64;
+        assert_eq!(
+            nm_v2_device_query_timestamp(core::ptr::null_mut(), &mut ticks),
+            NM_V2_ERR_INVALID_ARG
+        );
+        // The frequency is a hardware constant, answerable even for a null device.
+        assert_eq!(nm_v2_device_timestamp_frequency(core::ptr::null_mut()), 19_200_000);
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+        assert_eq!(nm_v2_device_timestamp_frequency(dev), 19_200_000);
+        assert_eq!(nm_v2_device_query_timestamp(dev, core::ptr::null_mut()), NM_V2_ERR_INVALID_ARG);
+
+        // The host mock answers method 7 with a counter advancing 100 ticks per
+        // call; the FFI must surface those raw ticks (no ns rescaling).
+        assert_eq!(nm_v2_device_query_timestamp(dev, &mut ticks), NM_V2_OK);
+        let first = ticks;
+        assert_eq!(nm_v2_device_query_timestamp(dev, &mut ticks), NM_V2_OK);
+        assert_eq!(ticks, first + 100);
+        // NOTE: the mock transport has no method-7 failure injection, so the
+        // kernel-unavailable branch is covered at the pure-function level by
+        // timestamp_gpu_out(Err) above (w1_timestamp_conversions_are_exact_and_overflow_safe).
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_batch_sample_perf_counters_validates_args_and_records_a_write() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                PixelFormat::None as u16,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf,
+            ),
+            NM_V2_OK
+        );
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let (id, g, k, f) = (buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags);
+        assert_eq!(
+            nm_v2_batch_sample_perf_counters(core::ptr::null_mut(), id, g, k, f, 0),
+            NM_V2_ERR_INVALID_ARG
+        );
+        assert_eq!(nm_v2_batch_sample_perf_counters(batch, 0, g, k, f, 0), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_sample_perf_counters(batch, id, g, k, f, 4), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_batch_has_write_to(dev, batch, id), 0);
+        assert_eq!(nm_v2_batch_sample_perf_counters(batch, id, g, k, f, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_barrier(batch, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_sample_perf_counters(batch, id, g, k, f, 8), NM_V2_OK);
+        assert_ne!(nm_v2_batch_has_write_to(dev, batch, id), 0, "a perfctr sample is a GPU write to dst");
         let mut fence = 0u64;
         assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
@@ -18480,6 +18957,65 @@ mod tests {
         let _ = nm_v2_resource_destroy(dev, ssbo.token_id, ssbo.token_generation, ssbo.token_kind, ssbo.token_flags);
         let _ = nm_v2_resource_destroy(dev, data_arena.token_id, data_arena.token_generation, data_arena.token_kind, data_arena.token_flags);
         let _ = nm_v2_resource_destroy(dev, desc_arena.token_id, desc_arena.token_generation, desc_arena.token_kind, desc_arena.token_flags);
+        nm_v2_device_destroy(dev);
+    }
+
+    /// The status poll outside a fence wait.
+    #[test]
+    fn device_poll_status_reports_restart_and_fault_once() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(1, &mut dev), NM_V2_OK);
+        let mut st = NmV2DeviceStatus::default();
+        assert_eq!(nm_v2_device_poll_status(core::ptr::null_mut(), &mut st), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_device_poll_status(dev, core::ptr::null_mut()), NM_V2_ERR_INVALID_ARG);
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
+        assert_eq!((st.state, st.faults, st.suspends, st.inflight_batches), (NM_V2_DEVICE_STATE_OK, 0, 0, 0));
+        let gen0 = st.address_space_generation;
+
+        // A batch in flight, so the reset has something to abandon.
+        let mut src = NmV2ResourceInfo::default();
+        let mut dst = NmV2ResourceInfo::default();
+        for r in [&mut src, &mut dst] {
+            assert_eq!(
+                nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16, 4096, 1, 4096, 0, r),
+                NM_V2_OK
+            );
+        }
+        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                b, src.token_id, src.token_generation, src.token_kind, src.token_flags, 0,
+                dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags, 0, 128,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
+        nm_v2_batch_destroy(b);
+
+        // A restart that worked: suspends moves, nothing is reset, the batch stays in flight.
+        assert_eq!(nm_v2_host_mock_set_status(dev, 0, 1), NM_V2_OK);
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
+        assert_eq!((st.state, st.faults, st.suspends), (NM_V2_DEVICE_STATE_OK, 0, 1));
+        assert_eq!(st.address_space_generation, gen0);
+        let inflight = st.inflight_batches;
+        assert!(inflight >= 1, "the committed batch is in flight");
+
+        // A restart that failed: reported once, the generation moves, the registry follows, in-flight batches are abandoned.
+        assert_eq!(nm_v2_host_mock_set_status(dev, 1, 1), NM_V2_OK);
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_ERR_FAULT);
+        assert_eq!((st.state, st.faults, st.suspends), (NM_V2_DEVICE_STATE_LOST, 1, 1));
+        assert_eq!(st.address_space_generation, gen0 + 1);
+        assert_eq!(st.inflight_batches, 0);
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.registry.address_space_generation(), g.backend.address_space_generation());
+            assert_eq!(g.lifecycle.discarded_on_reset_count(), inflight as u64);
+        }
+        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
+        assert_eq!((st.state, st.faults, st.address_space_generation), (NM_V2_DEVICE_STATE_OK, 1, gen0 + 1));
         nm_v2_device_destroy(dev);
     }
 
@@ -22843,6 +23379,1408 @@ mod tests {
         }
         assert_eq!(
             nm_v2_resource_destroy(dev, live_buf.token_id, live_buf.token_generation, live_buf.token_kind, live_buf.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn nmf3_border_table_accessor_gen8_only() {
+        // The border table accessor allocates on the A840 mock and refuses on A740.
+        use backend_xnu_adreno::transport::MockXnuTransport;
+        for (mock, expect_ok) in [(Some("a840"), true), (None, false)] {
+            let backend =
+                XnuAdrenoBackend::new(MockXnuTransport::for_mock_device(mock), 1).expect("mock opens");
+            let dev = device_create_with_backend(backend);
+            let mut info = NmV2ResourceInfo::default();
+            let rc = nm_v2_device_border_table(dev, &mut info);
+            if expect_ok {
+                assert_eq!(rc, NM_V2_OK, "A840 border table");
+                assert_ne!(info.gpu_va, 0);
+                assert_eq!(info.size_bytes, NM_BORDER_TABLE_BYTES);
+                assert!(!info.cpu_ptr.is_null());
+                // Second call reuses the same BO.
+                let mut info2 = NmV2ResourceInfo::default();
+                assert_eq!(nm_v2_device_border_table(dev, &mut info2), NM_V2_OK);
+                assert_eq!(info2.gpu_va, info.gpu_va);
+                assert_eq!(info2.token_id, info.token_id);
+            } else {
+                assert_eq!(rc, NM_V2_ERR_UNSUPPORTED, "A740 has no border table");
+                assert_eq!(info.gpu_va, 0);
+            }
+            nm_v2_device_destroy(dev);
+        }
+        assert_eq!(nm_v2_device_border_table(core::ptr::null_mut(), &mut NmV2ResourceInfo::default()), NM_V2_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn w3_g13_ubo_stage_only_batch_is_never_elided() {
+        // (method of UniXNU/NativeMetal PR #74 093bd685, BSD-2-Clause-Patent): upstream's
+        // empty-batch test also requires "no pending UBO patches". Ours has no patch list: a staged
+        // UBO slice is a recorded BlitCopyBuffer into the per-CB staging BO (64 B-bumped dst offset),
+        // so a batch whose only work is that copy must submit a fresh fence, never reuse the last one.
+        // (Asserts nothing about elision of truly empty batches, so the env toggled by the elision
+        // test above cannot race this one.)
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut src = NmV2ResourceInfo::default();
+        let mut stage = NmV2ResourceInfo::default();
+        for r in [&mut src, &mut stage] {
+            assert_eq!(
+                nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 16384, 4096, PixelFormat::None as u16, 16384, 1, 16384, 0, r),
+                NM_V2_OK
+            );
+        }
+        let commit = |dev: *mut NmV2Device, with_copy: bool, dst_off: u64| {
+            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+            if with_copy {
+                assert_eq!(
+                    nm_v2_batch_blit_copy_buffer_before_active_pass(
+                        b, src.token_id, src.token_generation, src.token_kind, src.token_flags, 4,
+                        stage.token_id, stage.token_generation, stage.token_kind, stage.token_flags,
+                        dst_off, 256,
+                    ),
+                    NM_V2_OK
+                );
+            }
+            let mut fence = 0u64;
+            assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
+            nm_v2_batch_destroy(b);
+            fence
+        };
+        let f0 = commit(dev, false, 0);
+        assert!(f0 > 0);
+        let f1 = commit(dev, true, 0);
+        assert!(f1 > f0, "a staging-copy-only batch must submit");
+        let f2 = commit(dev, true, 256);
+        assert!(f2 > f1, "a second 64 B-bumped slice of the same BO must submit too");
+        let mut s = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut s), NM_V2_OK);
+        assert!(s.submit_count >= 3);
+        assert_eq!(nm_v2_wait_fence(dev, f2, 1_000_000_000), NM_V2_OK);
+        for r in [&src, &stage] {
+            let _ = nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags);
+        }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_empty_batch_elision_skips_submit_and_off_switch() {
+        // Env off-switch predicate (the OnceLock initializer's core): unset/empty/"0"
+        // keep elision on; any other value disables it (upstream b4b92e9 semantics).
+        assert!(!empty_batch_elide_disabled_from(None));
+        assert!(!empty_batch_elide_disabled_from(Some("")));
+        assert!(!empty_batch_elide_disabled_from(Some("0")));
+        assert!(empty_batch_elide_disabled_from(Some("1")));
+
+        // Plan-level emptiness: PresentDrawable and SignalEvent each record an op (and,
+        // with a target/buffer, a lease), so a CB carrying only those is NOT empty.
+        let tok = token_from_raw(7, 1, 0, 0);
+        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+        assert!(plan.is_empty());
+        plan.present_drawable(tok);
+        assert!(!plan.is_empty(), "present-only CB must not count as empty");
+        let mut plan = CommandPlan::new(2, BackendKind::XnuAdreno, 0, 0);
+        plan.signal_event(Some(tok), 0, 7).unwrap();
+        assert!(!plan.is_empty(), "signal-only CB must not count as empty");
+        let mut plan = CommandPlan::new(3, BackendKind::XnuAdreno, 0, 0);
+        plan.signal_event(None, 0, 7).unwrap();
+        assert!(
+            !plan.is_empty(),
+            "signal(None)-only CB must not count as empty"
+        );
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let telemetry = |dev: *mut NmV2Device| {
+            let mut s = NmV2TelemetrySnapshot::default();
+            assert_eq!(nm_v2_device_get_telemetry(dev, &mut s), NM_V2_OK);
+            s
+        };
+        let commit_empty = |dev: *mut NmV2Device| {
+            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+            let mut fence = 0u64;
+            let rc = nm_v2_batch_commit(dev, b, &mut fence);
+            nm_v2_batch_destroy(b);
+            (rc, fence)
+        };
+
+        // 1. First empty batch: last_submitted_fence == 0 cannot elide -> real submit.
+        let (rc, f0) = commit_empty(dev);
+        assert_eq!(rc, NM_V2_OK);
+        assert!(f0 > 0);
+        let snap = telemetry(dev);
+        assert_eq!(snap.submit_count, 1);
+        assert_eq!(snap.elided_empty, 0);
+
+        // 2. Subsequent empty batches elide the SUBMIT and reuse the fence.
+        let (rc, f1) = commit_empty(dev);
+        assert_eq!(rc, NM_V2_OK);
+        assert_eq!(f1, f0, "elided empty batch must reuse last_submitted_fence");
+        assert_eq!(nm_v2_wait_fence(dev, f1, 1_000_000_000), NM_V2_OK);
+        let (rc, f2) = commit_empty(dev);
+        assert_eq!(rc, NM_V2_OK);
+        assert_eq!(f2, f0);
+        let snap = telemetry(dev);
+        assert_eq!(snap.submit_count, 1, "elided empty batches must not submit");
+        assert_eq!(snap.elided_empty, 2);
+
+        // 3. A signal-only batch is not empty: it submits a new fence.
+        let mut b_sig: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_sig), NM_V2_OK);
+        assert_eq!(nm_v2_batch_signal_event(b_sig, 0, 0, 0, 0, 0, 10), NM_V2_OK);
+        let mut f_sig = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b_sig, &mut f_sig), NM_V2_OK);
+        nm_v2_batch_destroy(b_sig);
+        assert!(f_sig > f0, "signal-only batch must submit, not elide");
+        let snap = telemetry(dev);
+        assert_eq!(snap.submit_count, 2);
+        assert_eq!(snap.elided_empty, 2);
+
+        // 4. A fence-sync (non-empty) batch also submits.
+        let mut b_fence: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut b_fence), NM_V2_OK);
+        assert_eq!(nm_v2_batch_fence_sync(b_fence, 1), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_fence_sync_scoped(
+                b_fence,
+                0,
+                native_metal_schema::stage_mask::COMPUTE,
+                native_metal_schema::stage_mask::COMPUTE,
+                1 | 2 | 32,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_barrier_scoped(
+                b_fence,
+                1,
+                1,
+                native_metal_schema::stage_mask::VERTEX,
+                native_metal_schema::stage_mask::FRAGMENT,
+                4,
+            ),
+            NM_V2_OK
+        );
+        let mut f_fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b_fence, &mut f_fence), NM_V2_OK);
+        nm_v2_batch_destroy(b_fence);
+        assert!(f_fence > f_sig);
+        let snap = telemetry(dev);
+        assert_eq!(snap.submit_count, 3);
+        assert_eq!(snap.elided_empty, 2);
+
+        // 5. Env off-switch: with NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE=1 an empty
+        // batch submits normally again; removing it re-enables elision. Results are
+        // captured while the var is set and asserted only after it is removed.
+        let mut b_off: *mut NmV2CommandBatch = core::ptr::null_mut();
+        let rc_create = nm_v2_batch_create(dev, &mut b_off);
+        let mut f_off = 0u64;
+        test_switches::set("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE", true);
+        let rc_off = nm_v2_batch_commit(dev, b_off, &mut f_off);
+        test_switches::set("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE", false);
+        nm_v2_batch_destroy(b_off);
+        assert_eq!(rc_create, NM_V2_OK);
+        assert_eq!(rc_off, NM_V2_OK);
+        assert!(f_off > f_fence, "disabled elision must submit a new fence");
+        let snap = telemetry(dev);
+        assert_eq!(snap.submit_count, 4);
+        assert_eq!(snap.elided_empty, 2);
+
+        // 6. Elision is active again once the var is gone.
+        let (rc, f3) = commit_empty(dev);
+        assert_eq!(rc, NM_V2_OK);
+        assert_eq!(f3, f_off);
+        let snap = telemetry(dev);
+        assert_eq!(snap.submit_count, 4);
+        assert_eq!(snap.elided_empty, 3);
+
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_n2_batch_pools_pending_destroys_and_empty_shell() {
+        // Off-switch predicate: unset/empty/"0" keep the queue on; any other value disables it.
+        assert!(!destroy_queue_disabled_from(None));
+        assert!(!destroy_queue_disabled_from(Some("")));
+        assert!(!destroy_queue_disabled_from(Some("0")));
+        assert!(destroy_queue_disabled_from(Some("1")));
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let dev_addr = dev as usize;
+
+        // 1. Allocate 4 buffers + 2 sub-views for non-blocking contended destroy verification.
+        let mut bufs = [NmV2ResourceInfo::default(); 4];
+        for b in &mut bufs {
+            assert_eq!(
+                nm_v2_resource_alloc(
+                    dev,
+                    ResourceKind::Buffer as u16,
+                    4096,
+                    4096,
+                    0,
+                    4096,
+                    1,
+                    4096,
+                    0,
+                    b,
+                ),
+                NM_V2_OK
+            );
+        }
+        let mut views = [NmV2ResourceInfo::default(); 2];
+        for (i, v) in views.iter_mut().enumerate() {
+            assert_eq!(
+                nm_v2_resource_create_view(
+                    dev,
+                    bufs[i].token_id,
+                    bufs[i].token_generation,
+                    bufs[i].token_kind,
+                    bufs[i].token_flags,
+                    ResourceKind::Buffer as u16,
+                    0,
+                    2048,
+                    0,
+                    2048,
+                    1,
+                    2048,
+                    v,
+                ),
+                NM_V2_OK
+            );
+        }
+        let mut stats_before = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats_before), NM_V2_OK);
+        assert_eq!(stats_before.active_resources, 6);
+
+        // 2. Hold `d.inner` on the main thread while a worker runs `nm_v2_batch_create`
+        //    (must NOT touch `d.inner`!) AND `nm_v2_resource_destroy` on all 6 tokens (must NOT
+        //    block on `d.inner`, instead enqueuing into `pending_destroys`!). Completion is
+        //    awaited over a channel so a regression deadlocks into a failure, not a hung suite.
+        let buf_toks: Vec<(u64, u32, u16, u16)> = bufs
+            .iter()
+            .map(|r| (r.token_id, r.token_generation, r.token_kind, r.token_flags))
+            .collect();
+        let view_toks: Vec<(u64, u32, u16, u16)> = views
+            .iter()
+            .map(|r| (r.token_id, r.token_generation, r.token_kind, r.token_flags))
+            .collect();
+        {
+            let d = unsafe { &*dev };
+            let held = d.inner.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let pdev = dev_addr as *mut NmV2Device;
+                let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+                assert_eq!(nm_v2_batch_create(pdev, &mut b), NM_V2_OK);
+                assert!(!b.is_null());
+                nm_v2_batch_destroy(b);
+                for (id, tgen, kind, flags) in view_toks {
+                    assert_eq!(nm_v2_resource_destroy(pdev, id, tgen, kind, flags), NM_V2_OK);
+                }
+                for (id, tgen, kind, flags) in buf_toks {
+                    assert_eq!(nm_v2_resource_destroy(pdev, id, tgen, kind, flags), NM_V2_OK);
+                }
+                let _ = tx.send(());
+            });
+            if let Err(e) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                drop(held);
+                panic!("worker must complete while d.inner is held: {e}");
+            }
+            drop(held);
+            assert!(d.has_pending_destroys.load(Ordering::Acquire));
+            assert_eq!(d.pending_destroys.lock().unwrap().len(), 6);
+        }
+
+        // 3. `nm_v2_device_memory_stats` drains `pending_destroys` atomically in one batch,
+        //    each token exactly once: all resources are gone and a repeat destroy reports FAILED.
+        let mut stats_after = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats_after), NM_V2_OK);
+        assert_eq!(stats_after.active_resources, 0);
+        {
+            let d = unsafe { &*dev };
+            assert!(!d.has_pending_destroys.load(Ordering::Acquire));
+            assert!(d.pending_destroys.lock().unwrap().is_empty());
+        }
+        let mut again_status = 0u32;
+        let _ = nm_v2_resource_destroy_ex(
+            dev,
+            bufs[0].token_id,
+            bufs[0].token_generation,
+            bufs[0].token_kind,
+            bufs[0].token_flags,
+            &mut again_status,
+        );
+        assert_eq!(again_status, NM_V2_DESTROY_FAILED);
+
+        // 4. Commit a batch with a queued pending destroy: Phase 1 drains it, the
+        //    `new_empty_shell` replacement leaves zero ops capacity in the batch, retired
+        //    leases recycle into `d.batch_pools`, and the LRZ commit pin returns to 0.
+        let mut live_buf = NmV2ResourceInfo::default();
+        let mut drop_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut live_buf),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut drop_buf),
+            NM_V2_OK
+        );
+        let drop_tok = (
+            drop_buf.token_id,
+            drop_buf.token_generation,
+            drop_buf.token_kind,
+            drop_buf.token_flags,
+        );
+        {
+            let d = unsafe { &*dev };
+            let held = d.inner.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<i32>();
+            std::thread::spawn(move || {
+                let pdev = dev_addr as *mut NmV2Device;
+                let rc = nm_v2_resource_destroy(pdev, drop_tok.0, drop_tok.1, drop_tok.2, drop_tok.3);
+                let _ = tx.send(rc);
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(rc) => assert_eq!(rc, NM_V2_OK),
+                Err(e) => {
+                    drop(held);
+                    panic!("contended destroy must queue without blocking: {e}");
+                }
+            }
+            drop(held);
+        }
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                batch,
+                live_buf.token_id,
+                live_buf.token_generation,
+                live_buf.token_kind,
+                live_buf.token_flags,
+                0,
+                64,
+                0x11223344,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        {
+            let b = unsafe { &*batch };
+            let p = b.plan.lock().unwrap();
+            assert_eq!(p.ops_capacity(), 0, "new_empty_shell must not allocate an ops Vec");
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        let mut stats_mid = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats_mid), NM_V2_OK);
+        assert_eq!(stats_mid.active_resources, 1, "queued drop_buf must be freed by the commit drain");
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            assert_eq!(g.lrz_commit_pins, 0);
+            assert!(!d.has_pending_destroys.load(Ordering::Acquire));
+            let bp = d.pools.lock().unwrap();
+            assert!(!bp.plan_pool.is_empty());
+            assert!(!bp.wire_buf_pool.is_empty());
+            assert!(!bp.prepared_vecs_pool.is_empty());
+            assert!(!bp.lease_set_pool.is_empty());
+        }
+        assert_eq!(
+            nm_v2_resource_destroy(dev, live_buf.token_id, live_buf.token_generation, live_buf.token_kind, live_buf.token_flags),
+            NM_V2_OK
+        );
+
+        // 5. Off-switch: with NATIVE_METAL_DISABLE_DESTROY_QUEUE=1 a contended destroy takes the
+        //    old blocking path (waits for `d.inner`) instead of queueing.
+        let mut off_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut off_buf),
+            NM_V2_OK
+        );
+        let off_tok = (
+            off_buf.token_id,
+            off_buf.token_generation,
+            off_buf.token_kind,
+            off_buf.token_flags,
+        );
+        let (was_blocked, off_rc) = {
+            let d = unsafe { &*dev };
+            let held = d.inner.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<i32>();
+            std::thread::spawn(move || {
+                test_switches::set("NATIVE_METAL_DISABLE_DESTROY_QUEUE", true);
+                let pdev = dev_addr as *mut NmV2Device;
+                let rc = nm_v2_resource_destroy(pdev, off_tok.0, off_tok.1, off_tok.2, off_tok.3);
+                let _ = tx.send(rc);
+            });
+            let blocked = rx.recv_timeout(std::time::Duration::from_millis(100)).is_err();
+            drop(held);
+            let rc = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(-1);
+            (blocked, rc)
+        };
+        assert!(was_blocked, "disabled queue must restore the blocking destroy");
+        assert_eq!(off_rc, NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            assert!(d.pending_destroys.lock().unwrap().is_empty());
+        }
+        let mut stats_end = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats_end), NM_V2_OK);
+        assert_eq!(stats_end.active_resources, 0);
+
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_n2_wait_fence_retired_fast_path() {
+        // Status-page mock (no auto-retire) so in-flight vs retired is published explicitly,
+        // as in `ffi_method19_import_seeds_and_r21_status_page_and_pressure_trim`.
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        mock.auto_retire_status_page = false;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        assert!(backend.status_page_active());
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+        let dev_addr = dev as usize;
+
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
+            NM_V2_OK
+        );
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                batch,
+                buf.token_id,
+                buf.token_generation,
+                buf.token_kind,
+                buf.token_flags,
+                0,
+                64,
+                0x11223344,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+        assert!(fence > 0);
+        // In-flight on the status page: a zero-timeout wait times out and does not retire it.
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                fence as u32,
+                0,
+                [0, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence, 0), NM_V2_ERR_TIMEOUT);
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                fence as u32,
+                fence as u32,
+                [fence as u32, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+
+        // The shared atomic must have been updated by the retire, and a repeat wait must
+        // return Ok on the 0-lock fast path even while another thread holds `d.inner`.
+        {
+            let d = unsafe { &*dev };
+            assert!(d.retired_fence.load(Ordering::Acquire) >= fence);
+            let held = d.inner.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel::<i32>();
+            std::thread::spawn(move || {
+                let pdev = dev_addr as *mut NmV2Device;
+                let _ = tx.send(nm_v2_wait_fence(pdev, fence, 1_000_000_000));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(rc) => assert_eq!(rc, NM_V2_OK),
+                Err(e) => {
+                    drop(held);
+                    panic!("wait_fence on a retired fence must not block on d.inner: {e}");
+                }
+            }
+            drop(held);
+        }
+
+        // A submitted-but-unretired fence must still wait and time out, never fast-path to Ok:
+        // commit a second batch and poll its fence with a zero timeout before waiting on it.
+        let mut batch2: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch2), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_fill_buffer(
+                batch2,
+                buf.token_id,
+                buf.token_generation,
+                buf.token_kind,
+                buf.token_flags,
+                0,
+                64,
+                0x44556677,
+            ),
+            NM_V2_OK
+        );
+        let mut fence2 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch2, &mut fence2), NM_V2_OK);
+        nm_v2_batch_destroy(batch2);
+        assert!(fence2 > fence);
+        {
+            let d = unsafe { &*dev };
+            assert!(d.retired_fence.load(Ordering::Acquire) < fence2);
+        }
+        // Publish an in-flight status page (submitted=fence2, globally retired=fence): the
+        // zero-timeout wait must time out via the backend status-page path, not fast-path Ok.
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                fence2 as u32,
+                fence as u32,
+                [fence as u32, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence2, 0), NM_V2_ERR_TIMEOUT);
+        {
+            let d = unsafe { &*dev };
+            assert!(d.retired_fence.load(Ordering::Acquire) < fence2);
+        }
+        // Publish completion: the wait now succeeds through the status-page path and the
+        // retire advances the shared atomic.
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().unwrap();
+            g.backend.transport_mut().publish_mock_status_page(
+                backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
+                fence2 as u32,
+                fence2 as u32,
+                [fence2 as u32, 0],
+                0,
+                0,
+            );
+        }
+        assert_eq!(nm_v2_wait_fence(dev, fence2, 1_000_000_000), NM_V2_OK);
+        {
+            let d = unsafe { &*dev };
+            assert!(d.retired_fence.load(Ordering::Acquire) >= fence2);
+        }
+        // Telemetry (incl. the status-page counters) still answers after fast-path waits,
+        // and the backend status-page wait path was exercised above.
+        let mut snap = NmV2TelemetrySnapshot::default();
+        assert_eq!(nm_v2_device_get_telemetry(dev, &mut snap), NM_V2_OK);
+        assert!(snap.status_page_wait_hits > 0);
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_n2_multithread_stress_create_commit_destroy_wait() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let dev_addr = dev as usize;
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(std::thread::spawn(move || {
+                let pdev = dev_addr as *mut NmV2Device;
+                for _ in 0..200 {
+                    let mut buf = NmV2ResourceInfo::default();
+                    assert_eq!(
+                        nm_v2_resource_alloc(pdev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
+                        NM_V2_OK
+                    );
+                    let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+                    assert_eq!(nm_v2_batch_create(pdev, &mut batch), NM_V2_OK);
+                    assert_eq!(
+                        nm_v2_batch_blit_fill_buffer(
+                            batch,
+                            buf.token_id,
+                            buf.token_generation,
+                            buf.token_kind,
+                            buf.token_flags,
+                            0,
+                            64,
+                            0x11223344,
+                        ),
+                        NM_V2_OK
+                    );
+                    let mut fence = 0u64;
+                    assert_eq!(nm_v2_batch_commit(pdev, batch, &mut fence), NM_V2_OK);
+                    assert_eq!(nm_v2_wait_fence(pdev, fence, 1_000_000_000), NM_V2_OK);
+                    assert_eq!(
+                        nm_v2_resource_destroy(pdev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
+                        NM_V2_OK
+                    );
+                    nm_v2_batch_destroy(batch);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("stress thread must complete without deadlock or panic");
+        }
+
+        // Any destroys that were queued under contention drain here; nothing may leak.
+        let mut stats = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
+        assert_eq!(stats.active_resources, 0);
+        nm_v2_device_destroy(dev);
+    }
+
+    // Host tests (nm-lockfree-prep).
+
+    fn g15_w6_stats(dev: *mut NmV2Device) -> [u64; 9] {
+        let mut s = [0u64; 9];
+        assert_eq!(nm_v2_device_get_w6_stats(dev, s.as_mut_ptr(), 9), 9);
+        s
+    }
+
+    /// The token fields of an `NmV2ResourceInfo` (that one holds a CPU pointer, not `Send`).
+    #[derive(Clone, Copy)]
+    struct G15Tok {
+        token_id: u64,
+        token_generation: u32,
+        token_kind: u16,
+        token_flags: u16,
+    }
+
+    impl G15Tok {
+        fn of(r: &NmV2ResourceInfo) -> Self {
+            Self {
+                token_id: r.token_id,
+                token_generation: r.token_generation,
+                token_kind: r.token_kind,
+                token_flags: r.token_flags,
+            }
+        }
+    }
+
+    fn g15_set(dev: *mut NmV2Device, on: bool) {
+        unsafe { &*dev }.w6_stats.lockfree_prep_on.store(on, Ordering::Relaxed);
+    }
+
+    fn g15_alloc(dev: *mut NmV2Device) -> NmV2ResourceInfo {
+        let mut r = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 8192, 4096, 0, 8192, 1, 8192, 0, &mut r),
+            NM_V2_OK
+        );
+        r
+    }
+
+    fn g15_view(dev: *mut NmV2Device, p: &NmV2ResourceInfo) -> Option<NmV2ResourceInfo> {
+        let mut v = NmV2ResourceInfo::default();
+        (nm_v2_resource_create_view(
+            dev,
+            p.token_id,
+            p.token_generation,
+            p.token_kind,
+            p.token_flags,
+            ResourceKind::Buffer as u16,
+            4096,
+            4096,
+            0,
+            4096,
+            1,
+            4096,
+            &mut v,
+        ) == NM_V2_OK)
+            .then_some(v)
+    }
+
+    fn g15_destroy(dev: *mut NmV2Device, r: &G15Tok) -> i32 {
+        nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags)
+    }
+
+    /// Records fill(a) + copy(a -> b) + fill(b) and commits; returns the commit status.
+    fn g15_commit_pair(dev: *mut NmV2Device, a: &G15Tok, b: &G15Tok, out_fence: &mut u64) -> i32 {
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut rc = nm_v2_batch_blit_fill_buffer(batch, a.token_id, a.token_generation, a.token_kind, a.token_flags, 0, 256, 0x5a5a_5a5a);
+        if rc == NM_V2_OK {
+            rc = nm_v2_batch_blit_copy_buffer(
+                batch, a.token_id, a.token_generation, a.token_kind, a.token_flags, 0, b.token_id, b.token_generation,
+                b.token_kind, b.token_flags, 0, 256,
+            );
+        }
+        if rc == NM_V2_OK {
+            rc = nm_v2_batch_blit_fill_buffer(batch, b.token_id, b.token_generation, b.token_kind, b.token_flags, 512, 256, 0x0f0f_0f0f);
+        }
+        if rc == NM_V2_OK {
+            rc = nm_v2_batch_commit(dev, batch, out_fence);
+        }
+        nm_v2_batch_destroy(batch);
+        rc
+    }
+
+    #[test]
+    fn test_g15_lockfree_prep_same_wire_batch_and_counters() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        // Code default 0: the device starts with the switch off unless the env asked for it.
+        assert_eq!(g15_w6_stats(dev)[0], u64::from(lockfree_prep_env()));
+        let a = G15Tok::of(&g15_alloc(dev));
+        let b_info = g15_alloc(dev);
+        let b = G15Tok::of(&b_info);
+        let v = G15Tok::of(&g15_view(dev, &b_info).expect("buffer view"));
+        let mut bytes = [Vec::new(), Vec::new()];
+        for (i, on) in [false, true].into_iter().enumerate() {
+            g15_set(dev, on);
+            let mut fence = 0u64;
+            assert_eq!(g15_commit_pair(dev, &a, &v, &mut fence), NM_V2_OK);
+            assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+            let mut buf = vec![0u8; 1 << 20];
+            let (mut len, mut as_g) = (0usize, 0u64);
+            assert_eq!(
+                nm_v2_host_test_copy_last_frozen_batch(dev, buf.as_mut_ptr(), buf.len(), &mut len, &mut as_g),
+                NM_V2_OK
+            );
+            buf.truncate(len);
+            bytes[i] = buf;
+        }
+        // Batch ids differ per commit (one header field); everything else on the wire must match.
+        let h = core::mem::size_of::<native_metal_schema::NmCommandBatchHeader>();
+        assert_eq!(bytes[0].len(), bytes[1].len());
+        assert!(bytes[0].len() > h);
+        assert_eq!(bytes[0][h..], bytes[1][h..], "word on: same commands, resources, relocs");
+        let diff: Vec<usize> = (0..h).filter(|&i| bytes[0][i] != bytes[1][i]).collect();
+        assert!(diff.len() <= 8 && diff.last().unwrap_or(&0) - diff.first().unwrap_or(&0) < 8, "header differs only in the batch id: {diff:?}");
+        let s = g15_w6_stats(dev);
+        assert_eq!((s[0], s[1], s[2], s[3]), (1, 1, 0, 0), "one lock-free prepare, no fallback, no dropped pins");
+
+        // Destroy while pinned is deferred, not lost: the batch still submits and the BO is
+        // freed at retirement.
+        let c = G15Tok::of(&g15_alloc(dev));
+        let mut fence = 0u64;
+        assert_eq!(g15_commit_pair(dev, &c, &a, &mut fence), NM_V2_OK);
+        assert_eq!(g15_destroy(dev, &c), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        for r in [&v, &a, &b] {
+            assert_eq!(g15_destroy(dev, r), NM_V2_OK);
+        }
+        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
+        let mut stats = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
+        assert_eq!((stats.active_resources, stats.inflight_bytes), (0, 0));
+        nm_v2_device_destroy(dev);
+    }
+
+    /// Threaded stress: committers record batches over a shared pool of buffers and buffer
+    /// views while other threads destroy pool entries (views and their parents) and allocate
+    /// new ones. A commit may fail cleanly (NM_V2_ERR_PLAN / INVALID_ARG: a resource died
+    /// before the batch pinned it) but never NM_V2_ERR_BACKEND: the host mock rejects a submit
+    /// whose manifest names a freed BO, so a use-after-free shows up there. At the end every
+    /// pin is returned and nothing leaks. `NM_G15_STRESS_SECS` turns it into a timed run.
+    /// `unlocked` also sends every submission without the device lock (the host mock's
+    /// Deferred tunnel yields in that window), so destroys and allocations run between the
+    /// prepare and the fence bind of a batch.
+    fn g15_stress(on: bool, secs: u64) {
+        g15_stress_with(on, false, secs)
+    }
+
+    fn g15_stress_with(on: bool, unlocked: bool, secs: u64) {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        g15_set(dev, on);
+        unsafe { &*dev }.w6_stats.unlocked_submit_on.store(unlocked, Ordering::Relaxed);
+        let dev_addr = dev as usize;
+        let pool: Arc<Mutex<Vec<G15Tok>>> = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..24 {
+            let p = g15_alloc(dev);
+            let v = g15_view(dev, &p);
+            let mut pl = pool.lock().unwrap();
+            pl.push(G15Tok::of(&p));
+            pl.extend(v.as_ref().map(G15Tok::of));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let ok = Arc::new(AtomicU64::new(0));
+        let clean_fail = Arc::new(AtomicU64::new(0));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        // NM_G15_STRESS_ITERS: a short count for Miri runs.
+        let iters: u64 = if secs == 0 {
+            std::env::var("NM_G15_STRESS_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(400)
+        } else {
+            u64::MAX
+        };
+        let mut hs = Vec::new();
+        for t in 0..6u64 {
+            let (pool, stop, ok, clean_fail) = (pool.clone(), stop.clone(), ok.clone(), clean_fail.clone());
+            hs.push(std::thread::spawn(move || {
+                let dev = dev_addr as *mut NmV2Device;
+                let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (t + 1);
+                let mut rnd = move || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                };
+                let mut i = 0u64;
+                while i < iters && !stop.load(Ordering::Relaxed) {
+                    i += 1;
+                    if secs != 0 && std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    if t < 4 {
+                        // Committer.
+                        let pick = {
+                            let pl = pool.lock().unwrap();
+                            if pl.len() < 2 {
+                                None
+                            } else {
+                                let n = pl.len() as u64;
+                                Some((pl[(rnd() % n) as usize], pl[(rnd() % n) as usize]))
+                            }
+                        };
+                        let Some((a, b)) = pick else { continue };
+                        let mut fence = 0u64;
+                        let rc = g15_commit_pair(dev, &a, &b, &mut fence);
+                        match rc {
+                            NM_V2_OK => {
+                                ok.fetch_add(1, Ordering::Relaxed);
+                                if rnd() % 4 == 0 {
+                                    assert_eq!(nm_v2_wait_fence(dev, fence, 2_000_000_000), NM_V2_OK);
+                                }
+                            }
+                            NM_V2_ERR_PLAN | NM_V2_ERR_INVALID_ARG => {
+                                clean_fail.fetch_add(1, Ordering::Relaxed);
+                            }
+                            other => {
+                                stop.store(true, Ordering::Relaxed);
+                                panic!("commit returned {other} (UAF or fault): on={on} unlocked={unlocked}");
+                            }
+                        }
+                    } else {
+                        // Destroyer + allocator.
+                        let victim = {
+                            let mut pl = pool.lock().unwrap();
+                            if pl.len() > 8 {
+                                let n = pl.len() as u64;
+                                Some(pl.swap_remove((rnd() % n) as usize))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(r) = victim {
+                            let _ = g15_destroy(dev, &r);
+                        }
+                        if rnd() % 2 == 0 {
+                            let p = g15_alloc(dev);
+                            let v = g15_view(dev, &p);
+                            let mut pl = pool.lock().unwrap();
+                            pl.push(G15Tok::of(&p));
+                            pl.extend(v.as_ref().map(G15Tok::of));
+                        }
+                    }
+                }
+            }));
+        }
+        for h in hs {
+            h.join().expect("G15 stress thread must finish without a deadlock or panic");
+        }
+        let rest: Vec<G15Tok> = core::mem::take(&mut *pool.lock().unwrap());
+        // Views first, then their parents.
+        for r in rest.iter().rev() {
+            let _ = g15_destroy(dev, r);
+        }
+        assert_eq!(nm_v2_device_wait_idle(dev, 2_000_000_000), NM_V2_OK);
+        let mut stats = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
+        let s = g15_w6_stats(dev);
+        eprintln!(
+            "g15 stress on={on} unlocked={unlocked} secs={secs}: ok={} clean_fail={} lockfree={} fallback={} unpinned={} \
+             uncovered={} unlocked_submits={} phase3_pins={} no_tunnel={} active={} inflight_bytes={} inflight_batches={}",
+            ok.load(Ordering::Relaxed),
+            clean_fail.load(Ordering::Relaxed),
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[6],
+            s[7],
+            s[8],
+            stats.active_resources,
+            stats.inflight_bytes,
+            stats.inflight_batches
+        );
+        let dead = unsafe { &*dev }.w6_stats.host_dead_lease_submits.load(Ordering::Relaxed);
+        eprintln!("g15 stress on={on} unlocked={unlocked}: dead-lease submits={dead}");
+        assert_eq!(dead, 0, "a batch was submitted with a freed resource (use-after-free)");
+        assert!(ok.load(Ordering::Relaxed) > 0);
+        assert_eq!(stats.inflight_batches, 0);
+        assert_eq!(stats.inflight_bytes, 0, "every pin and lease returned");
+        assert_eq!(stats.active_resources, 0, "no leaked resource");
+        if on {
+            assert!(s[1] > 0);
+        } else {
+            assert_eq!(s[1], 0, "word off: the lock-free path never runs");
+        }
+        if unlocked {
+            assert!(s[6] > 0, "submissions went through the unlocked window");
+            assert_eq!(s[8], 0, "the host mock offers a submit tunnel");
+            if !on {
+                assert_eq!(s[6], s[7], "without G15 every unlocked submission is pinned in Phase 3");
+            }
+        } else {
+            assert_eq!((s[6], s[7]), (0, 0), "word off: every submission stays locked");
+        }
+        nm_v2_device_destroy(dev);
+    }
+
+    fn g15_stress_secs() -> u64 {
+        std::env::var("NM_G15_STRESS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn test_g15_threaded_stress_lockfree_prep_on() {
+        g15_stress(true, g15_stress_secs());
+    }
+
+    #[test]
+    fn test_g15_threaded_stress_lockfree_prep_off() {
+        g15_stress(false, g15_stress_secs());
+    }
+
+    /// Word default, same wire batch and same kernel submission with the word on, and a
+    /// destroy during the unlocked window deferred until the fence retires.
+    #[test]
+    fn test_g14_unlocked_submit_same_batch_and_deferred_destroy() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert_eq!(g15_w6_stats(dev)[5], u64::from(unlocked_submit_env()), "code default 0 unless the env asks");
+        g15_set(dev, false); // G14 alone: the leases are pinned at submit
+        let a = G15Tok::of(&g15_alloc(dev));
+        let b = G15Tok::of(&g15_alloc(dev));
+        let mut bytes = [Vec::new(), Vec::new()];
+        let mut fences = [0u64; 2];
+        for (i, on) in [false, true].into_iter().enumerate() {
+            unsafe { &*dev }.w6_stats.unlocked_submit_on.store(on, Ordering::Relaxed);
+            assert_eq!(g15_commit_pair(dev, &a, &b, &mut fences[i]), NM_V2_OK);
+            assert_eq!(nm_v2_wait_fence(dev, fences[i], 1_000_000_000), NM_V2_OK);
+            let mut buf = vec![0u8; 1 << 20];
+            let (mut len, mut as_g) = (0usize, 0u64);
+            assert_eq!(
+                nm_v2_host_test_copy_last_frozen_batch(dev, buf.as_mut_ptr(), buf.len(), &mut len, &mut as_g),
+                NM_V2_OK
+            );
+            buf.truncate(len);
+            bytes[i] = buf;
+        }
+        let h = core::mem::size_of::<native_metal_schema::NmCommandBatchHeader>();
+        assert_eq!(bytes[0][h..], bytes[1][h..], "word on: same commands, resources, relocs");
+        assert_eq!(fences[1], fences[0] + 1, "fences stay in submit order");
+        let s = g15_w6_stats(dev);
+        assert_eq!((s[6], s[7], s[8]), (1, 1, 0), "one unlocked submission, pinned at submit");
+        // A resource destroyed right after an unlocked submission (still in flight) lives until
+        // the fence retires.
+        let c = G15Tok::of(&g15_alloc(dev));
+        let mut fence = 0u64;
+        assert_eq!(g15_commit_pair(dev, &c, &a, &mut fence), NM_V2_OK);
+        assert_eq!(g15_destroy(dev, &c), NM_V2_OK);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+        for r in [&a, &b] {
+            assert_eq!(g15_destroy(dev, r), NM_V2_OK);
+        }
+        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
+        let mut stats = NmV2MemoryStats::default();
+        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
+        assert_eq!((stats.active_resources, stats.inflight_bytes), (0, 0));
+        assert_eq!(unsafe { &*dev }.w6_stats.host_dead_lease_submits.load(Ordering::Relaxed), 0);
+        nm_v2_device_destroy(dev);
+    }
+
+    /// Concurrent submit + destroy with nm-unlocked-submit on, with and without G15.
+    #[test]
+    fn test_g14_threaded_stress_unlocked_submit_with_lockfree_prep() {
+        g15_stress_with(true, true, g15_stress_secs());
+    }
+
+    #[test]
+    fn test_g14_threaded_stress_unlocked_submit_alone() {
+        g15_stress_with(false, true, g15_stress_secs());
+    }
+
+    // STUT-N1 host tests (log-only GPU time attribution).
+
+    fn gpu_class_input(f: GpuClassFeatures) -> GpuClassInput {
+        GpuClassInput {
+            sysmem_passes: 1,
+            gmem_passes: 0,
+            depth_passes: 0,
+            features: f,
+        }
+    }
+
+    #[test]
+    fn test_gpu_class_classifier_and_aggregation() {
+        // Off-switch predicate (the OnceLock core): unset/empty/"0" keep it on.
+        assert!(!gpu_class_disabled_from(None));
+        assert!(!gpu_class_disabled_from(Some("")));
+        assert!(!gpu_class_disabled_from(Some("0")));
+        assert!(gpu_class_disabled_from(Some("1")));
+        assert!(gpu_class_disabled_from(Some("yes")));
+
+        // Log tokens are the spec spellings, in snapshot order.
+        let names: Vec<&str> = GpuClass::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "sysmem-scissored",
+                "sysmem-fb-fetch",
+                "blur/vfx",
+                "copy/blit",
+                "clear-only",
+                "other"
+            ]
+        );
+
+        // Pass-bearing batches: dominant area wins.
+        let scissored = gpu_class_input(GpuClassFeatures {
+            pass_total_area: 1000,
+            sysmem_scissored_area: 900,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&scissored), GpuClass::SysmemScissored);
+
+        let fb_fetch = gpu_class_input(GpuClassFeatures {
+            pass_total_area: 1000,
+            sysmem_scissored_area: 100,
+            sysmem_fb_fetch_area: 800,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&fb_fetch), GpuClass::SysmemFbFetch);
+
+        // Tie fb-fetch vs scissored: fb-fetch wins (documented priority).
+        let tie = gpu_class_input(GpuClassFeatures {
+            pass_total_area: 1000,
+            sysmem_scissored_area: 500,
+            sysmem_fb_fetch_area: 500,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&tie), GpuClass::SysmemFbFetch);
+
+        let clear = gpu_class_input(GpuClassFeatures {
+            pass_total_area: 6400,
+            clear_only_area: 6400,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&clear), GpuClass::ClearOnly);
+
+        // GMEM/plain passes: all area is the `other` remainder.
+        let gmem = GpuClassInput {
+            sysmem_passes: 0,
+            gmem_passes: 2,
+            depth_passes: 0,
+            features: GpuClassFeatures {
+                pass_total_area: 2048,
+                ..Default::default()
+            },
+        };
+        assert_eq!(classify_gpu_class(&gmem), GpuClass::Other);
+
+        // Prepared telemetry says no SYSMEM pass survived: SYSMEM buckets are
+        // zeroed into `other` even if the requested-mode scan saw them.
+        let demoted = GpuClassInput {
+            sysmem_passes: 0,
+            gmem_passes: 1,
+            depth_passes: 0,
+            features: GpuClassFeatures {
+                pass_total_area: 1000,
+                sysmem_scissored_area: 900,
+                ..Default::default()
+            },
+        };
+        assert_eq!(classify_gpu_class(&demoted), GpuClass::Other);
+
+        // No-pass batches.
+        let compute_only = gpu_class_input(GpuClassFeatures {
+            compute_dispatch_count: 3,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&compute_only), GpuClass::BlurVfx);
+
+        let blit_only = gpu_class_input(GpuClassFeatures {
+            blit_copy_count: 2,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&blit_only), GpuClass::CopyBlit);
+
+        let clear_tex = gpu_class_input(GpuClassFeatures {
+            blit_clear_count: 1,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&clear_tex), GpuClass::ClearOnly);
+
+        let mixed_blit_wins = gpu_class_input(GpuClassFeatures {
+            blit_copy_count: 5,
+            compute_dispatch_count: 1,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&mixed_blit_wins), GpuClass::CopyBlit);
+
+        let mixed_compute_wins = gpu_class_input(GpuClassFeatures {
+            blit_copy_count: 1,
+            compute_dispatch_count: 5,
+            ..Default::default()
+        });
+        assert_eq!(classify_gpu_class(&mixed_compute_wins), GpuClass::BlurVfx);
+
+        let empty = gpu_class_input(GpuClassFeatures::default());
+        assert_eq!(classify_gpu_class(&empty), GpuClass::Other);
+
+        // Aggregation: n/sum/max per bucket, buckets independent.
+        let mut agg = GpuClassAgg::default();
+        agg.record(GpuClass::SysmemScissored, 10);
+        agg.record(GpuClass::SysmemScissored, 30);
+        agg.record(GpuClass::Other, 7);
+        assert_eq!(
+            agg.bucket(GpuClass::SysmemScissored),
+            GpuClassBucket { n: 2, sum_us: 40, max_us: 30 }
+        );
+        assert_eq!(
+            agg.bucket(GpuClass::Other),
+            GpuClassBucket { n: 1, sum_us: 7, max_us: 7 }
+        );
+        assert_eq!(agg.bucket(GpuClass::BlurVfx), GpuClassBucket::default());
+    }
+
+    #[test]
+    fn test_gpu_class_attribution_and_off_switch() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                64 * 64 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                64,
+                64,
+                64 * 4,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
+            NM_V2_OK
+        );
+
+        let telemetry = |dev: *mut NmV2Device| {
+            let mut s = NmV2TelemetrySnapshot::default();
+            assert_eq!(nm_v2_device_get_telemetry(dev, &mut s), NM_V2_OK);
+            s
+        };
+        let total_class_n = |s: &NmV2TelemetrySnapshot| {
+            s.gpu_class_sysmem_scissored_n
+                + s.gpu_class_sysmem_fb_fetch_n
+                + s.gpu_class_blur_vfx_n
+                + s.gpu_class_copy_blit_n
+                + s.gpu_class_clear_only_n
+                + s.gpu_class_other_n
+        };
+
+        let mut rp_sysmem = NmV2RenderPassDesc::default();
+        rp_sysmem.render_width = 64;
+        rp_sysmem.render_height = 64;
+        rp_sysmem.sample_count = 1;
+        rp_sysmem.render_mode = RenderMode::Sysmem as u32;
+        rp_sysmem.color_count = 1;
+        rp_sysmem.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+
+        // SYSMEM scissored submit: pass + scissor op + draw.
+        let commit_scissored = |dev: *mut NmV2Device| -> (i32, u64) {
+            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+            if nm_v2_batch_create(dev, &mut b) != NM_V2_OK {
+                return (NM_V2_ERR_FAULT, 0);
+            }
+            let rc1 = nm_v2_batch_begin_render_pass(b, &rp_sysmem);
+            let rc2 = nm_v2_batch_set_viewport_scissor(b, 0.0, 64.0, 64.0, -64.0, 0.0, 1.0, 0, 0, 64, 64, 0);
+            let rc3 = nm_v2_batch_draw_primitives(b, PrimitiveType::TriangleList as u32, 0, 3, 1, 0);
+            let rc4 = nm_v2_batch_end_render_pass(b);
+            let mut fence = 0u64;
+            let rc5 = nm_v2_batch_commit(dev, b, &mut fence);
+            let rc6 = if rc5 == NM_V2_OK {
+                nm_v2_wait_fence(dev, fence, 1_000_000_000)
+            } else {
+                rc5
+            };
+            nm_v2_batch_destroy(b);
+            let rc = [rc1, rc2, rc3, rc4, rc5, rc6]
+                .into_iter()
+                .find(|&r| r != NM_V2_OK)
+                .unwrap_or(NM_V2_OK);
+            (rc, fence)
+        };
+        // Copy/blit-only submit (fill).
+        let commit_blit = |dev: *mut NmV2Device| -> (i32, u64) {
+            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+            if nm_v2_batch_create(dev, &mut b) != NM_V2_OK {
+                return (NM_V2_ERR_FAULT, 0);
+            }
+            let rc1 = nm_v2_batch_blit_fill_buffer(
+                b,
+                buf.token_id,
+                buf.token_generation,
+                buf.token_kind,
+                buf.token_flags,
+                0,
+                64,
+                0x11223344,
+            );
+            let mut fence = 0u64;
+            let rc2 = nm_v2_batch_commit(dev, b, &mut fence);
+            let rc3 = if rc2 == NM_V2_OK {
+                nm_v2_wait_fence(dev, fence, 1_000_000_000)
+            } else {
+                rc2
+            };
+            nm_v2_batch_destroy(b);
+            let rc = [rc1, rc2, rc3]
+                .into_iter()
+                .find(|&r| r != NM_V2_OK)
+                .unwrap_or(NM_V2_OK);
+            (rc, fence)
+        };
+        // Clear-only pass submit: Clear load, no draws.
+        let commit_clear = |dev: *mut NmV2Device| -> (i32, u64) {
+            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+            if nm_v2_batch_create(dev, &mut b) != NM_V2_OK {
+                return (NM_V2_ERR_FAULT, 0);
+            }
+            let rc1 = nm_v2_batch_begin_render_pass(b, &rp_sysmem);
+            let rc2 = nm_v2_batch_end_render_pass(b);
+            let mut fence = 0u64;
+            let rc3 = nm_v2_batch_commit(dev, b, &mut fence);
+            let rc4 = if rc3 == NM_V2_OK {
+                nm_v2_wait_fence(dev, fence, 1_000_000_000)
+            } else {
+                rc3
+            };
+            nm_v2_batch_destroy(b);
+            let rc = [rc1, rc2, rc3, rc4]
+                .into_iter()
+                .find(|&r| r != NM_V2_OK)
+                .unwrap_or(NM_V2_OK);
+            (rc, fence)
+        };
+
+        // 1. Enabled: one submit per class lands in its bucket exactly once;
+        // submit/fence counts are the plain commit counts (no extra submits).
+        let (rc_s, f_s) = commit_scissored(dev);
+        let (rc_b, f_b) = commit_blit(dev);
+        let (rc_c, f_c) = commit_clear(dev);
+        assert_eq!((rc_s, rc_b, rc_c), (NM_V2_OK, NM_V2_OK, NM_V2_OK));
+        assert!(f_s > 0 && f_b > f_s && f_c > f_b);
+        let snap = telemetry(dev);
+        assert_eq!(snap.submit_count, 3);
+        assert_eq!(snap.gpu_class_sysmem_scissored_n, 1);
+        assert_eq!(snap.gpu_class_copy_blit_n, 1);
+        assert_eq!(snap.gpu_class_clear_only_n, 1);
+        assert_eq!(snap.gpu_class_sysmem_fb_fetch_n, 0);
+        assert_eq!(snap.gpu_class_blur_vfx_n, 0);
+        assert_eq!(snap.gpu_class_other_n, 0);
+        assert_eq!(total_class_n(&snap), 3);
+        // Single sample: sum == max (either may be 0 us on the fast mock).
+        assert_eq!(
+            snap.gpu_class_sysmem_scissored_sum_us,
+            snap.gpu_class_sysmem_scissored_max_us
+        );
+
+        // 2. Off-switch: with NATIVE_METAL_DISABLE_GPU_CLASS=1 a submit still
+        // submits (new fence, submit_count moves) but no bucket changes.
+        // Results captured while set, asserted after removal.
+        let snap_before_off = telemetry(dev);
+        let mut b_off: *mut NmV2CommandBatch = core::ptr::null_mut();
+        let rc_create = nm_v2_batch_create(dev, &mut b_off);
+        let rc1_off = nm_v2_batch_begin_render_pass(b_off, &rp_sysmem);
+        let rc2_off = nm_v2_batch_set_viewport_scissor(b_off, 0.0, 64.0, 64.0, -64.0, 0.0, 1.0, 0, 0, 64, 64, 0);
+        let rc3_off = nm_v2_batch_draw_primitives(b_off, PrimitiveType::TriangleList as u32, 0, 3, 1, 0);
+        let rc4_off = nm_v2_batch_end_render_pass(b_off);
+        let mut f_off = 0u64;
+        test_switches::set("NATIVE_METAL_DISABLE_GPU_CLASS", true);
+        let rc_off = nm_v2_batch_commit(dev, b_off, &mut f_off);
+        let rc_wait_off = if rc_off == NM_V2_OK {
+            nm_v2_wait_fence(dev, f_off, 1_000_000_000)
+        } else {
+            rc_off
+        };
+        let snap_off = telemetry(dev);
+        test_switches::set("NATIVE_METAL_DISABLE_GPU_CLASS", false);
+        nm_v2_batch_destroy(b_off);
+        assert_eq!(
+            (
+                rc_create, rc1_off, rc2_off, rc3_off, rc4_off, rc_off, rc_wait_off
+            ),
+            (NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK)
+        );
+        assert!(f_off > f_c, "disabled attribution must still submit a new fence");
+        assert_eq!(snap_off.submit_count, snap_before_off.submit_count + 1);
+        assert_eq!(total_class_n(&snap_off), total_class_n(&snap_before_off));
+        assert_eq!(
+            snap_off.gpu_class_sysmem_scissored_n,
+            snap_before_off.gpu_class_sysmem_scissored_n
+        );
+
+        // 3. Attribution is active again once the var is gone.
+        let (rc_s2, f_s2) = commit_scissored(dev);
+        assert_eq!(rc_s2, NM_V2_OK);
+        assert!(f_s2 > f_off);
+        let snap2 = telemetry(dev);
+        assert_eq!(snap2.gpu_class_sysmem_scissored_n, 2);
+        assert_eq!(snap2.submit_count, 5);
+
+        // 4. Telemetry reset clears the buckets too.
+        assert_eq!(nm_v2_device_reset_telemetry(dev), NM_V2_OK);
+        let snap3 = telemetry(dev);
+        assert_eq!(total_class_n(&snap3), 0);
+        assert_eq!(snap3.gpu_class_sysmem_scissored_sum_us, 0);
+        assert_eq!(snap3.gpu_class_sysmem_scissored_max_us, 0);
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);
