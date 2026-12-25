@@ -23572,11 +23572,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 haveKey = true;
             }
         }
-        if (haveKey && cacheDir) {
-            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+        // The binary archives of the pipeline, if it has any (NMV2BinaryArchive.h).
+        if (__builtin_expect(archives != nullptr, 0) && archives->lookIn.count > 0) {
+            if (haveKey && archives->find(cacheKey, &compiled)) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
-                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+            } else if (const uint32_t later = archives->foundWith(
+                           cacheChipId, req, argbufLowering == NMV2ArgbufLowering::whenUsed ? NM_AIR_FLAG_TIER2_ARGBUF : 0u,
+                           (req.flags & NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK) == 0u ? nm_v2_barycentric_order_flag() : 0u)) {
+                return compileAgainWith(later);
+            } else if (!archives->allowsMiss(fn->_name, error)) {
+                return NO;
             }
         }
         // The pack first: a look into its index in memory, and what it has needs no entry of its own in the store.
@@ -26403,10 +26409,30 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 @end
 
+// Whether the device says that it has dynamic libraries. The functions work without it; the answer is NO by default, because with
+// YES Core Image builds the kernels of every process with its functions in such a library, and that has not been tried yet.
+// NATIVE_METAL_ENABLE_DYNAMIC_LIBRARIES=1 for one process, or the boot word nm-dylibs=1 for all of them but WindowServer.
+static BOOL nm_v2_dynamic_libraries_on(void) {
+    static const BOOL on = [] {
+        const char *e = getenv("NATIVE_METAL_ENABLE_DYNAMIC_LIBRARIES");
+        if (e && *e) return (BOOL)(e[0] == '1');
+        return (BOOL)(!nm_v2_is_window_server_proc() && nm_v2_boot_word_present("nm-dylibs=1"));
+    }();
+    return on;
+}
+
 @implementation NMV2DynamicLibrary
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLDynamicLibrary"; }
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)installName { return _installName; }
+// Metal asks each of MTLCompileOptions.libraries for its AIR and gives it to the source compiler, which takes the names of
+// the functions from it. Without an answer every function of the library is an undefined symbol there. The caller owns the
+// answer and releases it, although the name does not say so.
+- (dispatch_data_t)airData NS_RETURNS_RETAINED {
+    NSData *metallib = _library ? _library->_metallibData : nil;
+    if (metallib.length == 0) return nil;
+    return dispatch_data_create(metallib.bytes, metallib.length, nil, ^{ (void)metallib; });
+}
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
     NSData *metallib = _library ? _library->_metallibData : nil;
     if (!url || metallib.length == 0) {
@@ -44424,8 +44450,8 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 - (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return nm_v2_device_is_gen8(self) ? NO : YES; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
-- (BOOL)supportsDynamicLibraries { return NO; }
-- (BOOL)supportsRenderDynamicLibraries { return NO; }
+- (BOOL)supportsDynamicLibraries { return nm_v2_dynamic_libraries_on(); }
+- (BOOL)supportsRenderDynamicLibraries { return nm_v2_dynamic_libraries_on(); }
 - (BOOL)supportsRaytracing { return NO; }
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (BOOL)supportsFunctionPointers { return NO; }
@@ -49025,6 +49051,25 @@ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
             [args addObject:nm_v2_msl_quote_arg([NSString stringWithFormat:@"-D%@=%@", name, val])];
         }
     }
+    if (@available(macOS 13.3, *)) {
+        if (options && options.allowReferencingUndefinedSymbols) [args addObject:@"-Wl,-undefined,suppress"];
+    }
+    if (@available(macOS 26.0, *)) {
+        const MTLSize need = options ? options.requiredThreadsPerThreadgroup : MTLSizeMake(0, 0, 0);
+        if (need.width && need.height && need.depth) {
+            [args addObject:[NSString stringWithFormat:@"-frequired-threads-per-threadgroup=%lu,%lu,%lu", (unsigned long)need.width,
+                                                       (unsigned long)need.height, (unsigned long)need.depth]];
+        }
+    }
+    // Private options: how a conversion to half rounds, and reads of the framebuffer.
+    auto has = [options](const char *name) { return options && [options respondsToSelector:sel_registerName(name)]; };
+    if (has("floatingPointConversionRoundingMode") &&
+        ((NSInteger (*)(id, SEL))objc_msgSend)(options, sel_registerName("floatingPointConversionRoundingMode")) == 1) {
+        [args addObject:@"-fmetal-rtz-fp-conversion"];
+    }
+    if (has("framebufferReadEnabled") && ((BOOL (*)(id, SEL))objc_msgSend)(options, sel_registerName("framebufferReadEnabled"))) {
+        [args addObject:@"-fframebuffer-fetch"];
+    }
     // Forward private MTLCompileOptions.additionalCompilerArguments (used by CoreImage
     // CIKL/CIKernel runtime Metal compilation, e.g. "-w -D_BUILDING_CORE_IMAGE_LIB_ ...").
     NSString *extraArgs = nil;
@@ -49176,7 +49221,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     NSData *mtlbData = nil;
     SEL selContents = NSSelectorFromString(@"libraryDataContents");
     if ([mtlLib respondsToSelector:selContents]) {
-        mtlbData = ((id (*)(id, SEL))objc_msgSend)(mtlLib, selContents);
+        // A copy that the caller owns: -[_MTLLibrary libraryDataContents] is MTLLibraryData::copyData()
+        mtlbData = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(mtlLib, selContents));
     }
     if (![mtlbData isKindOfClass:[NSData class]] || mtlbData.length < 4) {
         SEL selBitcode = NSSelectorFromString(@"bitcodeData");
@@ -51039,6 +51085,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pipeline descriptor is nil");
         return nil;
     }
+    const NMV2ArchiveUse archives(descriptor.binaryArchives, MTLPipelineOptionNone);
     if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]]) {
         nm_v2_diag_logf("newRenderPipelineState -> nil (foreign vs class=%s)",
                         descriptor.vertexFunction ? class_getName(object_getClass(descriptor.vertexFunction)) : "nil");
@@ -52724,8 +52771,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                            options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
                                                              error:(NSError **)error {
-    (void)options;
     if (reflection) *reflection = nil;
+    const NMV2ArchiveUse archives(nil, options);
     id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
     if (pso && reflection) *reflection = ((NMV2RenderPipelineState *)pso).reflection;
     return pso;
@@ -52981,8 +53028,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                  error:(NSError **)error {
-    (void)descriptor;
-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
+    if (nm_v2_binary_archives_on()) return nm_v2_new_binary_archive((id<MTLDevice>)self, descriptor, error);
     if (error) {
         *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
     }
@@ -53152,8 +53198,8 @@ static void nm_v2_fill_base_limits(id device);
 
 // A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
 // insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
-// compile time like MTLLinkedFunctions. (supportsDynamicLibraries stays NO: there is no separate
-// dynamic-library binary or runtime symbol resolution.)
+// compile time like MTLLinkedFunctions. There is no separate dynamic-library binary, and a library that a
+// metallib names as its dependency (its install name) is not looked for: it has to be in one of those lists.
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
     if (![library isKindOfClass:[NMV2Library class]]) {
         if (error) {
