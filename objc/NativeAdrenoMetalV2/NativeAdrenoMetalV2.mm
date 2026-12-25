@@ -4407,7 +4407,11 @@ struct NMV2CmdPhysAccess {
     NMV2PhysRange range;                 // always valid (byteExtent > 0)
     NmV2ResourceInfo directToken;        // valid when shadowRoot == nil
     BOOL isWrite;
-    BOOL syncDirectWrite = NO;           // wait GPU fence + cache acquire before IPC return (capture)
+    BOOL syncDirectWrite = NO;           // capture write, wait GPU fence + cache acquire before IPC return (WindowServer / replayd / WebKit)
+    BOOL captureSkipped = NO;            // nm-capskip: capture-shaped write inside a WindowServer frame update, no wait
+    uint8_t capKeepBits = 0;             // nm-capskip: why a capture write kept its wait (nm_ws_capture_keep_bit)
+    IOSurfaceRef useSurface = nullptr;   // nm-usecount: the IOSurface a WindowServer read of this texture holds in use
+    BOOL surfaceWrite = NO;              // writes an IOSurface outside WindowServer: -waitUntilScheduled waits for the GPU
     id gpuRotTex = nil;
 };
 
@@ -5303,8 +5307,11 @@ static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
     return {@"Qualcomm Adreno 740 (NativeMetal V2)", @"Qualcomm Adreno 740", @"Adreno740"};
 }
 
+static bool nm_v2_uc_prohibited(IOSurfaceRef s);   // nm-usecount, below
+// A surface made with kIOSurfaceProhibitUseCount aborts the process on IOSurfaceGetUseCount: it is asked first and
+// counts as owned by someone else.
 static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
-    return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+    return (s != nullptr) && (CFGetRetainCount(s) > 1 || nm_v2_uc_prohibited(s) || IOSurfaceGetUseCount(s) > 0);
 }
 static inline IOSurfaceRef nm_v2_root_owner_surface(NMV2IoSurfaceRoot *r) {
     return (r && r->_ubwcAnchorSurface) ? r->_ubwcAnchorSurface : (r ? r->_iosurface : nullptr);
@@ -5370,6 +5377,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
+    g_nmv2SurfaceLockWaits.store((_devInfo.abi_flags & NM_ABI_SURFACE_LOCK_WAITS) != 0u, std::memory_order_release);
     if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
     }
@@ -15100,33 +15108,40 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex, BOOL *ou
     if (outKeepBits) *outKeepBits = 0;
     const BOOL everySurface = nm_v2_surface_wait() == NM_SURFACE_WAIT_BEFORE_SCHEDULED;   // WebKit
     const BOOL isWs = nm_v2_is_window_server_proc();
-    if (__builtin_expect(!isWs && !nm_v2_is_replayd_proc(), 1)) return NO;
+    if (__builtin_expect(!isWs && !nm_v2_is_replayd_proc() && !everySurface, 1)) return NO;
     // Mid-frame compositor passes inside `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`
     // are synchronized with GPU/DPU fences (not synchronous IPC screen captures); never stall WindowServer's
-    // main thread in `nm_v2_wait_fence` during fullscreen/window transition composition.
-    if (isWs && nm_v2_is_ws_in_external_update()) return NO;
-    static const bool sDisableCaptureSync = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
-        return e && e[0] != '\0' && e[0] != '0';
+    // main thread in `nm_v2_wait_fence` during fullscreen/window transition composition. (gen8: nm-capskip, below.)
+    const bool gen8 = nm_chip_is_gen8(nm_v2_desc_chip()) != 0;
+    if (!gen8 && isWs && nm_v2_is_ws_in_external_update()) return NO;
+    static const bool sCapSyncOn = []() {
+        const char *old = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
+        if (old && old[0] != '\0' && old[0] != '0') return false;
+        return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSYNC", "nm-capsync=0");
     }();
-    if (sDisableCaptureSync || !tex) return NO;
-    __unsafe_unretained NMV2Texture *base = tex;
+    if (!sCapSyncOn || !tex) return NO;
+    NMV2Texture *base = tex;
     while (base->_parentTexture) base = base->_parentTexture;
     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
     if (everySurface) return YES;
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
-    // Active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar 3000x90 and
-    // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
-    // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
-    // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
-    if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;
+    const uint32_t extra = nm_v2_capsync_extra_skip_fourcc();
+    if (extra != 0u && fourcc == extra) return NO;
+    if (!gen8) {
+        // Active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar 3000x90 and
+        // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
+        // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
+        // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
+        if (isWs && !nm_v2_uc_prohibited(base->_iosurface) && IOSurfaceIsInUse(base->_iosurface)) return NO;
+    }
     if (__builtin_expect(isWs && gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
         gNmCpuProf.lastCapW.store((uint32_t)IOSurfaceGetWidth(base->_iosurface), std::memory_order_relaxed);
         gNmCpuProf.lastCapH.store((uint32_t)IOSurfaceGetHeight(base->_iosurface), std::memory_order_relaxed);
         gNmCpuProf.lastCapFourcc.store((uint32_t)fourcc, std::memory_order_relaxed);
-        gNmCpuProf.lastCapUseCount.store((uint32_t)IOSurfaceIsInUse(base->_iosurface), std::memory_order_relaxed);
+        gNmCpuProf.lastCapUseCount.store(
+            nm_v2_uc_prohibited(base->_iosurface) ? 0u : (uint32_t)IOSurfaceIsInUse(base->_iosurface), std::memory_order_relaxed);
         void *frames[8];
         int n = backtrace(frames, 8);
         uint32_t cnt = 0;
@@ -15134,6 +15149,51 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex, BOOL *ou
             gNmCpuProf.lastCapBt[cnt++].store((uintptr_t)frames[i], std::memory_order_relaxed);
         }
         gNmCpuProf.lastCapBtLen.store(cnt, std::memory_order_relaxed);
+    }
+    if (!gen8) return YES;
+    const NmWsCapDecision capDecision = nm_v2_ws_capture_decide_now();
+    if (capDecision == NM_WS_CAP_SKIP) {
+        if (outSkipped) *outSkipped = YES;
+        // log each distinct skipped surface (fourcc and size) once, the first 8, so a capture that a later macOS moves
+        // inside the update shows up by name
+        static std::atomic<uint64_t> sSkipSeen[8];
+        static std::atomic<uint32_t> sSkipSeenN{0};
+        const uint32_t w = (uint32_t)IOSurfaceGetWidth(base->_iosurface), h = (uint32_t)IOSurfaceGetHeight(base->_iosurface);
+        const uint64_t key = ((uint64_t)fourcc << 32) ^ ((uint64_t)w << 16) ^ (uint64_t)h ^ 1ULL;
+        bool skipSeen = false;
+        const uint32_t sn = std::min<uint32_t>(sSkipSeenN.load(std::memory_order_acquire), 8u);
+        for (uint32_t i = 0; i < sn; ++i) {
+            if (sSkipSeen[i].load(std::memory_order_relaxed) == key) { skipSeen = true; break; }
+        }
+        if (!skipSeen && sSkipSeenN.load(std::memory_order_relaxed) < 8u) {
+            const uint32_t idx = sSkipSeenN.fetch_add(1u, std::memory_order_acq_rel);
+            if (idx < 8u) {
+                sSkipSeen[idx].store(key, std::memory_order_relaxed);
+                const char c[5] = {(char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc, 0};
+                os_log(nm_v2_os_log(), "nmv2-wscap skip surface %u/8 fourcc=0x%08x '%{public}s' %ux%u", idx + 1u,
+                       (unsigned)fourcc, c, w, h);
+            }
+        }
+        return NO;
+    }
+    if (outKeepBits) *outKeepBits = nm_ws_capture_keep_bit(capDecision);
+    // log each distinct synced fourcc once (small fixed table; the display-out swapchain format shows up here if it is not skipped)
+    static std::atomic<uint32_t> sSeen[8];
+    static std::atomic<uint32_t> sSeenN{0};
+    bool seen = false;
+    const uint32_t n = std::min<uint32_t>(sSeenN.load(std::memory_order_acquire), 8u);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (sSeen[i].load(std::memory_order_relaxed) == (uint32_t)fourcc) { seen = true; break; }
+    }
+    if (!seen) {
+        const uint32_t idx = sSeenN.fetch_add(1u, std::memory_order_acq_rel);
+        if (idx < 8u) {
+            sSeen[idx].store((uint32_t)fourcc, std::memory_order_relaxed);
+            const char c[5] = {(char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc, 0};
+            os_log(nm_v2_os_log(), "nmv2-capsync sync fourcc=0x%08x '%{public}s' %ux%u (add nm-capsync-skip=%08x to skip if this is a display swapchain)",
+                   (unsigned)fourcc, c, (unsigned)IOSurfaceGetWidth(base->_iosurface), (unsigned)IOSurfaceGetHeight(base->_iosurface),
+                   (unsigned)fourcc);
+        }
     }
     return YES;
 }
@@ -15167,15 +15227,24 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     if (isWrite) {
         NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(tex);
         if (rotRoot) {
-            out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES, NO, rotRoot});
+            out.push_back(NMV2CmdPhysAccess{nil, NMV2PhysRange{}, NmV2ResourceInfo{}, YES});
+            out.back().gpuRotTex = rotRoot;
             return;
         }
     }
-    const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
+    BOOL capSkipped = NO;
+    uint8_t capKeepBits = 0;
+    const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex, &capSkipped, &capKeepBits);
+    const BOOL surfaceWrite = isWrite && nm_v2_is_client_iosurface_write(tex);
+    // nm-usecount: a WindowServer read of an IOSurface-backed texture holds the surface in use (plane 0 carries it)
+    IOSurfaceRef useSurf = (!isWrite && __builtin_expect(nm_v2_usecount_on(), 0)) ? nm_v2_texture_use_surface(tex)
+                                                                                  : nullptr;
     // Plane 0 (shadow OR direct)
     if (tex->_iosurfaceShadowRoot) {
         out.push_back(NMV2CmdPhysAccess{
             tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite});
+        out.back().useSurface = useSurf;
+        out.back().surfaceWrite = surfaceWrite;
     } else {
         // v455: Propagate cached vmObjectId from IOSurfaceRoot onto tex->_physRange (or resolve once
         // when live NoCopy roots exist) so every CB lease copies a pre-resolved vmObjectId with zero
@@ -15204,7 +15273,9 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         }
         NMV2PhysRange pr{};
         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
-            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect});
+            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect, capSkipped, capKeepBits});
+            out.back().useSurface = useSurf;
+            out.back().surfaceWrite = surfaceWrite;
         }
     }
     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
@@ -15214,7 +15285,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     } else if (tex->_plane1Res.token_id != 0) {
         NMV2PhysRange p1Pr{};
         if (nm_v2_texture_effective_plane1_phys_range(tex, &p1Pr)) {
-            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect});
+            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect, capSkipped, capKeepBits});
         }
     }
 }
@@ -18853,6 +18924,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     pinTransferred = YES;
     view->_iosurface = _iosurface;
     if (view->_iosurface) CFRetain(view->_iosurface);
+    view->_iosurfaceMetalDrawable = _iosurfaceMetalDrawable;
     view->_iosurfacePlane = _iosurfacePlane;
     view->_rotation = _rotation;
     view->_gpuRotMode = _gpuRotMode;
@@ -26886,6 +26958,8 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
 // On gen7 the offload is the default (NM_V2_WS_INLINE_COMMIT=1 or NATIVE_METAL_WS_OFFLOAD=0 turns it off). On gen8 it is
 // default off (nm-ws-offload=1 or NATIVE_METAL_WS_OFFLOAD=1). The begin / finish hook itself is installed in every
 // WindowServer process, because nm-capskip (built in) and ca-free-wakeup need it, and only when the runtime finds
+// both selectors with the expected shape (argument counts, BOOL return, scalar arguments); otherwise it logs, every
+// capture write keeps its wait, nothing is offloaded and nothing else changes.
 static std::atomic<uint32_t> gNmWsDrainTimeouts{0};
 static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
 static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
@@ -26910,6 +26984,15 @@ static bool nm_v2_ws_offload_on(void) {
 static bool nm_v2_capskip_on(void) {
     static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSKIP", "nm-capskip=0");
     return on;
+}
+// nm-capskip rule (nm_ws_capture_skip.h): main thread, hook installed, update open and younger than 150 ms; any other
+// answer keeps the wait and names why (replayd and other processes: KEEP_OFF).
+static NmWsCapDecision nm_v2_ws_capture_decide_now(void) {
+    if (!nm_v2_is_window_server_proc()) return NM_WS_CAP_KEEP_OFF;
+    return nm_ws_capture_decide(nm_v2_capskip_on(), gNmWsFinishHooked.load(std::memory_order_acquire),
+                                pthread_main_np() != 0, gNmWsInExternalUpdate.load(std::memory_order_acquire),
+                                gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed),
+                                clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
 }
 // One cumulative line every 10 s in WindowServer, from the finish hook and from the two places that count a capture
 // wait (so captures on a still screen show up too):
@@ -27154,6 +27237,15 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     else nm_uc_note_release_unraised(&gNmUcBal, snap.size());
     os_unfair_lock_unlock(&gNmUcLock);
     nm_v2_uc_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
+// nm-usecount: a copy the CPU does at the submission records no access; its source surface is held like a GPU read.
+- (void)_ucCollectSurface:(IOSurfaceRef)surf {
+    if (!surf) return;
+    NmUcCollect c = NM_UC_COLLECT_CLOSED;
+    NMV2_LOCK(self) {
+        c = nm_v2_uc_collect_locked(_ucState, _ucEntries, surf);
+    }
+    if (c == NM_UC_COLLECT_PROHIBITED) nm_v2_uc_note_prohibited(1);
 }
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
@@ -27758,18 +27850,42 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
     BOOL anyShadow = NO;
     BOOL anySyncDirect = NO;
+    BOOL anyCapSkipped = NO;
+    BOOL anyUseSurface = NO;
+    BOOL anySurfaceWrite = NO;
+    uint8_t capKeepBits = 0;
     BOOL anyExtIosWrite = NO;
     for (const NMV2CmdPhysAccess &a : accesses) {
         if (a.shadowRoot != nil) anyShadow = YES;
         if (a.syncDirectWrite) anySyncDirect = YES;
-        if (a.isWrite && (a.range.iosurfaceId != 0u || a.range.fallbackSurfPtr != 0ULL)) {
-            anyExtIosWrite = YES;
-        }
+        if (a.surfaceWrite) anySurfaceWrite = YES;
+        if (a.captureSkipped) anyCapSkipped = YES;
+        if (a.useSurface) anyUseSurface = YES;
+        capKeepBits |= a.capKeepBits;
+        if (a.isWrite && (a.range.iosurfaceId != 0u || a.range.fallbackSurfPtr != 0ULL)) anyExtIosWrite = YES;
     }
-    if (__builtin_expect(anySyncDirect || anyExtIosWrite, 0)) {
+    if (__builtin_expect(anyUseSurface, 0)) {
+        // nm-usecount: collect each read surface once while the buffer is open (CFRetained until the end)
+        uint64_t prohibited = 0;
         NMV2_LOCK(self) {
-            if (anySyncDirect) _hasDirectCaptureWrite = YES;
+            if (nm_uc_may_collect(_ucState)) {
+                for (const NMV2CmdPhysAccess &a : accesses) {
+                    if (a.useSurface &&
+                        nm_v2_uc_collect_locked(_ucState, _ucEntries, a.useSurface) == NM_UC_COLLECT_PROHIBITED) {
+                        prohibited++;
+                    }
+                }
+            }
+        }
+        nm_v2_uc_note_prohibited(prohibited);
+    }
+    if (__builtin_expect(anySyncDirect || anyCapSkipped || anySurfaceWrite || anyExtIosWrite, 0)) {
+        NMV2_LOCK(self) {
             if (anyExtIosWrite) _hasExternalIosurfaceWrite = YES;
+            if (anySurfaceWrite) _wroteSurface = YES;
+            if (anySyncDirect) _hasDirectCaptureWrite = YES;
+            if (anyCapSkipped) _hasSkippedCaptureWrite = YES;  // nm-capskip
+            _capKeepBits |= capKeepBits;
         }
     }
     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
@@ -29096,6 +29212,10 @@ static bool nm_v2_gpu_times_on(void) {
 }
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
     NM_CPUPROF_SCOPE(kNmProfCommit);
+    if (__builtin_expect(nm_v2_usecount_on(), 0)) {   // nm-usecount: raised before the submission
+        [self _ucRaise];
+        for (NMV2CommandBuffer *f in coalescedFollowers) [f _ucRaise];
+    }
     NSArray<NMV2PendingEventOp *> *waits = nil;
     NSArray<NMV2CmdSegment *> *segs = nil;
     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
@@ -29106,6 +29226,8 @@ static bool nm_v2_gpu_times_on(void) {
     BOOL hasAnyPresent = NO;
     BOOL hasShadowedPresent = NO;
     BOOL hasDirectCaptureWrite = NO;
+    BOOL hasSkippedCaptureWrite = NO;  // nm-capskip
+    uint8_t capKeepBits = 0;           // nm-capskip: reasons the capture writes kept their wait
     NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);
     uint64_t submittedFence = 0;
     uint64_t lastAsyncSegFence = 0;
@@ -29128,6 +29250,8 @@ static bool nm_v2_gpu_times_on(void) {
         tailDirectAccesses = _curBatchDirectAccesses;
         hasAnyPresent = (_presentedDrawables.count > 0);
         hasDirectCaptureWrite = _hasDirectCaptureWrite;
+        hasSkippedCaptureWrite = _hasSkippedCaptureWrite;
+        capKeepBits = _capKeepBits;
         for (NMV2PendingPresent *p in _presentedDrawables) {
             if (p && p->_texture && (p->_texture->_iosurfaceShadowRoot || p->_texture->_plane1ShadowRoot)) {
                 hasShadowedPresent = YES;
@@ -29702,8 +29826,15 @@ static bool nm_v2_gpu_times_on(void) {
         }
     }
 
-    if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent &&
-                         commitRc == NM_V2_OK && st && st->_dev, 0)) {
+    NMV2_LOCK(self) {
+        if (_wroteSurface) _surfaceFence = submittedFence ? submittedFence : lastAsyncSegFence;
+    }
+
+    // From PR #74 ade6b0b, BSD-2-Clause-Patent: a capture write (linear non-swapchain IOSurface in WindowServer /
+    // replayd, any IOSurface in WebKit) must be retired before this CB reports scheduled, because the capture IOSurface goes
+    // back over IPC at scheduled time. A CB that presents a drawable keeps the present path's own ordering. nm-capsync=0
+    // turns it off.
+    if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent && commitRc == NM_V2_OK && st && st->_dev, 0)) {
         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
         if (capFence != 0ULL) {
             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
@@ -29716,7 +29847,24 @@ static bool nm_v2_gpu_times_on(void) {
                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
                 gNmCpuProf.capWaitNs.fetch_add(capWaitNs, std::memory_order_relaxed);
             }
+            uint64_t capMax = gNmWsCapWaitMaxNs.load(std::memory_order_relaxed);
+            while (capWaitNs > capMax &&
+                   !gNmWsCapWaitMaxNs.compare_exchange_weak(capMax, capWaitNs, std::memory_order_relaxed)) {
+            }
+            gNmWsCapWaitsDone.fetch_add(1u, std::memory_order_relaxed);
+            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_OTHER_THREAD))
+                gNmWsCapKeptOtherThread.fetch_add(1u, std::memory_order_relaxed);
+            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_NO_UPDATE))
+                gNmWsCapKeptNoUpdate.fetch_add(1u, std::memory_order_relaxed);
+            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_STALE))
+                gNmWsCapKeptStale.fetch_add(1u, std::memory_order_relaxed);
+            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_OFF))
+                gNmWsCapKeptOff.fetch_add(1u, std::memory_order_relaxed);
+            if (nm_v2_is_window_server_proc()) nm_v2_wscap_log_maybe(capWaitT1);
         }
+    } else if (__builtin_expect(hasSkippedCaptureWrite && !hasDirectCaptureWrite, 0)) {
+        gNmWsCapWaitsSkipped.fetch_add(1u, std::memory_order_relaxed);   // nm-capskip
+        if (nm_v2_is_window_server_proc()) nm_v2_wscap_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     }
 
     // The frame's last kernel submission is made; end the display-hold ticket (abandon it when the command buffer
@@ -30682,7 +30830,7 @@ static bool nm_v2_gpu_times_on(void) {
             const char *e = getenv("NATIVE_METAL_DISABLE_LOADING_PACE");
             return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
         }();
-        if (!sDisableLoadingPace && !nm_v2_is_window_server_proc()) {
+        if (!sDisableLoadingPace && !gen8 && !isWs) {
             static std::atomic<uint64_t> sLastHeavyWorkNs{0};
             static std::atomic<uint64_t> sLastTrivialPresentNs{0};
             static std::atomic<uint32_t> sConsecTrivialPresents{0};
@@ -34143,6 +34291,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         nm_v2_collect_cpu_blit_shadow_roots_one(s);
     NSMutableArray<NMV2IoSurfaceShadowRoot *> *writeShadows =
         nm_v2_collect_cpu_blit_shadow_roots_one(d);
+    // nm-usecount: the CPU reads the source at the submission; hold its surface like a GPU read
+    if (__builtin_expect(nm_v2_usecount_on(), 0)) [_cmdBuf _ucCollectSurface:nm_v2_texture_use_surface(s)];
     [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)
                                    iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
                                   srcPhysRange:(hasSPr ? &sPr : nullptr)
@@ -35592,6 +35742,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         const BOOL hasDSubPr = nm_v2_buffer_sub_phys_range(d, (uint64_t)destinationOffset, totalDstSpan, &dSubPr);
         NSMutableArray<NMV2IoSurfaceShadowRoot *> *readShadows =
             nm_v2_collect_cpu_blit_shadow_roots_one(s);
+        // nm-usecount: the CPU reads the source at the submission; hold its surface like a GPU read
+        if (__builtin_expect(nm_v2_usecount_on(), 0)) [_cmdBuf _ucCollectSurface:nm_v2_texture_use_surface(s)];
         [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_buffer_root_token(d)
                                        iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
                                       srcPhysRange:(hasSPr ? &sPr : nullptr)
@@ -45074,6 +45226,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             tex->_hwSampleCount = 1u;
             CFRetain(iosurface);
             tex->_iosurface = iosurface;
+            tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
             tex->_iosurfacePlane = plane;
             tex->_rotation = rawDescRot;
             tex->_bytesPerRow = wantUbwc4 ? (NSUInteger)ubwcScanoutLayout.pixel_pitch : bpr;
@@ -45405,6 +45558,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_hwSampleCount = 1u;
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
+    tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
     tex->_iosurfacePlane = plane;
     tex->_rotation = rawDescRot;
     tex->_bytesPerRow = activeGpuBpr;
@@ -45552,6 +45706,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             tex->_bufferOffset = (NSUInteger)sliceOffsetFromPage;
             tex->_nmPixelFormat = fmt;
             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+            tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
             return tex;
         }
@@ -45592,6 +45747,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_hwSampleCount = 1u;
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
+    tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
     tex->_iosurfacePlane = plane;
     tex->_bytesPerRow = (NSUInteger)sr->_shadowBpr;
     tex->_bytesPerImage = (NSUInteger)sr->_shadowViewBytes;
@@ -45897,10 +46053,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         // mirroring `_rtCompletionExecutor` so XNU timeshare decay never demotes the single serial
         // GPU command submission thread below busy app worker threads (e.g. 41T..46T) or onto
         // E-cores under 8-core load, while staying strictly below WindowServer (79R) & CoreAudio (97R).
+        // Boot word nm-rt-submit=0, NATIVE_METAL_DISABLE_RT_SUBMIT=1 or NM_V2_GCD_SUBMIT=1: back to the GCD submit queue.
+        // NM_V2_SUBMIT_FIXED_IMP=<n> sets the importance for A/B runs (at most 32, -1 = no fixed priority).
         static const int32_t sSubmitFixedImp = []() -> int32_t {
             if (const char *g = getenv("NM_V2_GCD_SUBMIT"); g && g[0] == '1') return -2;
+            if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0")) return -2;
             if (const char *e = getenv("NM_V2_SUBMIT_FIXED_IMP"); e && e[0] != '\0') {
-                return (int32_t)strtol(e, nullptr, 10);
+                return (int32_t)std::clamp<long>(strtol(e, nullptr, 10), -2L, 32L);
             }
             return 17;
         }();
@@ -45909,15 +46068,16 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 "org.blu-sharky.NativeAdrenoMetalV2.submit", false, QOS_CLASS_USER_INTERACTIVE, sSubmitFixedImp);
         }
     }
+    // nm-capskip: every WindowServer queue installs the begin / finish hook, whichever executors it has
+    // (NM_V2_REALTIME_EXECUTORS=0 included); the offload itself still needs an rt-submit executor.
+    nm_v2_ws_register_queue(q);
     q->_maxCommandBufferCount = 64;
     uint32_t fgPrio = 1u, bgPrio = 3u;
     nm_v2_default_gpu_priorities_for_chip(st && st->_useRealtimeExecutors,
                                           nm_v2_state_chip_id(st), &fgPrio, &bgPrio);
     q->_gpuPriority = fgPrio;
     q->_bgPriority = bgPrio;
-    if (nm_v2_is_window_server_proc()) {
-        nm_v2_ws_register_queue(q);
-    }
+    [q _prioSyncUnregister:NO];   // counts this queue's request (no-op without nm-encode-sched=1)
     return q;
 }
 
