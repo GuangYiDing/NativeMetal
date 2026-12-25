@@ -4,8 +4,10 @@
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/compiler_revision.h"
 #include "air_to_nir/mtlb_parser.hpp"
 #include "cleanroom_sibling_mtlb_fixture.hpp"
+#include "mod_builder.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -23,196 +25,16 @@
 #ifdef NM_AIR_HAS_MESA
 #include "air_to_nir_internal.hpp"
 #endif
+#include "airr_builder.hpp"
+#include "recursive_fixture.hpp"
+#include "patch_fixture.hpp"
+#include "switched_fixture.hpp"
 #include "reflection_fixture.hpp"
 
 using namespace nm::air;
+using namespace nm::air::test;
 
 namespace {
-
-struct ModBuilder {
-    AirModule mod;
-
-    ModBuilder() {
-        mod.target_triple = "air64_v28-apple-macosx26.0.0";
-    }
-
-    uint32_t add_type(AirType t) {
-        const uint32_t id = static_cast<uint32_t>(mod.types.size());
-        mod.types.push_back(std::move(t));
-        return id;
-    }
-    uint32_t t_void() { AirType t; t.kind = TypeKind::Void; return add_type(t); }
-    uint32_t t_int(uint32_t bits) { AirType t; t.kind = TypeKind::Integer; t.bit_width = bits; return add_type(t); }
-    uint32_t t_half() { AirType t; t.kind = TypeKind::Half; return add_type(t); }
-    uint32_t t_float() { AirType t; t.kind = TypeKind::Float; return add_type(t); }
-    uint32_t t_vec(uint32_t elem, uint64_t n) { AirType t; t.kind = TypeKind::Vector; t.elem_type = elem; t.count = n; return add_type(t); }
-    uint32_t t_arr(uint32_t elem, uint64_t n) { AirType t; t.kind = TypeKind::Array; t.elem_type = elem; t.count = n; return add_type(t); }
-    uint32_t t_ptr(uint32_t elem, uint32_t as = 0) { AirType t; t.kind = TypeKind::Pointer; t.elem_type = elem; t.addr_space = as; return add_type(t); }
-    uint32_t t_struct(std::vector<uint32_t> fields, const std::string &name = "") {
-        AirType t; t.kind = TypeKind::Struct; t.fields = std::move(fields); t.name = name; return add_type(t);
-    }
-    uint32_t t_opaque(const std::string &name) { AirType t; t.kind = TypeKind::Opaque; t.name = name; return add_type(t); }
-    uint32_t t_fn(uint32_t ret, std::vector<uint32_t> params) {
-        AirType t; t.kind = TypeKind::Function; t.elem_type = ret; t.fields = std::move(params); return add_type(t);
-    }
-
-    uint32_t add_const_int(uint32_t tid, uint64_t val) {
-        AirConstant c;
-        c.kind = ValueKind::ConstInt;
-        c.type_id = tid;
-        c.int_val = val;
-        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
-        mod.constants.push_back(std::move(c));
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        mod.values.push_back(AirValueRef{ValueKind::ConstInt, tid, cidx});
-        return vid;
-    }
-
-    uint32_t add_const_float(uint32_t tid, float fval) {
-        uint32_t bits = 0;
-        std::memcpy(&bits, &fval, 4);
-        AirConstant c;
-        c.kind = ValueKind::ConstFloat;
-        c.type_id = tid;
-        c.int_val = bits;
-        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
-        mod.constants.push_back(std::move(c));
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        mod.values.push_back(AirValueRef{ValueKind::ConstFloat, tid, cidx});
-        return vid;
-    }
-
-    uint32_t add_const_half_bits(uint32_t tid, uint16_t hbits) {
-        AirConstant c;
-        c.kind = ValueKind::ConstFloat;
-        c.type_id = tid;
-        c.int_val = hbits;
-        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
-        mod.constants.push_back(std::move(c));
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        mod.values.push_back(AirValueRef{ValueKind::ConstFloat, tid, cidx});
-        return vid;
-    }
-
-    uint32_t add_const_null(uint32_t tid) {
-        AirConstant c;
-        c.kind = ValueKind::ConstNull;
-        c.type_id = tid;
-        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
-        mod.constants.push_back(std::move(c));
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        mod.values.push_back(AirValueRef{ValueKind::ConstNull, tid, cidx});
-        return vid;
-    }
-
-    uint32_t add_const_undef(uint32_t tid) {
-        AirConstant c;
-        c.kind = ValueKind::ConstUndef;
-        c.type_id = tid;
-        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
-        mod.constants.push_back(std::move(c));
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        mod.values.push_back(AirValueRef{ValueKind::ConstUndef, tid, cidx});
-        return vid;
-    }
-
-    uint32_t add_const_agg(uint32_t tid, std::vector<uint32_t> elem_vids) {
-        AirConstant c;
-        c.kind = ValueKind::ConstAggregate;
-        c.type_id = tid;
-        c.elems = std::move(elem_vids);
-        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
-        mod.constants.push_back(std::move(c));
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        mod.values.push_back(AirValueRef{ValueKind::ConstAggregate, tid, cidx});
-        return vid;
-    }
-
-    uint32_t add_global(const std::string &name, uint32_t val_tid, uint32_t addr_space, uint32_t init_vid_plus1 = 0) {
-        const uint32_t p_tid = t_ptr(val_tid, addr_space);
-        const uint32_t gidx = static_cast<uint32_t>(mod.globals.size());
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        AirGlobalVar gv;
-        gv.name = name;
-        gv.value_id = vid;
-        gv.value_type_id = val_tid;
-        gv.ptr_type_id = p_tid;
-        gv.addr_space = addr_space;
-        gv.is_const = (addr_space == 2);
-        gv.init_val_id = init_vid_plus1;
-        mod.globals.push_back(std::move(gv));
-        mod.values.push_back(AirValueRef{ValueKind::GlobalVar, p_tid, gidx});
-        return vid;
-    }
-
-    uint32_t add_func(const std::string &name, uint32_t fn_tid, bool is_decl) {
-        const uint32_t p_tid = t_ptr(fn_tid, 0);
-        const uint32_t fidx = static_cast<uint32_t>(mod.functions.size());
-        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
-        AirFunction fn;
-        fn.name = name;
-        fn.value_id = vid;
-        fn.func_type_id = fn_tid;
-        fn.ptr_type_id = p_tid;
-        fn.is_declaration = is_decl;
-        mod.functions.push_back(std::move(fn));
-        mod.values.push_back(AirValueRef{ValueKind::Function, p_tid, fidx});
-        return fidx;
-    }
-
-    // Call AFTER all module-level functions & constants are added so local_value_base is fixed!
-    void begin_func_body(uint32_t fidx, uint32_t num_blocks) {
-        AirFunction &fn = mod.functions[fidx];
-        fn.is_declaration = false;
-        fn.local_value_base = static_cast<uint32_t>(mod.values.size());
-        const auto &params = mod.types[fn.func_type_id].fields;
-        for (size_t i = 0; i < params.size(); ++i) {
-            const uint32_t vid = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
-            fn.local_values.push_back(AirValueRef{ValueKind::Argument, params[i], static_cast<uint32_t>(i)});
-            fn.inst_locs.push_back({0, 0});
-            fn.arg_value_ids.push_back(vid);
-            fn.arg_type_ids.push_back(params[i]);
-        }
-        fn.blocks.resize(num_blocks);
-        for (uint32_t bi = 0; bi < num_blocks; ++bi) fn.blocks[bi].index = bi;
-    }
-
-    uint32_t emit(uint32_t fidx, uint32_t bb, AirInst inst, bool has_result = true) {
-        AirFunction &fn = mod.functions[fidx];
-        const uint32_t inst_idx = static_cast<uint32_t>(fn.blocks[bb].insts.size());
-        if (has_result) {
-            const uint32_t loc_idx = static_cast<uint32_t>(fn.local_values.size());
-            const uint32_t vid = fn.local_value_base + loc_idx;
-            inst.value_id = vid;
-            fn.local_values.push_back(AirValueRef{ValueKind::Instruction, inst.type_id, loc_idx});
-            fn.inst_locs.push_back({bb, inst_idx});
-        } else {
-            inst.value_id = 0;
-        }
-        fn.blocks[bb].insts.push_back(std::move(inst));
-        return fn.blocks[bb].insts.back().value_id;
-    }
-};
-
-AirArgMeta make_buf_arg(uint32_t idx, uint32_t loc, uint32_t as, uint32_t buf_sz = 0, uint32_t elem_sz = 4) {
-    AirArgMeta a;
-    a.arg_index = idx;
-    a.kind = AirArgKind::Buffer;
-    a.location_index = loc;
-    a.has_location_index = true;
-    a.address_space = as;
-    a.access = 3;
-    a.type_size = elem_sz;
-    a.buffer_size = buf_sz;
-    return a;
-}
-
-AirArgMeta make_sys_arg(uint32_t idx, AirArgKind kind) {
-    AirArgMeta a;
-    a.arg_index = idx;
-    a.kind = kind;
-    return a;
-}
 
 #ifdef NM_AIR_HAS_MESA
 
@@ -1344,7 +1166,7 @@ bool test_v8_branch_local_ptr_and_cond_ctor_fc(struct ir3_compiler *ir3) {
 // 13. v9 (#555): 8-bit & align-1 SSBO loads/stores MUST NOT emit ldib/stib.b.typed.1d.u16
 //     (NativeMetal packs a single FMT6_16_UINT SSBO descriptor with no dedicated FMT6_8_UINT slot+1).
 //     Verify scalar i8 load/store, vec4 i8 align-4 load/store, and align-1 i32 load / i16 store.
-bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
+bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3, uint32_t chip) {
     auto compile_ssbo_cs = [&](const char *name, uint32_t elem_bits, uint32_t vec_n,
                                uint32_t ld_align, uint32_t st_align,
                                bool use_byte_gep, LoweringResult &out_res) -> bool {
@@ -1402,19 +1224,25 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
         };
         LoweringOptions opts;
         opts.capture_disasm = true;
-        out_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        out_res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
         return out_res.status == NM_AIR_OK &&
                out_res.disasm_text.find("ldib.b.typed.1d") == std::string::npos &&
                out_res.disasm_text.find("stib.b.typed.1d") == std::string::npos;
+    };
+
+    // gen7 reads and writes bytes at the buffer's address, gen8 has the forms below.
+    const auto has_ops = [chip](const LoweringResult &r, std::vector<const char *> ops) {
+        if (chip == NM_AIR_CHIP_ADRENO_740) ops = {"ldg.a.u8", "stg.a.u8"};
+        for (const char *op : ops)
+            if (r.disasm_text.find(op) == std::string::npos) return false;
+        return true;
     };
 
     // 13a. Scalar uchar (i8, align=1) load + store -> ldib.b.untyped.1d.u16 + atomic.b.and/or
     {
         LoweringResult r;
         if (!compile_ssbo_cs("v9_u8_scalar_cs", 8, 1, 1, 1, false, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
-            r.disasm_text.find("atomic.b.and") == std::string::npos ||
-            r.disasm_text.find("atomic.b.or") == std::string::npos) {
+            !has_ops(r, {"ldib.b.untyped.1d.u16", "atomic.b.and", "atomic.b.or"})) {
             std::fprintf(stderr, "[FAIL] v9_u8_scalar_cs bad IR3 (st=%d err=%s)\n%s\n",
                          r.status, r.error_detail.c_str(), r.disasm_text.c_str());
             return false;
@@ -1425,8 +1253,7 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
     {
         LoweringResult r;
         if (!compile_ssbo_cs("v9_u8x4_align4_cs", 8, 4, 4, 4, false, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u32") == std::string::npos ||
-            r.disasm_text.find("stib.b.untyped.1d.u32") == std::string::npos) {
+            !has_ops(r, {"ldib.b.untyped.1d.u32", "stib.b.untyped.1d.u32"})) {
             std::fprintf(stderr, "[FAIL] v9_u8x4_align4_cs bad IR3 (st=%d err=%s)\n%s\n",
                          r.status, r.error_detail.c_str(), r.disasm_text.c_str());
             return false;
@@ -1437,9 +1264,7 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
     {
         LoweringResult r;
         if (!compile_ssbo_cs("v9_u32_align1_cs", 32, 1, 1, 1, true, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
-            r.disasm_text.find("atomic.b.and") == std::string::npos ||
-            r.disasm_text.find("atomic.b.or") == std::string::npos) {
+            !has_ops(r, {"ldib.b.untyped.1d.u16", "atomic.b.and", "atomic.b.or"})) {
             std::fprintf(stderr, "[FAIL] v9_u32_align1_cs bad IR3 (st=%d err=%s)\n%s\n",
                          r.status, r.error_detail.c_str(), r.disasm_text.c_str());
             return false;
@@ -1450,16 +1275,15 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3) {
     {
         LoweringResult r;
         if (!compile_ssbo_cs("v9_u16_align1_cs", 16, 1, 1, 1, true, r) ||
-            r.disasm_text.find("ldib.b.untyped.1d.u16") == std::string::npos ||
-            r.disasm_text.find("atomic.b.and") == std::string::npos ||
-            r.disasm_text.find("atomic.b.or") == std::string::npos) {
+            !has_ops(r, {"ldib.b.untyped.1d.u16", "atomic.b.and", "atomic.b.or"})) {
             std::fprintf(stderr, "[FAIL] v9_u16_align1_cs bad IR3 (st=%d err=%s)\n%s\n",
                          r.status, r.error_detail.c_str(), r.disasm_text.c_str());
             return false;
         }
     }
 
-    std::printf("[PASS] v9 (#555) 8-bit & align-1 SSBO lowering: u8 scalar/vec4 + align-1 u16/u32 emit untyped u16/u32 + atomic RMW (0 typed.1d)\n");
+    std::printf("[PASS] v9 (#555) 8-bit & align-1 SSBO lowering (chip %08x): u8 scalar/vec4 + align-1 u16/u32 emit %s (0 typed.1d)\n", chip,
+                chip == NM_AIR_CHIP_ADRENO_740 ? "bytes by address" : "untyped u16/u32 + atomic RMW");
     return true;
 }
 
@@ -1656,13 +1480,14 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
         }
     }
 
+    // The revision ends "+build-<build tag>" (air_to_nir/compiler_revision.h)
     const char *comp_rev = nm_air_compiler_revision();
     char *rev_end = nullptr;
     const unsigned long rev_num = (comp_rev && std::strncmp(comp_rev, "air-to-nir-v", 12) == 0)
                                       ? std::strtoul(comp_rev + 12, &rev_end, 10)
                                       : 0ul;
-    if (!comp_rev || rev_num < 25ul || !rev_end || *rev_end != '-') {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected air-to-nir-v25+ compiler revision for cache invalidation, got '%s'\n",
+    if (!comp_rev || std::strcmp(comp_rev, NM_AIR_COMPILER_REVISION) != 0 || rev_num < 25ul || !rev_end || *rev_end != '-') {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected %s for cache invalidation, got '%s'\n", NM_AIR_COMPILER_REVISION,
                      comp_rev ? comp_rev : "<null>");
         return false;
     }
@@ -3031,130 +2856,6 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
 }
 
 
-// Opt-in NM_AIR_HARVEST_FC_LOG: every successful compile that needed function constants, a local size
-// override or a raster sample count is appended once as a JSONL record that nm_air_precompile
-// --fc-manifest accepts. Records carry only the MTLB slice SHA-256, the function name, semantic flags,
-// local size and FC bytes; requests with linked/stitched/VFT functions are not recorded.
-bool test_fc_harvest_log() {
-    using namespace nm_test_fixture;
-    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
-        {"fc_spec_fs", 1, kBcFcSpecialized, sizeof(kBcFcSpecialized), true},
-        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
-        {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), true},
-    });
-    uint8_t digest[32]{};
-    sha256_bytes(mtlb.data(), mtlb.size(), digest); // a synthetic MTLB is its own slice
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string expected_sha(64u, '0');
-    for (size_t i = 0; i < 32u; ++i) {
-        expected_sha[i * 2u] = kHex[(digest[i] >> 4) & 0xFu];
-        expected_sha[i * 2u + 1u] = kHex[digest[i] & 0xFu];
-    }
-
-    NmAirCompiler *comp = nullptr;
-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
-        std::fprintf(stderr, "[FAIL] fc-harvest nm_air_compiler_create failed\n");
-        return false;
-    }
-    const uint32_t base_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
-    auto compile = [&](const char *fn, const uint32_t *mode_val, uint32_t extra_flags,
-                       const NmAirLinkedFunction *lf) -> NmAirStatus {
-        NmAirFuncConstValue fc{};
-        fc.index = 0u;
-        fc.type = NM_AIR_FC_UINT32;
-        fc.size = 4u;
-        if (mode_val) std::memcpy(fc.data, mode_val, 4u);
-        NmAirCompileRequest req{};
-        req.metallib_bytes = mtlb.data();
-        req.metallib_size = mtlb.size();
-        req.function_name = fn;
-        req.flags = base_flags | extra_flags;
-        req.func_constants = mode_val ? &fc : nullptr;
-        req.func_constant_count = mode_val ? 1u : 0u;
-        req.linked_functions = lf;
-        req.linked_function_count = lf ? 1u : 0u;
-        NmAirCompiledShader sh{};
-        const NmAirStatus st = nm_air_compile(comp, &req, &sh);
-        nm_air_shader_free(&sh);
-        return st;
-    };
-
-    const char *tmp_root = std::getenv("TMPDIR");
-    const std::string log_path = std::string(tmp_root && tmp_root[0] ? tmp_root : "/tmp") +
-                                 "/nm_air_fc_harvest_" + std::to_string(static_cast<unsigned long>(::getpid())) + ".jsonl";
-    ::unlink(log_path.c_str());
-
-    bool ok = true;
-    const uint32_t v2 = 2u, v3 = 3u, v4 = 4u, v5 = 5u;
-    // Logger inactive without the environment variable.
-    if (compile("fc_spec_fs", &v5, 0u, nullptr) != NM_AIR_OK || ::access(log_path.c_str(), F_OK) == 0) {
-        std::fprintf(stderr, "[FAIL] fc-harvest compile without NM_AIR_HARVEST_FC_LOG failed or wrote a log\n");
-        ok = false;
-    }
-
-    ::setenv("NM_AIR_HARVEST_FC_LOG", log_path.c_str(), 1);
-    NmAirLinkedFunction lf{};
-    lf.symbol_name = "ColorConvert_f32";
-    lf.entry_name = "ColorConvert_f32";
-    lf.bitcode_bytes = kBcSiblingV2;
-    lf.bitcode_size = sizeof(kBcSiblingV2);
-    const struct {
-        const char *fn;
-        const uint32_t *mode;
-        uint32_t extra_flags;
-        const NmAirLinkedFunction *lf;
-        NmAirStatus want;
-    } steps[] = {
-        {"fc_spec_fs", nullptr, 0u, nullptr, NM_AIR_ERR_MISSING_REQUIRED_FC}, // failure: not recorded
-        {"fc_spec_fs", &v2, NM_AIR_FLAG_CAPTURE_DISASM, nullptr, NM_AIR_OK},  // non-semantic flag masked off
-        {"fc_spec_fs", &v2, 0u, nullptr, NM_AIR_OK},                          // duplicate: deduplicated
-        {"fc_spec_fs", &v3, 0u, nullptr, NM_AIR_OK},                          // new FC value: 2nd record
-        {"fc_spec_fs", &v4, 0u, &lf, NM_AIR_OK},                              // linked functions: not recorded
-        {"fragment_main", nullptr, 0u, nullptr, NM_AIR_OK},                   // nothing specialized: not recorded
-    };
-    for (const auto &stp : steps) {
-        const NmAirStatus st = compile(stp.fn, stp.mode, stp.extra_flags, stp.lf);
-        if (st != stp.want) {
-            std::fprintf(stderr, "[FAIL] fc-harvest %s compile: st=%d want %d\n", stp.fn, st, stp.want);
-            ok = false;
-        }
-    }
-    ::unsetenv("NM_AIR_HARVEST_FC_LOG");
-    nm_air_compiler_destroy(comp);
-
-    std::vector<std::string> lines;
-    {
-        std::ifstream ifs(log_path);
-        std::string ln;
-        while (std::getline(ifs, ln)) {
-            if (!ln.empty()) lines.push_back(ln);
-        }
-    }
-    ::unlink(log_path.c_str());
-    if (!ok) return false;
-
-    const std::string head = "{\"metallib_sha256\":\"" + expected_sha + "\",\"fn\":\"fc_spec_fs\",\"flags\":" +
-                             std::to_string(base_flags) + ",\"local_size\":[0,0,0],\"fcs\":[[0," +
-                             std::to_string(static_cast<uint32_t>(NM_AIR_FC_UINT32)) + ",\"";
-    const std::string exp0 = head + "02000000\"]]}";
-    const std::string exp1 = head + "03000000\"]]}";
-    if (lines.size() != 2u || lines[0] != exp0 || lines[1] != exp1) {
-        std::fprintf(stderr, "[FAIL] fc-harvest JSONL mismatch (lines=%zu)\n  got[0]=%s\n  exp[0]=%s\n  got[1]=%s\n  exp[1]=%s\n",
-                     lines.size(), lines.size() > 0 ? lines[0].c_str() : "<none>", exp0.c_str(),
-                     lines.size() > 1 ? lines[1].c_str() : "<none>", exp1.c_str());
-        return false;
-    }
-    for (const auto &ln : lines) {
-        if (ln.find('/') != std::string::npos) {
-            std::fprintf(stderr, "[FAIL] fc-harvest record contains a path: %s\n", ln.c_str());
-            return false;
-        }
-    }
-    std::printf("[PASS] NM_AIR_HARVEST_FC_LOG: opt-in, slice SHA-256, semantic flag mask, dedup, "
-                "skips failures/linked/unspecialized, no paths\n");
-    return true;
-}
-
 // Resource arrays and texture pointer provenance:
 //     (a) array<texture2d<float>, 3> pointer copied via llvm.memcpy into LocalAlloca + dynamic index sample
 //         (direct clean-room repro of `load from invalid/untracked pointer origin (ptr_kind=Texture, res_tid=2)`!)
@@ -3162,7 +2863,7 @@ bool test_fc_harvest_log() {
 //     (c) mixed LocalAlloca struct { texture2d<float>, device float*[2] } dynamic buffer ptr load
 //     (d) ArgumentBuffer { texture2d [[id(0)]], buf1 [[id(1)]], buf2 [[id(2)]] } across Phi -> load ptr -> load float
 //     (e) LocalAlloca -> LocalAlloca llvm.memcpy preserving texture handle + scalar field
-bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
+bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3, uint32_t chip) {
     // a. Pointer-to-array<texture2d<float>, 3> copied via llvm.memcpy into LocalAlloca + dynamic index sample
     {
         ModBuilder mb;
@@ -3235,7 +2936,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
         uint32_t tex_binds = 0;
         for (const auto &b : res.meta.bindings) {
             if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot >= 32u && b.desc_slot <= 34u) ++tex_binds;
@@ -3337,7 +3038,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
             std::fprintf(stderr, "[FAIL] res-array #b by-value texture array + i64 handle copy: st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
@@ -3425,10 +3126,11 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
-        size_t ldib_n = 0, p = 0;
-        while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
-        if (res.status != NM_AIR_OK || ldib_n < 2u || res.disasm_text.find("sam") == std::string::npos) {
+        LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
+        size_t ldib_n = 0, p = 0; // gen7 reads buffers that nothing writes through the texture cache
+        const char *const read = chip == NM_AIR_CHIP_ADRENO_740 ? "isam.v" : "ldib";
+        while ((p = res.disasm_text.find(read, p)) != std::string::npos) { ++ldib_n; p += 4; }
+        if (res.status != NM_AIR_OK || ldib_n < 2u || res.disasm_text.find("sam.") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] res-array #c mixed LocalAlloca {tex, bufs[2]}: st=%d ldib=%zu err=%s\n%s\n",
                          res.status, ldib_n, res.error_detail.c_str(), res.disasm_text.c_str());
             return false;
@@ -3502,7 +3204,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
         size_t ldib_n = 0, p = 0;
         while ((p = res.disasm_text.find("ldib", p)) != std::string::npos) { ++ldib_n; p += 4; }
         if (res.status != NM_AIR_OK || ldib_n < 2u) {
@@ -3599,7 +3301,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 
         LoweringOptions opts;
         opts.capture_disasm = true;
-        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
         if (res.status != NM_AIR_OK || res.disasm_text.find("sam") == std::string::npos) {
             std::fprintf(stderr, "[FAIL] res-array #e LocalAlloca->LocalAlloca memcpy: st=%d err=%s\n%s\n",
                          res.status, res.error_detail.c_str(), res.disasm_text.c_str());
@@ -3852,6 +3554,13 @@ bool test_inspect_reflection_struct_array_and_unused() {
             nm_air_free_inspected_reflection(&refl);
             return false;
         }
+        // Fragment functions have no vertex stage inputs; the appended
+        // stage-input table must be empty and arguments unchanged.
+        if (refl.stage_input_count != 0u || refl.stage_inputs != nullptr) {
+            std::fprintf(stderr, "[FAIL] inspect_reflection (%s): stage_inputs populated for fragment fn\n", tag);
+            nm_air_free_inspected_reflection(&refl);
+            return false;
+        }
         auto fail_r = [&](const char *why) -> bool {
             std::fprintf(stderr, "[FAIL] inspect_reflection (%s): %s\n", tag, why);
             nm_air_free_inspected_reflection(&refl);
@@ -3951,6 +3660,247 @@ bool test_inspect_reflection_struct_array_and_unused() {
     }
     std::printf("[PASS] inspect_reflection: nested struct+array, texture<half>, sampler, unused buffer active=0, RW buffer (MTLB + raw)\n");
     return true;
+}
+
+// struct List { half3x4 m; device List *next; ushort2 a[5]; };
+// [[visible]] float4 shade(float3 p, List l, constant List &r, device float *out, depthcube_array<float> d,
+//                          texture2d<half, access::read_write> t, sampler s, enum E : uchar e)
+bool test_visible_function_parameters() {
+    using namespace nm_airr_fixture;
+    auto fail = [](const char *why) { std::fprintf(stderr, "[FAIL] parameters of a visible function: %s\n", why); return false; };
+    auto param = [](uint32_t type, const char *name) { return node(2, {{0u, u32(type)}, {1u, str(name)}}); };
+    auto member = [](uint32_t offset, uint32_t type, const char *name) {
+        return node(0x101b, {{0u, u32(offset)}, {2u, u32(type)}, {3u, str(name)}});
+    };
+    const std::string shade = airr({
+        node(1, {{0u, str("shade")}, {1u, ref(table({{0u, u32(1)}, {1u, list({18, 19, 20, 21, 22, 23, 24, 25})}}))}}),
+        node(0x1011, {{0u, u32(16)}, {1u, u32(16)}, {3u, u32(3)}, {4u, u32(4)}}),  // 1: float4
+        node(0x1011, {{0u, u32(16)}, {1u, u32(16)}, {3u, u32(3)}, {4u, u32(3)}}),  // 2: float3
+        node(0x100e), node(0x100d), node(0x1006), node(0x1004),                    // 3 .. 6: float, half, ushort, uchar
+        node(0x101c, {{0u, u32(56)}, {1u, u32(8)}, {3u, str("List")}, {4u, list({8, 9, 10})}}),  // 7
+        member(0, 11, "m"), member(24, 12, "next"), member(32, 13, "a"),
+        node(0x1013, {{0u, u32(24)}, {1u, u32(8)}, {3u, u32(4)}, {4u, u32(3)}, {5u, u32(4)}}),   // 11: half3x4
+        node(0x1015, {{0u, u32(8)}, {1u, u32(8)}, {3u, u32(7)}}),                                // 12: List *
+        node(0x1018, {{0u, u32(20)}, {1u, u32(4)}, {3u, u32(14)}, {4u, u32(5)}}),                // 13: ushort2[5]
+        node(0x1011, {{0u, u32(4)}, {1u, u32(4)}, {3u, u32(5)}, {4u, u32(2)}}),
+        node(0x1016, {{0u, u32(8)}, {1u, u32(8)}, {3u, u32(7)}}),                                // 15: List &
+        node(0x1015, {{0u, u32(8)}, {1u, u32(8)}, {3u, u32(3)}}),                                // 16: float *
+        node(0x200f, {{0u, u32(8)}, {1u, u32(8)}, {3u, u32(3)}, {4u, u8(4)}}),                   // 17: depthcube_array
+        param(2, "p"), param(7, "l"), param(15, "r"), param(16, "out"), param(17, "d"), param(26, "t"), param(27, "s"), param(28, "e"),
+        node(0x2004, {{0u, u32(8)}, {1u, u32(8)}, {3u, u32(4)}, {4u, u8(3)}}),
+        node(0x2012, {{0u, u32(8)}, {1u, u32(8)}}),
+        node(0x1019, {{0u, u32(1)}, {1u, u32(1)}, {3u, str("E")}, {4u, u32(6)}}),
+    });
+    const std::vector<uint8_t> lib = metallib({{"other", airr({node(1)})}, {"shade", shade}});
+    NmAirInspectedReflection r{};
+    if (nm_air_metallib_inspect_visible_function(lib.data(), lib.size(), "shade", &r) != NM_AIR_OK) return fail("not read");
+    std::unique_ptr<NmAirInspectedReflection, decltype(&nm_air_free_inspected_reflection)>
+        free_r(&r, nm_air_free_inspected_reflection);
+    static constexpr struct { const char *name; uint32_t type, data_type; } kArgs[] = {
+        {"p", 18, 5}, {"l", 29, 1}, {"r", 28, 60}, {"out", 28, 60}, {"d", 2, 58}, {"t", 2, 58}, {"s", 3, 0}, {"e", 18, 49},
+    };
+    if (r.stage != NM_AIR_STAGE_VISIBLE || r.argument_count != 8u) return fail("the number of parameters");
+    if (r.return_type_idx >= r.type_count || r.types[r.return_type_idx].data_type != 6u) return fail("the result");
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const NmAirReflArgument &a = r.arguments[i];
+        const uint32_t data_type = a.type_idx < r.type_count ? r.types[a.type_idx].data_type : 0u;
+        if (std::strcmp(a.name, kArgs[i].name) != 0 || a.index != i || a.type != kArgs[i].type || data_type != kArgs[i].data_type) {
+            return fail(kArgs[i].name);
+        }
+    }
+    const uint32_t list = r.arguments[1].type_idx;
+    const NmAirReflTypeNode &l = r.types[list], &ref = r.types[r.arguments[2].type_idx], &out = r.types[r.arguments[3].type_idx];
+    if (std::strcmp(l.type_name, "List") != 0 || l.data_size != 56u || l.member_count != 3u) return fail("the struct");
+    const NmAirReflStructMember *m = r.members + l.member_start;
+    if (m[0].data_type != 25u || m[1].data_type != 60u || m[1].offset != 24u || r.types[m[1].type_idx].element_type_idx != list) {
+        return fail("the members of the struct");
+    }
+    const NmAirReflTypeNode &array = r.types[m[2].type_idx];
+    if (array.data_type != 2u || array.array_length != 5u || array.array_stride != 4u ||
+        r.types[array.element_type_idx].data_type != 42u) {
+        return fail("the array");
+    }
+    if (ref.element_type_idx != list || ref.data_size != 56u || ref.alignment != 8u || out.data_size != 4u || out.alignment != 4u) {
+        return fail("the pointers");
+    }
+    const NmAirReflArgument &d = r.arguments[4], &t = r.arguments[5];
+    if (d.texture_type != 6u || !d.is_depth_texture || d.texture_data_type != 3u || d.access != 0u || t.texture_type != 2u ||
+        t.is_depth_texture || t.texture_data_type != 16u || t.access != 1u) {
+        return fail("the textures");
+    }
+    NmAirInspectedReflection none{};
+    if (nm_air_metallib_inspect_visible_function(lib.data(), lib.size(), "absent", &none) != NM_AIR_ERR_FUNCTION_NOT_FOUND) {
+        return fail("a function that is not there");
+    }
+    // Whatever a damaged file says, nothing outside it is read (the address sanitizer watches): every length cut short, and
+    // every byte of the list and the tables replaced.
+    for (size_t n = 0; n < lib.size(); ++n) {
+        const std::vector<uint8_t> cut(lib.begin(), lib.begin() + static_cast<ptrdiff_t>(n));
+        if (nm_air_metallib_inspect_visible_function(cut.data(), n, "shade", &none) == NM_AIR_OK) nm_air_free_inspected_reflection(&none);
+        for (const uint8_t v : {0x00, 0x7f, 0x80, 0xff}) {
+            std::vector<uint8_t> bad = lib;
+            bad[n] = v;
+            if (nm_air_metallib_inspect_visible_function(bad.data(), bad.size(), "shade", &none) == NM_AIR_OK) {
+                nm_air_free_inspected_reflection(&none);
+            }
+        }
+    }
+    std::printf("[PASS] parameters of a visible function: values, structs, pointers, textures\n");
+    return true;
+}
+
+// The attributes of a post-tessellation function: of its control points (place, uv) and of the patch (param, and tint, which the
+// function does not use). uv and tint are there if the function constant 0 is true.
+bool test_patch_attributes() {
+    for (const int extra : {0, 1}) {
+        const NmAirFuncConstValue fc{0u, NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_BOOL, 1), 1u, {static_cast<uint8_t>(extra)}};
+        NmAirInspectedReflection r{};
+        const NmAirStatus st = nm_air_metallib_inspect_reflection(nm_refl_fixture::kBcPatch, sizeof(nm_refl_fixture::kBcPatch), "v",
+                                                                  &fc, 1, &r);
+        std::string got;
+        for (uint32_t i = 0; i < r.stage_input_count; ++i) {
+            const NmAirStageInputAttribute &a = r.stage_inputs[i];
+            got += std::string(a.name) + ":" + std::to_string(a.index) + ":" + std::to_string(a.data_type) + ":" +
+                   std::to_string(a.patch) + (a.active ? "+ " : "- ");
+        }
+        if (st == NM_AIR_OK) nm_air_free_inspected_reflection(&r);
+        // name:index:MTLDataType:patch
+        const std::string want = extra ? "place:0:5:2+ uv:3:4:2+ param:4:31:1+ tint:6:19:1- "
+                                       : "place:0:5:2+ uv:3:4:2- param:4:31:1+ tint:6:19:1- ";
+        if (got != want) {
+            std::fprintf(stderr, "[FAIL] attributes of a patch: status %d: %s\n", static_cast<int>(st), got.c_str());
+            return false;
+        }
+    }
+    std::printf("[PASS] attributes of a patch and its control points\n");
+    return true;
+}
+
+// vertex v(pos [[attribute(0)]], dir [[attribute(1), extra]], More &more [[buffer(1), extra]], Table &table [[buffer(2), extra]],
+//          map [[texture(first + 1)]], More &base [[buffer(5)]]), where extra and first are computed from the function constants 0
+// and 1. It puts &more into a local struct, looks for null there in another block and takes base or a constant instead.
+bool test_switched_arguments() {
+    const uint8_t *bc = nm_refl_fixture::kBcSwitched;
+    const size_t size = sizeof(nm_refl_fixture::kBcSwitched);
+    std::string at;
+    auto fail = [&](const std::string &why) { std::fprintf(stderr, "[FAIL] switched arguments: %s: %s\n", at.c_str(), why.c_str()); return false; };
+    NmAirCompiler *made = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_829, &made) != NM_AIR_OK) return fail("no compiler");
+    std::unique_ptr<NmAirCompiler, decltype(&nm_air_compiler_destroy)> c(made, nm_air_compiler_destroy);
+    struct Case { const char *what; int extra, first; }; // -1: the function is specialized without a value
+    for (const Case &t : {Case{"no values", -1, -1}, Case{"extra off", 0, 7}, Case{"extra on", 1, 7}, Case{"only extra", 1, -1}}) {
+        at = t.what;
+        const bool on = t.extra > 0;
+        std::vector<NmAirFuncConstValue> fc;
+        if (t.extra >= 0) fc.push_back({0u, NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_BOOL, 1), 1u, {static_cast<uint8_t>(t.extra)}});
+        if (t.first >= 0) fc.push_back({1u, NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT32, 1), 4u, {static_cast<uint8_t>(t.first)}});
+        const uint32_t fc_count = static_cast<uint32_t>(fc.size());
+
+        NmAirInspectedReflection r{};
+        if (nm_air_metallib_inspect_reflection(bc, size, "v", fc.data(), fc_count, &r) != NM_AIR_OK) return fail("no reflection");
+        std::unique_ptr<NmAirInspectedReflection, decltype(&nm_air_free_inspected_reflection)>
+            free_r(&r, nm_air_free_inspected_reflection);
+        std::string args;
+        for (uint32_t i = 0; i < r.argument_count; ++i) args += std::string(r.arguments[i].name) + "=" + std::to_string(r.arguments[i].index) + " ";
+        const std::string map = "map=" + std::to_string(t.first < 0 ? 4 : t.first + 1) + " base=5 ";
+        if (args != (on ? "more=1 table=2 " + map : map)) return fail("arguments " + args);
+        if (r.stage_input_count != 2u || !r.stage_inputs[0].active || r.stage_inputs[1].active != (on ? 1u : 0u)) return fail("stage inputs");
+
+        NmAirInspectedArgBuf a{};
+        const NmAirStatus la = nm_air_metallib_inspect_argument_buffer(bc, size, "v", 2, fc.data(), fc_count, &a);
+        if (la == NM_AIR_OK) nm_air_free_inspected_argument_buffer(&a);
+        if ((la == NM_AIR_OK) != on) return fail("layout of the argument buffer");
+
+        for (const uint32_t flags : {0u, static_cast<uint32_t>(NM_AIR_FLAG_BINDLESS), static_cast<uint32_t>(NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF)}) {
+            NmAirCompileRequest q{};
+            q.bitcode_bytes = bc;
+            q.bitcode_size = size;
+            q.function_name = "v";
+            q.flags = flags;
+            q.func_constants = fc.data();
+            q.func_constant_count = fc_count;
+            NmAirCompiledShader s{};
+            const NmAirStatus st = nm_air_compile(c.get(), &q, &s);
+            std::string error = st == NM_AIR_OK ? "" : s.error_detail_utf8 ? s.error_detail_utf8 : "does not compile";
+            bool more = false, table = false;
+            for (uint32_t i = 0; i < s.reflection.binding_count; ++i) {
+                const NmAirBinding &b = s.reflection.bindings[i];
+                more |= std::strcmp(b.name, "more") == 0;
+                table |= std::strcmp(b.name, "table") == 0;
+            }
+            nm_air_shader_free(&s);
+            if (error.empty() && (more != on || table != on)) error = "the shader's buffers";
+            if (!error.empty()) return fail(error + ", flags " + std::to_string(flags));
+        }
+    }
+    std::printf("[PASS] arguments switched by function constants: reflection, layout, shader\n");
+    return true;
+}
+
+// Node { uint *value; texture2d t; sampler s; Node *left, *right; Pair *pair; float2 c; }, Pair { Node *a, *b; long n; }:
+// everything that follows the metadata of an argument buffer has to come back to the struct it is in, instead of never returning.
+bool test_recursive_argument_buffer() {
+    const uint8_t *bc = nm_refl_fixture::kBcRecursive;
+    const size_t size = sizeof(nm_refl_fixture::kBcRecursive);
+    auto fail = [](const char *why) { std::fprintf(stderr, "[FAIL] recursive argument buffer: %s\n", why); return false; };
+
+    NmAirInspectedReflection r{};
+    if (nm_air_metallib_inspect_reflection(bc, size, "k", nullptr, 0, &r) != NM_AIR_OK) return fail("no reflection");
+    std::unique_ptr<NmAirInspectedReflection, decltype(&nm_air_free_inspected_reflection)>
+        free_r(&r, nm_air_free_inspected_reflection);
+    // What member m of struct node s points to
+    auto pointee = [&](uint32_t s, const char *name, uint32_t m) {
+        if (s >= r.type_count || m >= r.types[s].member_count) return UINT32_MAX;
+        const NmAirReflStructMember &sm = r.members[r.types[s].member_start + m];
+        if (std::strcmp(sm.name, name) != 0 || sm.data_type != 60u || sm.type_idx >= r.type_count) return UINT32_MAX;
+        return r.types[sm.type_idx].element_type_idx;
+    };
+    if (r.argument_count != 2u) return fail("arguments");
+    const uint32_t node = r.arguments[0].buffer_type_idx, pair = pointee(node, "pair", 5);
+    if (node >= r.type_count || r.types[node].member_count != 7u || pair >= r.type_count || r.types[pair].member_count != 3u) {
+        return fail("the two structs");
+    }
+    if (pointee(node, "left", 3) != node || pointee(node, "right", 4) != node || pointee(pair, "a", 0) != node ||
+        pointee(pair, "b", 1) != node) {
+        return fail("a pointer does not lead back to its struct");
+    }
+    if (r.type_count > 16u) return fail("the structs have more than one node");
+    if (r.members[r.types[pair].member_start + 2u].data_type != 81u) return fail("MTLDataTypeLong");
+    if (std::strcmp(r.types[node].type_name, "Node") != 0 || std::strcmp(r.types[pair].type_name, "Pair") != 0) {
+        return fail("the names of the structs");
+    }
+
+    NmAirInspectedArgBuf a{};
+    if (nm_air_metallib_inspect_argument_buffer(bc, size, "k", 0, nullptr, 0, &a) != NM_AIR_OK) return fail("no layout");
+    std::unique_ptr<NmAirInspectedArgBuf, decltype(&nm_air_free_inspected_argument_buffer)>
+        free_a(&a, nm_air_free_inspected_argument_buffer);
+    if (a.layout_count != 2u || a.layouts[0].encoded_length != 56u || a.layouts[0].slot_count != 7u ||
+        a.layouts[1].encoded_length != 24u || a.layouts[1].slot_count != 3u) {
+        return fail("the two layouts");
+    }
+    const NmAirArgBufSlot *n = a.slots + a.layouts[0].slot_start, *p = a.slots + a.layouts[1].slot_start;
+    if (n[0].nested_layout != UINT32_MAX || n[3].nested_layout != 0u || n[4].nested_layout != 0u || n[5].nested_layout != 1u ||
+        p[0].nested_layout != 0u || p[1].nested_layout != 0u || n[4].byte_offset != 32u) {
+        return fail("a nested layout");
+    }
+
+    NmAirCompiler *c = nullptr;
+    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_829, &c) != NM_AIR_OK) return fail("no compiler");
+    bool ok = true;
+    for (const uint32_t flags : {0u, static_cast<uint32_t>(NM_AIR_FLAG_TIER2_ARGBUF)}) {
+        NmAirCompileRequest q{};
+        q.bitcode_bytes = bc;
+        q.bitcode_size = size;
+        q.function_name = "k";
+        q.flags = flags;
+        NmAirCompiledShader s{};
+        const NmAirStatus st = nm_air_compile(c, &q, &s);
+        if (st != NM_AIR_OK || s.ir3_byte_count == 0u) ok = fail(s.error_detail_utf8 ? s.error_detail_utf8 : "does not compile");
+        nm_air_shader_free(&s);
+    }
+    nm_air_compiler_destroy(c);
+    if (ok) std::printf("[PASS] structs that point to themselves and to each other: reflection, argument buffer layout, compile\n");
+    return ok;
 }
 
 // v19: Force loop unrolling + indirect deref lowering for local nir_var_function_temp arrays
@@ -4256,7 +4206,7 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
 
 } // namespace
 
-// R3 audit unit test: BF16 ConstDataSeq -> fpext fails closed (even with unused sibling),
+// R3 audit unit test: BF16 ConstDataSeq -> fpext compiles, and so does a kernel with an unused BF16 sibling,
 // and single dynamic [[threadgroup(0)]] parameter keeps shared_size_bytes == 0 (no fake 4096 B).
 bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
     // (a) Unused BF16 sibling, and a BF16 ConstDataSeq -> fpext entrypoint. test_air_exec checks the values.
@@ -4682,7 +4632,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
     return true;
 }
 
-static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compiler *ir3) {
+static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compiler *ir3, uint32_t chip) {
     ModBuilder mb;
     const uint32_t tv = mb.t_void();
     const uint32_t ti32 = mb.t_int(32);
@@ -4746,7 +4696,7 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
     opts.tier2_argbuf = true;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] v21 tier2 argbuf compile failed: st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
@@ -4758,7 +4708,8 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
             return false;
         }
     }
-    if (res.nir_text.find("load_global") == std::string::npos ||
+    // gen7 gives a pointer that is only read a descriptor of its own (NM_AIR_BIND_ARGBUF_TP_PTR)
+    if (res.nir_text.find(chip == NM_AIR_CHIP_ADRENO_740 ? "load_ssbo" : "load_global") == std::string::npos ||
         res.nir_text.find("store_global") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] v21 tier2 argbuf missing load_global/store_global in NIR:\n%s\n",
                      res.nir_text.c_str());
@@ -4768,7 +4719,7 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
     return true;
 }
 
-bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
+bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3, uint32_t chip) {
     // Fragment shader taking half4 input and calling air.dfdx.v4f16, air.fast_dfdy.v4f16,
     // and air.fwidth.v4f16. Verifies FP16 inputs are widened to FP32 around ddx/ddy (single-pass
     // dsx/dsy) so ir3's TYPE_F32 DSX/DSY never misinterprets half registers, and compiles cleanly.
@@ -4831,15 +4782,17 @@ bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
     opts.allow_fp16 = true;
     opts.capture_nir = true;
     opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
         std::fprintf(stderr, "[FAIL] v22 fp16 derivatives compile failed: st=%d err=%s\n",
                      res.status, res.error_detail.c_str());
         return false;
     }
+    // gen7 makes differences with the neighbours in the quad (lower_fs_deriv_to_shfl_xor), as floats too
+    const bool quad_ops = chip == NM_AIR_CHIP_ADRENO_740;
     if (res.nir_text.find("32 ") == std::string::npos ||
-        res.nir_text.find("ddx") == std::string::npos ||
-        res.nir_text.find("ddy") == std::string::npos) {
+        res.nir_text.find(quad_ops ? "@shuffle_xor" : "ddx") == std::string::npos ||
+        res.nir_text.find(quad_ops ? "f2f32" : "ddy") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] v22 fp16 derivatives missing 32-bit ddx/ddy in NIR:\n%s\n",
                      res.nir_text.c_str());
         return false;
@@ -5044,6 +4997,142 @@ static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
     }
     std::printf("[PASS] test_air_mad_intrinsics (%zu ir3 bytes)\n", res.ir3_bytes.size());
     return true;
+}
+
+// nm-vfx, what the shaders of VFX.framework (Weather's sky) need: the amplification inputs of a vertex and a fragment
+// function (id 0, count 1; read from the AIR metadata), a null test of a device buffer in both stages (size query of the
+// slot in set 0 / 1), and a compare-and-exchange whose expected value is given by address. Amplification inputs of a kernel
+// stay refused. With NATIVE_METAL_DISABLE_VFX=1 in the environment all are. A null test of a uniform buffer needs no query: it
+// is a reference and always there.
+static bool test_vfx_inputs(struct ir3_compiler *ir3) {
+    const char *env = std::getenv("NATIVE_METAL_DISABLE_VFX");
+    const bool off = env && env[0] == '1';
+    enum { kAmplification, kNullDevice, kNullUniform };
+    auto drawing = [&](AirStage stage, int what) -> LoweringResult {
+        ModBuilder mb;
+        const uint32_t ti1 = mb.t_int(1), ti16 = mb.t_int(16), ti32 = mb.t_int(32), tf32 = mb.t_float();
+        const uint32_t tv4 = mb.t_vec(tf32, 4), tp = mb.t_ptr(tv4, what == kNullUniform ? 2u : 1u), tv = mb.t_void();
+        const bool cs = stage == AirStage::Compute;
+        const uint32_t fn_t = what == kAmplification ? mb.t_fn(cs ? tv : tv4, {ti16, ti32}) : mb.t_fn(tv4, {tp});
+        const uint32_t fidx = mb.add_func("vfx_inputs", fn_t, false);
+        const uint32_t null = mb.add_const_null(tp), zero = mb.add_const_null(tv4);
+        const uint32_t c0 = mb.add_const_int(ti32, 0), c1 = mb.add_const_int(ti32, 1);
+        mb.begin_func_body(fidx, 1);
+        const std::vector<uint32_t> args = mb.mod.functions[fidx].arg_value_ids;
+        auto inst = [&](InstKind k, uint32_t type, uint32_t opcode, std::vector<uint32_t> ops) {
+            AirInst i{}; i.kind = k; i.type_id = type; i.opcode = opcode; i.operands = std::move(ops);
+            return mb.emit(fidx, 0, i);
+        };
+        AirEntryPointMeta ep{};
+        uint32_t out = 0;
+        if (what == kAmplification) {
+            const uint32_t id = inst(InstKind::Cast, tf32, 5, {args[0]}), n = inst(InstKind::Cast, tf32, 5, {args[1]});
+            out = inst(InstKind::InsertElement, tv4, 0, {inst(InstKind::InsertElement, tv4, 0, {zero, id, c0}), n, c1});
+            // The two arguments as AIR writes them, through the metadata reader.
+            auto &md = mb.mod.metadata;
+            md.push_back(AirMetadata{});
+            auto add = [&](MdKind k, const char *s, uint32_t v, std::vector<uint32_t> ops) {
+                AirMetadata m{}; m.kind = k; if (s) m.str = s; m.val_id = v; m.operands = std::move(ops);
+                md.push_back(std::move(m));
+                return static_cast<uint32_t>(md.size() - 1);
+            };
+            auto str = [&](const char *s) { return add(MdKind::String, s, 0, {}); };
+            const uint32_t a0 = add(MdKind::Node, nullptr, 0, {add(MdKind::Value, nullptr, c0, {}), str("air.amplification_id")});
+            const uint32_t a1 = add(MdKind::Node, nullptr, 0, {add(MdKind::Value, nullptr, c1, {}), str("air.amplification_count")});
+            const uint32_t entry = add(MdKind::Node, nullptr, 0,
+                {add(MdKind::Value, nullptr, mb.mod.functions[fidx].value_id, {}), add(MdKind::Node, nullptr, 0, {}),
+                 add(MdKind::Node, nullptr, 0, {a0, a1})});
+            mb.mod.named_metadata[cs ? "air.kernel" : stage == AirStage::Vertex ? "air.vertex" : "air.fragment"] = {entry};
+            std::string err;
+            if (!parse_air_metadata(mb.mod, err) || mb.mod.entries.size() != 1u) return LoweringResult{};
+            ep = mb.mod.entries[0];
+        } else {
+            const uint32_t is_null = inst(InstKind::Cmp, ti1, 32, {args[0], null});
+            out = inst(InstKind::Select, tv4, 0, {is_null, zero, inst(InstKind::Load, tv4, 0, {args[0]})});
+            ep.inputs = {make_buf_arg(0, 3, what == kNullUniform ? 2u : 1u, what == kNullUniform ? 64u : 0u, 16)};
+            ep.inputs[0].access = NM_AIR_ACCESS_READ;
+        }
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = cs ? tv : tv4;
+        if (!cs) ret.operands = {out};
+        mb.emit(fidx, 0, ret, false);
+        ep.stage = stage;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "vfx_inputs";
+        AirOutputMeta om{};
+        om.kind = stage == AirStage::Vertex ? AirOutputKind::Position : AirOutputKind::RenderTarget;
+        om.type_name = "float4";
+        if (!cs) ep.outputs = {om};
+        LoweringOptions opts{};
+        opts.fs_desc_set_1 = stage == AirStage::Fragment;
+        opts.capture_disasm = true;
+        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    };
+    auto cas = [&]() -> LoweringResult {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void(), ti1 = mb.t_int(1), ti32 = mb.t_int(32);
+        const uint32_t tp_dev = mb.t_ptr(ti32, 1), tp_loc = mb.t_ptr(ti32, 0);
+        const uint32_t decl = mb.add_func("air.atomic.global.cmpxchg.weak.i32",
+            mb.t_fn(ti32, {tp_dev, tp_loc, ti32, ti32, ti32, ti32, ti32, ti1}), true);
+        const uint32_t fidx = mb.add_func("vfx_cas", mb.t_fn(tv, {tp_dev, tp_dev}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0), c7 = mb.add_const_int(ti32, 7), c9 = mb.add_const_int(ti32, 9);
+        const uint32_t cf = mb.add_const_int(ti1, 0);
+        mb.begin_func_body(fidx, 1);
+        const std::vector<uint32_t> args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_loc; al.aux_type_id = ti32; al.alignment = 4;
+        const uint32_t expected = mb.emit(fidx, 0, al);
+        AirInst s0{}; s0.kind = InstKind::Store; s0.type_id = tv; s0.operands = {expected, c7}; s0.alignment = 4;
+        mb.emit(fidx, 0, s0, false);
+        AirInst call{}; call.kind = InstKind::Call; call.type_id = ti32; call.callee_val_id = mb.mod.functions[decl].value_id;
+        call.operands = {args[0], expected, c9, c0, c0, c0, c0, cf};
+        const uint32_t old = mb.emit(fidx, 0, call);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti32; ld.operands = {expected}; ld.alignment = 4;
+        const uint32_t now = mb.emit(fidx, 0, ld);
+        AirInst sum{}; sum.kind = InstKind::BinOp; sum.opcode = 1; sum.type_id = ti32; sum.operands = {old, now};
+        AirInst s1{}; s1.kind = InstKind::Store; s1.type_id = tv; s1.operands = {args[1], mb.emit(fidx, 0, sum)};
+        mb.emit(fidx, 0, s1, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "vfx_cas";
+        ep.inputs = {make_buf_arg(0, 0, 1, 0, 4), make_buf_arg(1, 1, 1, 0, 4)};
+        LoweringOptions opts{};
+        opts.capture_disasm = true;
+        opts.capture_nir = true;
+        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    };
+    bool good = true;
+    auto expect = [&](const char *what, const LoweringResult &r, bool want, const char *text) {
+        const bool ok = r.status == NM_AIR_OK && !r.ir3_bytes.empty();
+        if (ok == want && (!want || r.disasm_text.find(text) != std::string::npos)) return;
+        std::fprintf(stderr, "[FAIL] vfx_inputs %s: st=%d want %s with '%s', err=%s\n%s\n", what, r.status,
+                     want ? "code" : "a refusal", text, r.error_detail.c_str(), r.disasm_text.c_str());
+        good = false;
+    };
+    const char *const id0_count1 = "r0.x, 0\nmov.u32u32 r0.y, 0x3f800000"; // float(id), float(count)
+    expect("amplification VS", drawing(AirStage::Vertex, kAmplification), !off, id0_count1);
+    expect("amplification FS", drawing(AirStage::Fragment, kAmplification), !off, id0_count1);
+    expect("amplification kernel", drawing(AirStage::Compute, kAmplification), false, "");
+    expect("null device buffer VS", drawing(AirStage::Vertex, kNullDevice), !off, "imm.base0 r");
+    expect("null device buffer FS", drawing(AirStage::Fragment, kNullDevice), !off, "imm.base1 r");
+    expect("null uniform buffer VS", drawing(AirStage::Vertex, kNullUniform), true, "");
+    expect("null uniform buffer FS", drawing(AirStage::Fragment, kNullUniform), true, "");
+    const LoweringResult c = cas();
+    expect("compare and exchange by address", c, !off, "cmpxchg");
+    if (!off && good) {
+        // The result and the value written back are the same old value, so their difference is the constant 0; the object is
+        // reported as written.
+        bool written = false;
+        for (const auto &b : c.meta.bindings) written = written || (b.metal_index == 0u && (b.access & NM_AIR_ACCESS_WRITE));
+        if (!written || c.nir_text.find("isub") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] vfx_inputs: written=%d\n%s\n", written, c.nir_text.c_str());
+            good = false;
+        }
+    }
+    if (good) std::printf("[PASS] vfx_inputs: amplification id/count, null device buffer, compare and exchange by address %s\n",
+                          off ? "refused (NATIVE_METAL_DISABLE_VFX=1)" : "compile");
+    return good;
 }
 
 // 30. v23: air.abs_diff.{s,u}.* across 8/16/32-bit scalar & vector types (VideoProcessing TransitionDetection*)
@@ -5414,6 +5503,63 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3) 
     return true;
 }
 
+// Compute kernels see 32-lane SIMD-groups on every chip (MPS hardcodes 32): reductions run once per virtual
+// SIMD-group of the wave, votes and first-lane tests stay inside it, and the reflection reports it.
+bool test_compute_simd32_subgroups(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
+    const uint32_t fidx = mb.add_func("simd32_cs", mb.t_fn(tv, {tp_i32, ti32, ti32}), false);
+    const uint32_t f_sum = mb.add_func("air.simd_sum.u.i32", mb.t_fn(ti32, {ti32}), true);
+    const uint32_t f_first = mb.add_func("air.simd_is_first", mb.t_fn(ti1, {}), true);
+    mb.begin_func_body(fidx, 1);
+    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+    AirInst sum{}; sum.kind = InstKind::Call; sum.type_id = ti32;
+    sum.callee_val_id = mb.mod.functions[f_sum].value_id; sum.operands = {args[1]};
+    const uint32_t vs = mb.emit(fidx, 0, sum);
+    AirInst first{}; first.kind = InstKind::Call; first.type_id = ti1;
+    first.callee_val_id = mb.mod.functions[f_first].value_id;
+    const uint32_t vf = mb.emit(fidx, 0, first);
+    AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti32; z.operands = {vf}; // zext
+    const uint32_t vz = mb.emit(fidx, 0, z);
+    AirInst a0{}; a0.kind = InstKind::BinOp; a0.opcode = 0; a0.type_id = ti32; a0.operands = {vs, vz};
+    const uint32_t s0 = mb.emit(fidx, 0, a0);
+    AirInst a1{}; a1.kind = InstKind::BinOp; a1.opcode = 0; a1.type_id = ti32; a1.operands = {s0, args[2]};
+    const uint32_t s1 = mb.emit(fidx, 0, a1);
+    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], s1};
+    mb.emit(fidx, 0, st, false);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "simd32_cs";
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, 0, 4),
+        make_sys_arg(1, AirArgKind::ThreadIndexInSimdgroup),
+        make_sys_arg(2, AirArgKind::SimdgroupIndexInThreadgroup),
+    };
+    LoweringOptions opts;
+    opts.capture_nir = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    size_t reduces = 0;
+    for (size_t at = res.nir_text.find("@reduce"); at != std::string::npos; at = res.nir_text.find("@reduce", at + 1))
+        ++reduces;
+    const bool flags_ok = (res.reflection.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) &&
+                          (res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !flags_ok || reduces < 2 ||
+        res.nir_text.find("@elect") != std::string::npos) {
+        std::fprintf(stderr, "[FAIL] compute simd32: st=%d flags=0x%x reduces=%zu err=%s\n", res.status,
+                     res.reflection.flags, reduces, res.error_detail.c_str());
+        if (std::getenv("NM_AIR_TEST_VERBOSE")) std::fprintf(stderr, "%s\n", res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] compute subgroup ops use virtual 32-lane SIMD-groups (%zu reduces)\n", reduces);
+    return true;
+}
 // 32. v24: Steam/Chromium ANGLE empty inline asm (`__asm__("")`) no-op lowering + Contract 7 rejection
 bool test_v24_inline_asm_noop_and_contract7_guard(struct ir3_compiler *ir3) {
     auto run_case = [&](const std::string &asm_str, const std::string &constr_str,
@@ -5803,10 +5949,10 @@ bool test_v24_mtlb_v22_without_mdsz() {
 }
 
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
-    // 1. Verify current v115 AIR cache revision string prefix (A740 & A750).
+    // 1. The revision starts with the version of the compiler (A740 & A750).
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v116-", 16) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v116-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, NM_AIR_COMPILER_VERSION "-", sizeof(NM_AIR_COMPILER_VERSION)) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected " NM_AIR_COMPILER_VERSION "-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 
@@ -7350,10 +7496,11 @@ static bool test_v35_amplification_and_vfx_weather_fixes(ir3_compiler *ir3) {
                          fs_dev.status, fs_dev.error_detail.c_str(), fs_dev.disasm_text.c_str());
             return false;
         }
-        // ConstantBuffer (UBO, as=2, size=64) must NOT misuse resinfo.b on UBO descriptor!
+        // ConstantBuffer (UBO, as=2, size=64) must NOT misuse resinfo.b on UBO descriptor! It is a reference: never null, no query.
         auto vs_ubo = run_null_buf_cmp(AirStage::Vertex, 2u, 64u, 1u, false, 32u);
-        if (vs_ubo.status == NM_AIR_OK) {
-            std::fprintf(stderr, "[FAIL] v35 expected VS ConstantBuffer null check to fail closed\n");
+        if (vs_ubo.status != NM_AIR_OK || vs_ubo.disasm_text.find("resinfo") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v35 VS ConstantBuffer null check: st=%d err=%s\n%s\n",
+                         vs_ubo.status, vs_ubo.error_detail.c_str(), vs_ubo.disasm_text.c_str());
             return false;
         }
     }
@@ -7816,14 +7963,15 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
         const uint32_t c0 = mb.add_const_int(ti32, 0);
         const uint32_t c1 = mb.add_const_int(ti32, 1);
         const uint32_t c2 = mb.add_const_int(ti32, 2);
-        const uint32_t h_zero   = mb.add_const_half_bits(tf16, 0x0000u); // 0.0h
-        const uint32_t h_one    = mb.add_const_half_bits(tf16, 0x3c00u); // 1.0h
-        const uint32_t h_0p1    = mb.add_const_half_bits(tf16, 0x2e66u); // 0.1h
-        const uint32_t h_0p0001 = mb.add_const_half_bits(tf16, 0x068eu); // 0.0001h
-        const uint32_t h_0p7    = mb.add_const_half_bits(tf16, 0x399au); // 0.7h
-        const uint32_t h_0p08   = mb.add_const_half_bits(tf16, 0x2d1fu); // 0.08h
-        const uint32_t h_0p04   = mb.add_const_half_bits(tf16, 0x291fu); // 0.04h
+        const uint32_t h_zero   = mb.add_const_float_bits(tf16, 0x0000u); // 0.0h
+        const uint32_t h_one    = mb.add_const_float_bits(tf16, 0x3c00u); // 1.0h
+        const uint32_t h_0p1    = mb.add_const_float_bits(tf16, 0x2e66u); // 0.1h
+        const uint32_t h_0p0001 = mb.add_const_float_bits(tf16, 0x068eu); // 0.0001h
+        const uint32_t h_0p7    = mb.add_const_float_bits(tf16, 0x399au); // 0.7h
+        const uint32_t h_0p08   = mb.add_const_float_bits(tf16, 0x2d1fu); // 0.08h
+        const uint32_t h_0p04   = mb.add_const_float_bits(tf16, 0x291fu); // 0.04h
 
+        mb.mod.fast_math_enabled = true; // Without, a division of halves has its own exact code (test_air_exec) and no rcp of a half anyway
         mb.begin_func_body(fidx, 1);
         const auto &args = mb.mod.functions[fidx].arg_value_ids;
         auto load_in = [&](uint32_t idx_c) -> uint32_t {
@@ -7910,13 +8058,14 @@ static bool test_v118_fp16_ftz_div_widening(ir3_compiler *ir3) {
     // Part 2: Constant normal FP16 divisor (`x / 2.0h`) must stay native FP16 (`mul.f hr`, 0 `rcp`).
     {
         ModBuilder mb;
+        mb.mod.fast_math_enabled = true;
         const uint32_t tv = mb.t_void();
         const uint32_t ti32 = mb.t_int(32);
         const uint32_t tf16 = mb.t_half();
         const uint32_t tp_f16 = mb.t_ptr(tf16, 1);
         const uint32_t main_t = mb.t_fn(tv, {tp_f16, tp_f16, ti32});
         const uint32_t fidx = mb.add_func("v118_fp16_const_div_cs", main_t, false);
-        const uint32_t h_two = mb.add_const_half_bits(tf16, 0x4000u); // 2.0h
+        const uint32_t h_two = mb.add_const_float_bits(tf16, 0x4000u); // 2.0h
 
         mb.begin_func_body(fidx, 1);
         const auto &args = mb.mod.functions[fidx].arg_value_ids;
@@ -7970,20 +8119,24 @@ int main() {
     std::printf("test_air_v6_unit (non-Mesa subset): failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 #else
-    struct fd_dev_id dev_id{};
-    dev_id.chip_id = NM_AIR_CHIP_ADRENO_740;
-    const struct fd_dev_info *info = fd_dev_info_raw(&dev_id);
-    if (!info) return 1;
-    struct ir3_compiler_options opts{};
-    opts.disable_cache = true;
-    opts.push_ubo_with_preamble = true;
-    opts.bindless_fb_read_descriptor = -1;
-    opts.bindless_fb_read_slot = -1;
-    opts.storage_16bit = info->props.storage_16bit;
-    opts.storage_8bit = false;
-    opts.uche_trap_base = 0x0001fffffffff000ull;
-    struct ir3_compiler *ir3 = ir3_compiler_create(nullptr, &dev_id, info, &opts);
-    if (!ir3) return 1;
+    const auto compiler_for = [](uint32_t chip) -> struct ir3_compiler * {
+        struct fd_dev_id dev_id{};
+        dev_id.chip_id = chip;
+        const struct fd_dev_info *info = fd_dev_info_raw(&dev_id);
+        if (!info) return nullptr;
+        struct ir3_compiler_options opts{};
+        opts.disable_cache = true;
+        opts.push_ubo_with_preamble = true;
+        opts.bindless_fb_read_descriptor = -1;
+        opts.bindless_fb_read_slot = -1;
+        opts.storage_16bit = info->props.storage_16bit;
+        opts.storage_8bit = false;
+        opts.uche_trap_base = 0x0001fffffffff000ull;
+        return ir3_compiler_create(nullptr, &dev_id, info, &opts);
+    };
+    // The two generations have their own passes (tuned_passes_on): tests of code that differs ask both.
+    struct ir3_compiler *ir3 = compiler_for(NM_AIR_CHIP_ADRENO_740), *ir3_829 = compiler_for(NM_AIR_CHIP_ADRENO_829);
+    if (!ir3 || !ir3_829) return 1;
     glsl_type_singleton_init_or_ref();
 
     int failures = 0;
@@ -7999,7 +8152,7 @@ int main() {
     if (!test_v8_half_vs_io_and_flat_fs(ir3)) ++failures;
     if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;
     if (!test_v8_branch_local_ptr_and_cond_ctor_fc(ir3)) ++failures;
-    if (!test_v9_ssbo_no8bit_and_unaligned(ir3)) ++failures;
+    if (!test_v9_ssbo_no8bit_and_unaligned(ir3, NM_AIR_CHIP_ADRENO_740) || !test_v9_ssbo_no8bit_and_unaligned(ir3_829, NM_AIR_CHIP_ADRENO_829)) ++failures;
     if (!test_v10_constant_buffer_size_routing(ir3)) ++failures;
     if (!test_v10_median3_intrinsics(ir3)) ++failures;
     if (!test_v10_local_alloca_dyn_ptr_load_and_store(ir3)) ++failures;
@@ -8008,11 +8161,14 @@ int main() {
     if (!test_sibling_mtlb_visible_functions()) ++failures;
     if (!test_linked_fn_itanium_and_specialized_names()) ++failures;
     if (!test_sccp_fc_pruning_cyclic_cfg(ir3)) ++failures;
-    if (!test_fc_harvest_log()) ++failures;
-    if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
+    if (!test_resource_array_args_and_texture_provenance(ir3, NM_AIR_CHIP_ADRENO_740) || !test_resource_array_args_and_texture_provenance(ir3_829, NM_AIR_CHIP_ADRENO_829)) ++failures;
     if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
     if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
     if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
+    if (!test_recursive_argument_buffer()) ++failures;
+    if (!test_switched_arguments()) ++failures;
+    if (!test_patch_attributes()) ++failures;
+    if (!test_visible_function_parameters()) ++failures;
     if (!test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(ir3)) ++failures;
     if (!test_r3_bf16_and_dyn_tg_layout(ir3)) ++failures;
     if (!test_r5_fs_primid_vpc_and_pack_pread(ir3)) ++failures;
@@ -8046,7 +8202,7 @@ int main() {
             ncall.callee_val_id = mb.mod.functions[nidx].value_id;
             ncall.operands = {tex_val};
             const uint32_t ns_i = mb.emit(fidx, 0, ncall);
-            AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {ns_i};
+            AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 5; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {ns_i};
             const uint32_t ns_f = mb.emit(fidx, 0, cvt);
             const uint32_t c3 = mb.add_const_int(ti32, 3);
             AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tv4f; ins.operands = {col, ns_f, c3};
@@ -8130,7 +8286,7 @@ int main() {
             const uint32_t smask = mb.mod.functions[fidx].arg_value_ids[1];
             AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; /* Add */ add.type_id = ti32; add.operands = {sid, smask};
             const uint32_t sum = mb.emit(fidx, 0, add);
-            AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {sum};
+            AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 5; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {sum};
             const uint32_t fsum = mb.emit(fidx, 0, cvt);
             const uint32_t cz4 = mb.add_const_null(tv4f);
             const uint32_t c0 = mb.add_const_int(ti32, 0);
@@ -8287,12 +8443,14 @@ int main() {
         }
     }
 
-    if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
-    if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
+    if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3, NM_AIR_CHIP_ADRENO_740) || !test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3_829, NM_AIR_CHIP_ADRENO_829)) ++failures;
+    if (!test_v22_fp16_and_fast_derivatives(ir3, NM_AIR_CHIP_ADRENO_740) || !test_v22_fp16_and_fast_derivatives(ir3_829, NM_AIR_CHIP_ADRENO_829)) ++failures;
     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
     if (!test_air_mad_intrinsics(ir3)) ++failures;
+    if (!test_vfx_inputs(ir3)) ++failures;
     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
     if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
+    if (!test_compute_simd32_subgroups(ir3)) ++failures;
     if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;
     if (!test_v24_bitcode_inlineasm_and_old_mdnode()) ++failures;
     if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
@@ -8315,6 +8473,7 @@ int main() {
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
+    ir3_compiler_destroy(ir3_829);
     std::printf("test_air_v6_unit: failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 #endif

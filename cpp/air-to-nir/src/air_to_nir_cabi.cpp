@@ -847,8 +847,8 @@ constexpr uint32_t kMtlDataBool    = 53u;
 constexpr uint32_t kMtlDataTexture = 58u;
 constexpr uint32_t kMtlDataSampler = 59u;
 constexpr uint32_t kMtlDataPointer = 60u;
-constexpr uint32_t kMtlDataLong    = 103u;
-constexpr uint32_t kMtlDataULong   = 107u;
+constexpr uint32_t kMtlDataLong    = 81u;
+constexpr uint32_t kMtlDataULong   = 85u;
 constexpr uint32_t kMtlDataVft     = 115u;
 
 constexpr uint32_t kReflNoneIdx = 0xFFFFFFFFu;
@@ -1055,10 +1055,20 @@ struct ReflArenaBuilder {
         return n;
     }
 
+    static NmAirReflTypeNode make_struct_node(const std::string &name) {
+        NmAirReflTypeNode n = make_empty_node(kMtlDataStruct);
+        std::snprintf(n.type_name, sizeof(n.type_name), "%s", name.c_str());
+        return n;
+    }
+
     uint32_t build_from_air_type(uint32_t tid, int depth) {
         if (depth > 16 || tid >= mod.types.size()) return kReflNoneIdx;
         const nm::air::AirType &t = mod.types[tid];
         if (t.kind == nm::air::TypeKind::Struct) {
+            const auto [known, first] = struct_node_of_type.try_emplace(tid, static_cast<uint32_t>(types.size()));
+            const uint32_t self = known->second;
+            if (!first) return self;
+            push_node(make_struct_node(t.name.rfind("struct.", 0) == 0 ? t.name.substr(7) : t.name));
             std::vector<NmAirReflStructMember> local_m;
             local_m.reserve(t.fields.size());
             for (size_t fi = 0; fi < t.fields.size(); ++fi) {
@@ -1075,12 +1085,12 @@ struct ReflArenaBuilder {
                 }
                 local_m.push_back(sm);
             }
-            NmAirReflTypeNode sn = make_empty_node(kMtlDataStruct);
+            NmAirReflTypeNode &sn = types[self];
             sn.member_start = static_cast<uint32_t>(members.size());
             sn.member_count = static_cast<uint32_t>(local_m.size());
             sn.data_size = mod.type_size_bytes(tid);
             members.insert(members.end(), local_m.begin(), local_m.end());
-            return push_node(sn);
+            return self;
         }
         if (t.kind == nm::air::TypeKind::Array) {
             const uint32_t elem_idx = build_from_air_type(t.elem_type, depth + 1);
@@ -1135,7 +1145,7 @@ struct ReflArenaBuilder {
             std::string tag;
             if (!md_str(ops[j], tag)) { ++j; continue; }
             if (tag == "air.struct_type_info" && j + 1u < ops.size()) {
-                elem_idx = build_from_struct_md(ops[j + 1u], static_cast<uint32_t>(stride), depth + 1);
+                elem_idx = build_from_struct_md(ops[j + 1u], elem_tn, static_cast<uint32_t>(stride), depth + 1);
                 j += 2u;
             } else if (tag == "air.array_type_info" && j + 1u < ops.size()) {
                 elem_idx = build_from_array_md(ops[j + 1u], static_cast<uint32_t>(stride), depth + 1);
@@ -1163,13 +1173,14 @@ struct ReflArenaBuilder {
         return push_node(an);
     }
 
-    uint32_t build_from_struct_md(uint32_t md_id, uint32_t hint_size, int depth) {
+    uint32_t build_from_struct_md(uint32_t md_id, const std::string &name, uint32_t hint_size, int depth) {
         if (depth > 16) return kReflNoneIdx;
         const auto *sti = get_md(md_id);
         if (!sti || sti->kind != nm::air::MdKind::Node) return kReflNoneIdx;
         const auto [known, first] = struct_node_of_md.try_emplace(md_id, static_cast<uint32_t>(types.size()));
         const uint32_t self = known->second;
         if (!first) return self;
+        push_node(make_struct_node(name));
         const auto &ops = sti->operands;
         std::vector<NmAirReflStructMember> local_m;
         uint32_t max_end = 0u;
@@ -1315,7 +1326,7 @@ struct ReflArenaBuilder {
                     sm.data_type = kMtlDataPointer;
                     uint32_t elem_idx = kReflNoneIdx;
                     if (child_struct_md != 0u) {
-                        elem_idx = build_from_struct_md(child_struct_md, ind_buf_size, depth + 1);
+                        elem_idx = build_from_struct_md(child_struct_md, tn, ind_buf_size, depth + 1);
                     } else if (child_array_md != 0u) {
                         elem_idx = build_from_array_md(child_array_md, ind_buf_size, depth + 1);
                     } else {
@@ -1332,7 +1343,7 @@ struct ReflArenaBuilder {
                     elem_type_idx = push_node(pn);
                 } else if (child_struct_md != 0u) {
                     sm.data_type = kMtlDataStruct;
-                    elem_type_idx = build_from_struct_md(child_struct_md, static_cast<uint32_t>(bs), depth + 1);
+                    elem_type_idx = build_from_struct_md(child_struct_md, tn, static_cast<uint32_t>(bs), depth + 1);
                 } else if (child_array_md != 0u) {
                     sm.data_type = kMtlDataArray;
                     elem_type_idx = build_from_array_md(child_array_md, static_cast<uint32_t>(bs), depth + 1);
@@ -1711,7 +1722,64 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     std::vector<NmAirStageInputAttribute> stage_inputs_out;
     args_out.reserve(entry->inputs.size());
 
+    // The node of what a buffer or threadgroup memory points to, and its size if the metadata does not say it.
+    auto pointee_node = [&](const nm::air::AirArgMeta &a, uint32_t pointee_tid, uint32_t &size) {
+        uint32_t idx = kReflNoneIdx;
+        const bool typed = pointee_tid < mod.types.size();
+        if (a.struct_type_info_md_id != 0u) {
+            idx = arena.build_from_struct_md(a.struct_type_info_md_id, a.type_name, size, 0);
+        } else if (a.array_type_info_md_id != 0u) {
+            idx = arena.build_from_array_md(a.array_type_info_md_id, size, 0);
+        } else if (typed && (mod.types[pointee_tid].kind == nm::air::TypeKind::Struct ||
+                             mod.types[pointee_tid].kind == nm::air::TypeKind::Array)) {
+            idx = arena.build_from_air_type(pointee_tid, 0);
+        }
+        if (idx != kReflNoneIdx) {
+            if (size == 0u) size = arena.types[idx].data_size;
+            return idx;
+        }
+        uint32_t dt = parse_mtl_data_type_name(a.type_name);
+        if (dt == kMtlDataNone && typed) dt = infer_mtl_data_type_from_air_type(mod, pointee_tid);
+        NmAirReflTypeNode en = ReflArenaBuilder::make_empty_node(dt);
+        en.data_size = size;
+        return arena.push_node(en);
+    };
+
+    auto stage_input = [&](const nm::air::AirArgMeta &a, uint32_t patch) {
+        NmAirStageInputAttribute si{};
+        std::snprintf(si.name, sizeof(si.name), "%s", a.arg_name.c_str());
+        si.index = a.location_index;
+        (void)init.value(a.location_index_global_val_id, si.index);
+        si.active = !a.unused && !switched_off(init, a) ? 1u : 0u;
+        si.data_type = parse_mtl_data_type_name(a.type_name);
+        si.patch = patch;
+        return si;
+    };
+
     for (const auto &raw_a : entry->inputs) {
+        // Vertex stage inputs ([[attribute(N)]]) mirrored into stage_inputs
+        // with the same FC index/predicate evaluation as resource arguments. Fragment
+        // inputs are varyings, not stage inputs, and stay unreflected here.
+        if (raw_a.kind == nm::air::AirArgKind::VertexInput || raw_a.kind == nm::air::AirArgKind::PatchInput) {
+            NmAirStageInputAttribute si = stage_input(raw_a, raw_a.kind == nm::air::AirArgKind::PatchInput ? 1u : 0u);
+            if (si.data_type == kMtlDataNone && afn && raw_a.arg_index < afn->arg_type_ids.size()) {
+                const uint32_t atid = afn->arg_type_ids[raw_a.arg_index];
+                if (atid < mod.types.size()) {
+                    uint32_t tid = atid;
+                    if (mod.types[atid].kind == nm::air::TypeKind::Pointer &&
+                        !mod.types[atid].is_opaque_ptr) {
+                        tid = mod.types[atid].elem_type;
+                    }
+                    si.data_type = infer_mtl_data_type_from_air_type(mod, tid);
+                }
+            }
+            stage_inputs_out.push_back(si);
+            continue;
+        }
+        if (raw_a.kind == nm::air::AirArgKind::PatchControlPoints) {
+            for (const nm::air::AirArgMeta &field : raw_a.control_point_fields) stage_inputs_out.push_back(stage_input(field, 2u));
+            continue;
+        }
         if (raw_a.kind != nm::air::AirArgKind::Buffer &&
             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
             raw_a.kind != nm::air::AirArgKind::Texture &&
@@ -1727,6 +1795,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         std::snprintf(ra.name, sizeof(ra.name), "%s", raw_a.arg_name.c_str());
         ra.buffer_type_idx = kReflNoneIdx;
         ra.pointer_type_idx = kReflNoneIdx;
+        ra.type_idx = kReflNoneIdx;
         ra.index = raw_a.location_index;
         (void)init.value(raw_a.location_index_global_val_id, ra.index);
 
@@ -1763,6 +1832,9 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                 if (sz == 0u) sz = mod.type_size_bytes(pointee_tid);
             }
             ra.threadgroup_alignment = std::max<uint32_t>(1u, align);
+            const uint32_t pt_idx = pointee_node(raw_a, pointee_tid, sz);
+            ra.buffer_data_type = arena.types[pt_idx].data_type;
+            if (ra.buffer_data_type == kMtlDataStruct || ra.buffer_data_type == kMtlDataArray) ra.buffer_type_idx = pt_idx;
             ra.threadgroup_data_size = sz;
         } else if (raw_a.kind == nm::air::AirArgKind::Buffer ||
                    raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) {
@@ -1778,31 +1850,9 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             }
             ra.buffer_alignment = std::max<uint32_t>(1u, align);
 
-            uint32_t pt_idx = kReflNoneIdx;
-            if (raw_a.struct_type_info_md_id != 0u) {
-                pt_idx = arena.build_from_struct_md(raw_a.struct_type_info_md_id, sz, 0);
-            } else if (raw_a.array_type_info_md_id != 0u) {
-                pt_idx = arena.build_from_array_md(raw_a.array_type_info_md_id, sz, 0);
-            } else if (pointee_tid < mod.types.size() &&
-                       (mod.types[pointee_tid].kind == nm::air::TypeKind::Struct ||
-                        mod.types[pointee_tid].kind == nm::air::TypeKind::Array)) {
-                pt_idx = arena.build_from_air_type(pointee_tid, 0);
-            }
-
-            if (pt_idx != kReflNoneIdx) {
-                ra.buffer_type_idx = pt_idx;
-                ra.buffer_data_type = arena.types[pt_idx].data_type;
-                if (sz == 0u) sz = arena.types[pt_idx].data_size;
-            } else {
-                uint32_t dt = parse_mtl_data_type_name(raw_a.type_name);
-                if (dt == kMtlDataNone && pointee_tid < mod.types.size()) {
-                    dt = infer_mtl_data_type_from_air_type(mod, pointee_tid);
-                }
-                ra.buffer_data_type = dt;
-                NmAirReflTypeNode en = ReflArenaBuilder::make_empty_node(dt);
-                en.data_size = sz;
-                pt_idx = arena.push_node(en);
-            }
+            const uint32_t pt_idx = pointee_node(raw_a, pointee_tid, sz);
+            ra.buffer_data_type = arena.types[pt_idx].data_type;
+            if (ra.buffer_data_type == kMtlDataStruct || ra.buffer_data_type == kMtlDataArray) ra.buffer_type_idx = pt_idx;
             ra.buffer_data_size = sz;
 
             NmAirReflTypeNode pn = ReflArenaBuilder::make_empty_node(kMtlDataPointer);
@@ -1812,7 +1862,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             pn.access = ra.access;
             pn.is_argument_buffer = (raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) ? 1u : 0u;
             pn.is_constant_buffer = (raw_a.address_space == 2u) ? 1u : 0u;
-            ra.pointer_type_idx = arena.push_node(pn);
+            ra.type_idx = ra.pointer_type_idx = arena.push_node(pn);
         } else if (raw_a.kind == nm::air::AirArgKind::Texture) {
             ra.type = kMtlArgTexture;
             ra.access = map_air_access_to_mtl(raw_a.access);
@@ -1825,6 +1875,12 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                 ra.is_depth_texture = raw_a.tex_depth ? 1u : 0u;
                 ra.is_multisampled = (raw_a.tex_dim == 6u) ? 1u : 0u;
             }
+            NmAirReflTypeNode tn = ReflArenaBuilder::make_empty_node(kMtlDataTexture);
+            tn.access = ra.access;
+            tn.texture_type = ra.texture_type;
+            tn.texture_data_type = ra.texture_data_type;
+            tn.is_depth_texture = ra.is_depth_texture;
+            ra.type_idx = arena.push_node(tn);
         } else if (raw_a.kind == nm::air::AirArgKind::Sampler) {
             ra.type = kMtlArgSampler;
             ra.access = kMtlAccessReadOnly;
@@ -1848,6 +1904,30 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
     out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
     out_refl->stage_inputs = dup_vec(stage_inputs_out, &out_refl->stage_input_count, oom);
+    out_refl->return_type_idx = kReflNoneIdx;
+    if (oom) {
+        nm_air_free_inspected_reflection(out_refl);
+        return NM_AIR_ERR_OUT_OF_MEMORY;
+    }
+    return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_metallib_inspect_visible_function(const uint8_t *metallib_bytes,
+                                                     size_t metallib_size,
+                                                     const char *function_name,
+                                                     NmAirInspectedReflection *out_refl) {
+    if (!metallib_bytes || !function_name || !out_refl) return NM_AIR_ERR_INVALID_ARGUMENT;
+    std::memset(out_refl, 0, sizeof(*out_refl));
+    nm::airr::Buffer table{};
+    if (!nm::airr::find_table(metallib_bytes, metallib_size, function_name, table)) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+    nm::airr::Reader r(table);
+    if (!r.read()) return NM_AIR_ERR_INVALID_MTLB;
+    bool oom = false;
+    out_refl->stage = NM_AIR_STAGE_VISIBLE;
+    out_refl->arguments = dup_vec(r.arguments, &out_refl->argument_count, oom);
+    out_refl->types = dup_vec(r.types, &out_refl->type_count, oom);
+    out_refl->members = dup_vec(r.members, &out_refl->member_count, oom);
+    out_refl->return_type_idx = r.result;
     if (oom) {
         nm_air_free_inspected_reflection(out_refl);
         return NM_AIR_ERR_OUT_OF_MEMORY;
