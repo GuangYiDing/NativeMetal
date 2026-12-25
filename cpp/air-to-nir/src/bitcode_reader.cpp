@@ -2153,6 +2153,15 @@ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::st
     }
     BitcodeParser parser(bc_ptr, bc_size, out);
     if (!parser.run(err)) return false;
+    // A simdgroup_event_t is a pointer to an opaque type that nobody looks into: a number that is zero for the null event.
+    for (AirType &t : out.types) {
+        if (t.kind != TypeKind::Pointer || t.is_opaque_ptr || t.elem_type >= out.types.size()) continue;
+        const AirType &to = out.types[t.elem_type];
+        if (to.kind != TypeKind::Opaque || to.name.find("simdgroup_event") == std::string::npos) continue;
+        t = AirType{};
+        t.kind = TypeKind::Integer;
+        t.bit_width = 64;
+    }
     out.precompute_type_layouts();
     return true;
 }

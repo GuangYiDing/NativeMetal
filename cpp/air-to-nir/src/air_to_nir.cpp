@@ -693,6 +693,8 @@ public:
             meta_.bindings.push_back(vb);
         }
 
+        // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
+        if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
         if (mip_write_tex_index_ >= 0) {
             NmAirBinding mb{};
             mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;

@@ -238,6 +238,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::ThreadgroupPosInGrid;
         } else if (key == "air.threads_per_threadgroup") {
             arg.kind = AirArgKind::ThreadsPerThreadgroup;
+        } else if (key == "air.dispatch_threads_per_threadgroup") {
+            arg.kind = AirArgKind::DispatchThreadsPerThreadgroup;
+        } else if (key == "air.dispatch_simdgroups_per_threadgroup") {
+            arg.kind = AirArgKind::DispatchSimdgroupsPerThreadgroup;
+        } else if (key == "air.dispatch_quadgroups_per_threadgroup") {
+            arg.kind = AirArgKind::DispatchQuadgroupsPerThreadgroup;
         } else if (key == "air.threadgroups_per_grid") {
             arg.kind = AirArgKind::ThreadgroupsPerGrid;
         } else if (key == "air.thread_index_in_threadgroup") {

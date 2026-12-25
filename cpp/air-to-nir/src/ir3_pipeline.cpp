@@ -13049,6 +13049,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    // A barrier needs all waves of its threadgroup on the GPU at once, and they are started in groups of wave_step: what the
+    // branch stack leaves beyond the last whole group (512 / 38 = 13 waves, of which 12) cannot hold a threadgroup.
+    unsigned usable_waves = nm_waves(v);
+    if (entry.stage == AirStage::Compute && v->has_barrier) usable_waves -= usable_waves % wave_step;
+    if (entry.stage == AirStage::Compute && usable_waves == 0u) {
+        ir3_shader_destroy(shader);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = "no room for a threadgroup with a barrier";
+        return res;
+    }
+
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -13077,7 +13088,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
-    refl.max_waves = v->info.max_waves;
+    refl.max_waves = usable_waves;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
