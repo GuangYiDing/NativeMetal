@@ -2186,6 +2186,23 @@ static uint16_t nm_v2_owned_pixel_format(uint32_t chip_id, uint64_t mtl) {
     return (nm_xr10_is(mtl) && nm_v2_xr10_half_on(chip_id)) ? (uint16_t)NM_FMT_RGBA16_FLOAT : nm_v2_chip_pixel_format(chip_id, mtl);
 }
 
+// Bindless safety (methods of UniXNU/NativeMetal dc1a084, 6790a6d and PR #83, BSD-2-Clause-Patent; written fresh,
+// descriptor words from our Mesa pin). One word for the parts that make a wrong or empty bindless slot harmless:
+// a texture's gpuHandle is its resource id (the Tier-2 heap slot) and not its address, the Tier-2 heaps hold a legal empty
+// texture / default sampler in slot 0, in every never-used slot and in every slot given back (never all zero = format NONE),
+// the AIR compiler clamps a dynamic Tier-2 slot to the heap size (cpp/air-to-nir, same env), the graphics bindless bases are
+// written again after an IB1 split (cpp/pm4-a740, same env), and the preamble pass no longer hoists loads off argument
+// buffers (cpp/air-to-nir, same env). Default off: boot word nm-bindless-safe=1 -> NATIVE_METAL_BINDLESS_SAFE=1 at dylib
+// load, or that env var for one process. Off, every one of those paths is the old path. gen7 always has the part of this
+// file, as upstream wrote it for that chip.
+static bool nm_v2_bindless_safe_on(void) {
+    if (!nm_chip_is_gen8(nm_v2_desc_chip())) return true;
+    static const bool on = []() {
+        const char *e = getenv("NATIVE_METAL_BINDLESS_SAFE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 namespace nm_v2_t1 {
 static std::atomic<uint64_t> gBsHeapFills{0}, gBsSlotResets{0}, gBsHandleIds{0};
 }  // namespace nm_v2_t1
@@ -2214,6 +2231,7 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
     static uint32_t sCount = 0;
     const char *text = msg ? msg.UTF8String : nullptr;
     if (!text) text = "(no message)";
+    if (__builtin_expect(nm_v2_refuse_enc_on(), 0)) nm_v2_we1_first_problem(domain, (long)code, text);
     uint64_t h = 1469598103934665603ULL ^ (uint64_t)code; // FNV-1a over code + message
     for (const char *c = text; *c; ++c) h = (h ^ (uint8_t)*c) * 1099511628211ULL;
     BOOL fresh = NO;
@@ -5157,6 +5175,37 @@ static bool nm_v2_fbf_gmem_on(void) {
 static bool nm_v2_rb_drain_enabled(void) {
     static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
     return enabled;
+}
+// Every render pass WindowServer begins on the Adreno 840 is asked for in sysmem, as
+// upstream's own diagnostic switch NATIVE_METAL_FORCE_SYSMEM=1 asks it (renderCommandEncoderWithDescriptor: below;
+// UniXNU/NativeMetal f884d7e, MIT). The planner and the emitter then keep every such pass out of GMEM, framebuffer-fetch
+// passes included (they take the A840 sysmem drain). Upstream's switch is read per process from its
+// environment; on our tablet one test gave it to WindowServer only (kernel word exec_env=WindowServer:
+// NATIVE_METAL_FORCE_SYSMEM=1): late swaps 541 -> 184, GPU busy -29 %, about 70 fps, no new kind of damage. This makes
+// that shape the built-in default for the same process on the same chip. The method is Turnip's preference for sysmem
+// where binning does not pay (Mesa src/freedreno/vulkan/tu_autotune.cc, merge request 37802, MIT) and NativeMetal's
+// Adreno 750 sysmem rule (upstream pull request 64, MIT); without hardware VSC tile-visibility culling our GMEM path
+// replays every draw in every tile. Other processes and other chips keep upstream's choice (GMEM asked, the planner's
+// and the emitter's rules decide). NATIVE_METAL_FORCE_SYSMEM=1 keeps its upstream meaning in every process. The
+// default is off for one process with NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM=1, for every process with the boot word
+// nm-force-sysmem=0 (both give the build without it exactly). Pure decision, kept apart for the host reader test.
+static BOOL nm_v2_force_sysmem_decide(uint32_t chip_id, const char *prog) {
+    const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
+    if (env != nullptr && env[0] == '1') return YES;
+    if (!nm_chip_is_a8xx_gen2(chip_id)) return NO;
+    if (prog == nullptr || strcmp(prog, "WindowServer") != 0) return NO;
+    return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM", "nm-force-sysmem=0") ? YES : NO;
+}
+// Read once per process, after the device has set the chip (every caller holds a device). 1: this process's render
+// passes are asked for in sysmem; logged at the nmv2-pass-emit cadence on the A840 as
+//   nmv2-force-sysmem on=<0|1> (A840 WindowServer default; off: nm-force-sysmem=0)
+static BOOL nm_v2_force_sysmem(void) {
+    static BOOL sForceSysmem = NO;
+    static dispatch_once_t sForceSysmemOnce;
+    dispatch_once(&sForceSysmemOnce, ^{
+        sForceSysmem = nm_v2_force_sysmem_decide(nm_v2_desc_chip(), getprogname());
+    });
+    return sForceSysmem;
 }
 // The event signals of a split segment (-encodeSignalEvent: in the middle of a
 // command buffer) go to the queue's completion executor (-_dispatchCompletion:), as upstream NativeMetal 6a24ac4
@@ -10434,12 +10483,14 @@ nmv2_ios_root_unlocked:
             os_log(nm_v2_os_log(),
                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
-                   "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu",
+                   "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+                   "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu "
+                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu fbd=%llu",
                    n,
                    (unsigned long long)ps.gmem_emitted,
                    (unsigned long long)ps.sysmem_emitted,
                    (unsigned long long)ps.a740_high_tile_demoted,
-                   (unsigned long long)nm_pm4_a740_get_msaa_gmem_emitted(),
+                   (unsigned long long)msaaGmem,
                    (unsigned long long)fb.gmem_kept,
                    (unsigned long long)fb.sysmem_demoted,
                    (unsigned long long)poolH,
@@ -10457,7 +10508,319 @@ nmv2_ios_root_unlocked:
                    (unsigned long long)ncM,
                    (unsigned long long)transH,
                    (unsigned long long)transM,
-                   (unsigned long long)slabA);
+                   (unsigned long long)slabA,
+                   (unsigned long long)a840Small,
+                   (unsigned long long)a840Fsync,
+                   (unsigned long long)a840Ubwc,
+                   (unsigned long long)a840Comp,
+                   (unsigned long long)a840Lrz,
+                   (unsigned long long)boTrimN,
+                   (unsigned long long)boTrimB,
+                   (unsigned long long)poolRi,
+                   (unsigned long long)poolRiB,
+                   (unsigned long long)poolStale,
+                   (unsigned long long)a840Fbd.drained_draws);
+            // The Adreno 840 sysmem-first rule (emitter.cpp a840_sysmem_first_mode), on its
+            // own line at the nmv2-pass-emit cadence so the rules anchored at that line's end stay valid:
+            //   nmv2-sysmem-first mode=<0|1|2> passes=<taken by the rule> scissor_gmem=<scissored, kept GMEM>
+            //                     gmem=<all GMEM passes> sysmem=<all sysmem passes> submits=<n>
+            if (statsGen8) {
+                NmPm4A840SysmemFirstStats sf{};
+                nm_pm4_a8xx_get_a840_sysmem_first(&sf);
+                os_log(nm_v2_os_log(), "nmv2-sysmem-first mode=%u passes=%llu scissor_gmem=%llu gmem=%llu sysmem=%llu submits=%u",
+                       sf.mode, (unsigned long long)sf.passes, (unsigned long long)sf.scissor_gmem,
+                       (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted, n);
+            }
+            // HW-VSC bin vs GMEM-replay split + few-draw demote takes, on its
+            // own line at the same cadence (pass-emit/sysmem-first lines untouched: verdict regexes anchor there).
+            //   nmv2-vsc bin=<VSC-binned GMEM passes> nonbin_gmem=<GMEM passes emitted without binning>
+            //            fewdraw=<few-draw demote takes> fewdraw_on=<demote enabled in this process>
+            // Appended learn=<cost-model demote takes> learn_on=<NM_A840_AUTOTUNE_LEARN=1 in
+            // this process> compvsc_on=<compositor VSC exception enabled (default on; off with
+            // NM_A840_COMPOSITOR_VSC=0 / nm-compositor-vsc=0)>. Appended fields keep the f22 rules'
+            // prefix regexes matching. lrz=<binned passes that filled the early depth table> lrz_stop=<of these, passes
+            // with a draw after which it is not written any more>.
+            if (statsGen8) {
+                const char *fdEnv = getenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE");
+                const char *lnEnv = getenv("NM_A840_AUTOTUNE_LEARN");
+                const char *cvEnv = getenv("NM_A840_COMPOSITOR_VSC");
+                os_log(nm_v2_os_log(),
+                       "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u learn=%llu learn_on=%u compvsc_on=%u lrz=%llu lrz_stop=%llu",
+                       (unsigned long long)nm_pm4_a8xx_get_hw_vsc_passes(),
+                       (unsigned long long)nm_pm4_a8xx_get_hw_vsc_nonvsc_gmem(),
+                       (unsigned long long)nm_pm4_a8xx_get_a840_fewdraw_sysmem(),
+                       (fdEnv && fdEnv[0] == '1') ? 0u : 1u,
+                       (unsigned long long)nm_pm4_a8xx_get_a840_autotune_learn_sysmem(),
+                       (lnEnv && lnEnv[0] == '1' && lnEnv[1] == '\0') ? 1u : 0u,
+                       (cvEnv && cvEnv[0] == '0') ? 0u : 1u,
+                       (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_passes(),
+                       (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_stopped());
+            }
+            // Who submits the command buffers of this program (WindowServer has rules of its own), at the 64th and every
+            // 1024th submission:
+            //   nmv2-commit offload_at=<nm_v2_commit_offload_ops> inline=<submitted by the thread that committed them>
+            //               queued=<submitted by the submit thread>
+            if (!nm_v2_is_window_server_proc() && (n == 64u || (n & 1023u) == 0u)) {
+                os_log(nm_v2_os_log(), "nmv2-commit offload_at=%u inline=%llu queued=%llu", nm_v2_commit_offload_ops(NO),
+                       (unsigned long long)self->_diagInlineSubmitCount.load(std::memory_order_relaxed),
+                       (unsigned long long)self->_diagQueuedSubmitCount.load(std::memory_order_relaxed));
+            }
+            // Census (log only, no demotion), same cadence and the same pass window as the lines above:
+            //   nmv2-zd clear_gmem=<0-draw passes that only clear, emitted GMEM> clear_sys=<same, SYSMEM>
+            //           empty_gmem=<0-draw passes with nothing to clear, GMEM> empty_sys=<same, SYSMEM>
+            //           gmem_tiles=<active tiles summed over the 0-draw GMEM passes> passes=<all passes emitted>
+            // If clear + empty per frame is more than 0, the demotion rule (nm-empty-demote) is the next step; if it is 0
+            // there is nothing to demote. Off: nm-zd-census=0 / NATIVE_METAL_DISABLE_ZD_CENSUS=1 (no line, no counting).
+            if (statsGen8) {
+                NmPm4A840ZeroDrawStats zd{};
+                nm_pm4_a8xx_get_a840_zero_draw(&zd);
+                if (zd.enabled != 0u) {
+                    os_log(nm_v2_os_log(),
+                           "nmv2-zd clear_gmem=%llu clear_sys=%llu empty_gmem=%llu empty_sys=%llu gmem_tiles=%llu passes=%llu",
+                           (unsigned long long)zd.gmem_clear, (unsigned long long)zd.sysmem_clear,
+                           (unsigned long long)zd.gmem_empty, (unsigned long long)zd.sysmem_empty,
+                           (unsigned long long)zd.gmem_tiles,
+                           (unsigned long long)(ps.gmem_emitted + ps.sysmem_emitted));
+                }
+            }
+            // The commit CPU time (see recordCommitTime above).
+            const uint64_t ctN = sCommitTimeN.load(std::memory_order_relaxed);
+            os_log(nm_v2_os_log(), "nmv2-commit-time on=%u commits=%llu mean_us=%llu max_us=%llu over2ms=%llu over8ms=%llu",
+                   sCommitTimeOn ? 1u : 0u, (unsigned long long)ctN,
+                   (unsigned long long)(ctN ? (sCommitTimeSumNs.load(std::memory_order_relaxed) / ctN / 1000ULL) : 0ULL),
+                   (unsigned long long)(sCommitTimeMaxNs.load(std::memory_order_relaxed) / 1000ULL),
+                   (unsigned long long)sCommitTimeOver2.load(std::memory_order_relaxed),
+                   (unsigned long long)sCommitTimeOver8.load(std::memory_order_relaxed));
+            // per-pass-class GPU time attribution (Rust FFI buckets; see
+            // classify_gpu_class there), one cumulative line per 10 s on the
+            // commit-time cadence, WindowServer only. Measurement only: the
+            // buckets come from existing submit->retire observations, with no
+            // extra fences, ring writes or PM4 timestamp writes (the pass
+            // profiler stays opt-in). Off: nm-gpu-class=0 -> zeros.
+            {
+                const char *prog = getprogname();
+                if (prog && strcmp(prog, "WindowServer") == 0) {
+                    static std::atomic<uint64_t> sGpuClassLastNs{0ULL};
+                    const uint64_t nowNsG = nm_v2_uptime_ns();
+                    uint64_t prevG = sGpuClassLastNs.load(std::memory_order_relaxed);
+                    if ((prevG == 0ULL || nowNsG >= prevG + 10000000000ULL) &&
+                        sGpuClassLastNs.compare_exchange_strong(prevG, nowNsG, std::memory_order_relaxed)) {
+                        NmV2TelemetrySnapshot gsnap{};
+                        if (nm_v2_device_get_telemetry(self->_dev, &gsnap) == NM_V2_OK) {
+                            os_log(nm_v2_os_log(),
+                                   "nmv2-gpu-class sysmem-scissored=%llu/%llu/%llu sysmem-fb-fetch=%llu/%llu/%llu blur/vfx=%llu/%llu/%llu copy/blit=%llu/%llu/%llu clear-only=%llu/%llu/%llu other=%llu/%llu/%llu",
+                                   (unsigned long long)gsnap.gpu_class_sysmem_scissored_n,
+                                   (unsigned long long)gsnap.gpu_class_sysmem_scissored_sum_us,
+                                   (unsigned long long)gsnap.gpu_class_sysmem_scissored_max_us,
+                                   (unsigned long long)gsnap.gpu_class_sysmem_fb_fetch_n,
+                                   (unsigned long long)gsnap.gpu_class_sysmem_fb_fetch_sum_us,
+                                   (unsigned long long)gsnap.gpu_class_sysmem_fb_fetch_max_us,
+                                   (unsigned long long)gsnap.gpu_class_blur_vfx_n,
+                                   (unsigned long long)gsnap.gpu_class_blur_vfx_sum_us,
+                                   (unsigned long long)gsnap.gpu_class_blur_vfx_max_us,
+                                   (unsigned long long)gsnap.gpu_class_copy_blit_n,
+                                   (unsigned long long)gsnap.gpu_class_copy_blit_sum_us,
+                                   (unsigned long long)gsnap.gpu_class_copy_blit_max_us,
+                                   (unsigned long long)gsnap.gpu_class_clear_only_n,
+                                   (unsigned long long)gsnap.gpu_class_clear_only_sum_us,
+                                   (unsigned long long)gsnap.gpu_class_clear_only_max_us,
+                                   (unsigned long long)gsnap.gpu_class_other_n,
+                                   (unsigned long long)gsnap.gpu_class_other_sum_us,
+                                   (unsigned long long)gsnap.gpu_class_other_max_us);
+                            // S10G-N gain-active proof (log only, same 10 s WindowServer line cadence):
+                            // the empty-submit elide counter and the on/off state of every lane-N switch
+                            // as this process sees it after the boot-word bridges ran (1 = gain on).
+                            auto nmxOn = [](const char *env) -> unsigned {
+                                const char *e = getenv(env);
+                                return (e && e[0] == '1') ? 0u : 1u;
+                            };
+                            os_log(nm_v2_os_log(),
+                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u scoped_fence=%u cache_clean_only=%u fast_submit_end=%u ro_prune=%u shcache_guard=%u",
+                                   (unsigned long long)gsnap.elided_empty,
+                                   nmxOn("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
+                                   nmxOn("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
+                                   nmxOn("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC"),
+                                   nmxOn("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV"),
+                                   nmxOn("NATIVE_METAL_DISABLE_GPU_CLASS"),
+                                   nm_v2_id_mock_on() ? 1u : 0u,
+                                   nmxOn("NATIVE_METAL_DISABLE_SEED_CACHE"),
+                                   nmxOn("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES"),
+                                   nmxOn("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER"),
+                                   nmxOn("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC"),
+                                   nmxOn("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY"),
+                                   nmxOn("NATIVE_METAL_DISABLE_FAST_SUBMIT_END"),
+                                   // The state the compiler and the cache probe read
+                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RO_PRUNE", "nm-ro-prune=0") ? 1u : 0u,
+                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0") ? 1u : 0u);
+                            // The state of each switch as this process sees it (log only).
+                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u present_short=%u rt_submit=%u",
+                                   nm_v2_event_fix_on() ? 1u : 0u,
+                                   nmxOn("NATIVE_METAL_DISABLE_WFI_DEDUP"),
+                                   nmxOn("NATIVE_METAL_DISABLE_PRESENT_SHORT"),
+                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u);
+                            // The state of each switch as this process sees it (log only).
+                            os_log(nm_v2_os_log(), "nmv2-w3 heap_small_tile=%u ubo_stage=%u ccu_guard=%u",
+                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0") ? 1u : 0u,
+                                   nm_v2_ubo_stage_on() ? 1u : 0u,
+                                   nmxOn("NATIVE_METAL_DISABLE_CCU_GUARD"));
+                            // The state of each switch as this process sees it (log only).
+                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u wave=%u cs_tpg=%u ws_offload=%u",
+                                   nmxOn("NATIVE_METAL_DISABLE_AIR_LICM"),
+                                   nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"),
+                                   nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
+                                   nm_v2_ws_offload_on() ? 1u : 0u);
+                            // The state of each word that only programs use (log only; Weather, Photos). It never changes: once.
+                            static std::atomic<bool> sAppsLogged{false};
+                            if (!sAppsLogged.exchange(true, std::memory_order_relaxed)) {
+                                os_log(nm_v2_os_log(), "nmv2-apps depth_mips=%u vfx=%u commit_wait=%u xr10=%u",
+                                       nm_v2_depth_mips_on() ? 1u : 0u, nm_v2_vfx_on() ? 1u : 0u,
+                                       nm_v2_commit_wait_in(false) ? 1u : 0u, nm_v2_xr10_apps_on() ? 1u : 0u);
+                            }
+                            // The state of each switch as this process sees it (log only).
+                            os_log(nm_v2_os_log(),
+                                   "nmv2-wb encode_sched=%u ref_policy=%d ref_prio=%d adopted=%u refused=%u qprio_forwards=%u",
+                                   nm_v2_encode_sched_on() ? 1u : 0u,
+                                   (int)nm_v2_rt_sync::gEncodeSchedRef.policy.load(std::memory_order_relaxed),
+                                   (int)nm_v2_rt_sync::gEncodeSchedRef.priority.load(std::memory_order_relaxed),
+                                   nm_v2_rt_sync::gEncodeSchedRef.adopted.load(std::memory_order_relaxed),
+                                   nm_v2_rt_sync::gEncodeSchedRef.refused.load(std::memory_order_relaxed),
+                                   g_nmv2_wb_qprio_forwards.load(std::memory_order_relaxed));
+                            os_log(nm_v2_os_log(),
+                                   "nmv2-wb-dh on=%u state=%d marked=%llu taken=%llu ended=%llu abandoned=%llu sync=%llu refused=%llu lost=%llu pace_timeouts=%llu",
+                                   nm_v2_dh_on() ? 1u : 0u, (int)nm_v2_dh::gState.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gMarked.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gTaken.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gEnded.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gAbandoned.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gSync.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gRefused.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gLost.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_dh::gPaceTimeouts.load(std::memory_order_relaxed));
+                            // The state of each switch as this process sees it (log only).
+                            os_log(nm_v2_os_log(), "nmv2-we1-u2 refuse_enc=%u refused_encoders=%llu draws_no_pipeline=%llu",
+                                   nm_v2_refuse_enc_on() ? 1u : 0u,
+                                   (unsigned long long)nm_v2_we1::gRefusedEncoders.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_we1::gDrawsNoPipeline.load(std::memory_order_relaxed));
+                            // The state of each switch as this process sees it (log only).
+                            // R1 (A840 only): pipeline binds that had a colour output masked off because the pass left its
+                            // attachment nil, and of those the binds that skipped the pre-baked draw-state group.
+                            if (statsGen8) {
+                                NmPm4T1Stats t1s{};
+                                nm_pm4_a8xx_get_t1_stats(&t1s);
+                                os_log(nm_v2_os_log(), "nmv2-t1-r1 unbound_mrt=%u masked_binds=%llu sds_skipped=%llu",
+                                       t1s.unbound_mrt_enabled, (unsigned long long)t1s.unbound_mrt_binds,
+                                       (unsigned long long)t1s.unbound_mrt_sds_skips);
+                                os_log(nm_v2_os_log(), "nmv2-t1-r2 pm4 bindless_safe=%u restores=%llu slots_restored=%llu",
+                                       t1s.bindless_safe_enabled, (unsigned long long)t1s.bindless_restores,
+                                       (unsigned long long)t1s.bindless_slots_restored);
+                                static std::atomic<bool> sT1R1First{false};
+                                if (t1s.unbound_mrt_binds != 0u && !sT1R1First.exchange(true, std::memory_order_relaxed)) {
+                                    os_log(nm_v2_os_log(),
+                                           "nmv2-t1-r1 first nil colour attachment: a pipeline colour output was emitted as no format"
+                                           " (pid=%d)", (int)getpid());
+                                }
+                            }
+                            // Commit waits for open encoders (log only; this process, nmv2-apps above has the
+                            // programs' state). waits = commits that had to wait for an encoder open on another thread,
+                            // wait_ms their total, timeouts = those that gave up after 250 ms, open_pass_refused = plans
+                            // the FFI refused to take because a pass was still open.
+                            {
+                                uint64_t t1v[2] = {0, 0};
+                                const int32_t t1n = nm_v2_get_t1_stats(t1v, 2);
+                                os_log(nm_v2_os_log(),
+                                       "nmv2-t1-r3a commit_wait=%u waits=%llu wait_ms=%llu timeouts=%llu open_pass_refused=%llu",
+                                       nm_v2_commit_wait_on() ? 1u : 0u,
+                                       (unsigned long long)nm_v2_t1::gCommitWaits.load(std::memory_order_relaxed),
+                                       (unsigned long long)(nm_v2_t1::gCommitWaitNs.load(std::memory_order_relaxed) / 1000000ULL),
+                                       (unsigned long long)nm_v2_t1::gCommitWaitTimeouts.load(std::memory_order_relaxed),
+                                       (unsigned long long)((t1n >= 2) ? t1v[1] : 0ULL));
+                            }
+                            // Log only: the UI side of the bindless safety word. heap_fills = Tier-2 heaps filled with
+                            // the empty texture / default sampler at creation, slot_resets = slots given back that were
+                            // reset to it, handle_ids = texture gpuHandle reads answered with the resource id.
+                            os_log(nm_v2_os_log(), "nmv2-t1-r2 bindless_safe=%u heap_fills=%llu slot_resets=%llu handle_ids=%llu",
+                                   nm_v2_bindless_safe_on() ? 1u : 0u,
+                                   (unsigned long long)nm_v2_t1::gBsHeapFills.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_t1::gBsSlotResets.load(std::memory_order_relaxed),
+                                   (unsigned long long)nm_v2_t1::gBsHandleIds.load(std::memory_order_relaxed));
+                            // The state of each switch as this process sees it (log only).
+                            // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                            // is 0 until its patch lands. Kept so the line has the planned shape.
+                            {
+                                const char *gcEnv = getenv("NATIVE_METAL_GENERIC_CLEAR");
+                                const char *bv5Env = getenv("NATIVE_METAL_BINVS_STRIP");
+                                os_log(nm_v2_os_log(), "nmv2-w5 generic_clear=%u binvs_strip=%u concurrent_bin=%u",
+                                       (gcEnv && gcEnv[0] == '1') ? 1u : 0u,
+                                       (bv5Env && bv5Env[0] == '1') ? 1u : 0u, 0u);
+                            }
+                            // Path counter (lifetime): attachment aspects cleared by the A840 hardware
+                            // generic clear, and Clear aspects that kept the A2D clear while the word was on.
+                            if (statsGen8) {
+                                NmPm4GenericClearStats gcs{};
+                                nm_pm4_a8xx_get_generic_clear_stats(&gcs);
+                                os_log(nm_v2_os_log(), "nmv2-w5-clear on=%u hw=%llu fallback=%llu",
+                                       gcs.enabled, (unsigned long long)gcs.hw_clears,
+                                       (unsigned long long)gcs.fallback_clears);
+                            }
+                            // The state of each switch as this process sees it (log only).
+                            // lockfree_prep (G15) and unlocked_submit (G14) are the Rust device's own
+                            // switches; binvs_strip (G28) is NATIVE_METAL_BINVS_STRIP; concurrent_bin is 0
+                            // until its patch lands.
+                            {
+                                uint64_t w6[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+                                const int32_t w6n = nm_v2_device_get_w6_stats(self->_dev, w6, 9);
+                                const char *bvEnv = getenv("NATIVE_METAL_BINVS_STRIP");
+                                os_log(nm_v2_os_log(), "nmv2-w6 lockfree_prep=%u unlocked_submit=%u binvs_strip=%u concurrent_bin=%u",
+                                       (w6n >= 1 && w6[0]) ? 1u : 0u, (w6n >= 6 && w6[5]) ? 1u : 0u,
+                                       (bvEnv && bvEnv[0] == '1') ? 1u : 0u, 0u);
+                                // Path counter (lifetime): binning SDS segments compiled, binning-pass
+                                // pipeline binds with that segment, and binds that emitted it inline.
+                                if (statsGen8) {
+                                    NmPm4BinvsStats bvs{};
+                                    nm_pm4_a8xx_get_binvs_stats(&bvs);
+                                    os_log(nm_v2_os_log(), "nmv2-w7-binvs on=%u compiled=%llu bin_sds_binds=%llu vs_only_binds=%llu"
+                                           " strip_vs=%llu strip_fallback=%llu strip_compile_fail=%llu",
+                                           bvs.enabled, (unsigned long long)bvs.compiled,
+                                           (unsigned long long)bvs.bin_sds_binds,
+                                           (unsigned long long)bvs.vs_only_binds,
+                                           (unsigned long long)g_nm_v2_binvs_strip_used.load(std::memory_order_relaxed),
+                                           (unsigned long long)g_nm_v2_binvs_strip_fallback.load(std::memory_order_relaxed),
+                                           (unsigned long long)g_nm_v2_binvs_strip_compile_fail.load(std::memory_order_relaxed));
+                                }
+                                // Path counter (lifetime): submissions whose kernel call ran without the
+                                // device lock, of those pinned at submit, and submissions kept locked (no tunnel).
+                                if (w6n >= 9) {
+                                    os_log(nm_v2_os_log(), "nmv2-w6-submit on=%u unlocked=%llu pinned_at_submit=%llu no_tunnel=%llu",
+                                           w6[5] ? 1u : 0u, (unsigned long long)w6[6], (unsigned long long)w6[7],
+                                           (unsigned long long)w6[8]);
+                                }
+                                // Path counter (lifetime): batches prepared without the device lock,
+                                // of those redone under it (snapshot miss), and pins dropped without a submit
+                                // (of those, not covering the prepared leases).
+                                if (w6n >= 5) {
+                                    os_log(nm_v2_os_log(), "nmv2-w6-prep on=%u lockfree=%llu fallback=%llu unpinned=%llu uncovered=%llu",
+                                           w6[0] ? 1u : 0u, (unsigned long long)w6[1], (unsigned long long)w6[2],
+                                           (unsigned long long)w6[3], (unsigned long long)w6[4]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // mid-CB event signals routed through the completion executor.
+            os_log(nm_v2_os_log(), "nmv2-signal-fifo on=%u routed=%llu direct=%llu rt=%u",
+                   nm_v2_signal_fifo_enabled() ? 1u : 0u,
+                   (unsigned long long)g_nmv2SignalFifoRouted.load(std::memory_order_relaxed),
+                   (unsigned long long)g_nmv2SignalFifoDirect.load(std::memory_order_relaxed),
+                   g_nmv2SignalFifoRt.load(std::memory_order_relaxed));
+            // Whether this process's render passes are asked for in sysmem (A840 only).
+            if (nm_chip_is_a8xx_gen2(self->_devInfo.chip_id)) {
+                os_log(nm_v2_os_log(), "nmv2-force-sysmem on=%u (A840 WindowServer default; off: nm-force-sysmem=0)",
+                       nm_v2_force_sysmem() ? 1u : 0u);
+                // FastSync barriers on the A840 (ib_writer.cpp a840_fast_sync_enabled).
+                os_log(nm_v2_os_log(), "nmv2-fast-sync on=%d barriers=%llu (A840; off: nm-fast-sync=0)",
+                       nm_pm4_a8xx_a840_fast_sync_enabled(), (unsigned long long)a840Fsync);
+            }
         }
     };
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
@@ -14547,6 +14910,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
                                      outOffset:(uint64_t *)outOffset;
 - (void)_executeCommitOnSubmitQueue;
 - (void)_markScheduledOnSubmit;
+- (void)_takeTimesFor:(NmV2CommandBatch *)batch state:(NMV2DeviceState *)st;
 - (BOOL)_displayHoldTake;                        // YES with a ticket
 - (void)_displayHoldPace;
 - (void)_displayHoldRelease:(BOOL)submitted;     // end (submitted) or abandon an open ticket
@@ -14787,6 +15151,7 @@ struct NMV2PatchFactors {
 - (void)_flushViewportsAndScissors;
 - (void)_resetSubEncoderState;
 @end
+static NMV2PassTrace *nm_v2_trace_begin(NMV2CommandBuffer *cb, NMV2RenderCommandEncoder *enc, MTLRenderPassDescriptor *d);
 
 @interface NMV2DeferredRenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
 @public
@@ -29632,6 +29997,7 @@ static bool nm_v2_gpu_times_on(void) {
                     }
                     uint64_t segFence = 0;
                     BOOL segPreFault = NO;
+                    [self _takeTimesFor:seg->_batch state:st];
                     const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
                                                                   batch:seg->_batch
                                                                outFence:&segFence
@@ -29964,6 +30330,7 @@ static bool nm_v2_gpu_times_on(void) {
             _committingTailBatch = YES;
         }
         BOOL tailPreFault = NO;
+        [self _takeTimesFor:_batch state:st];
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
                                              batch:_batch
                                           outFence:&submittedFence
@@ -33273,6 +33640,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_fbDirtyFullRt = NO;
     enc->_fbDirtyMask = 0u;
     enc->_ended = NO;
+    enc->_trace = nm_v2_trace_begin(self, enc, desc);
     _diagLastRpW = rp.render_width;
     _diagLastRpH = rp.render_height;
     _diagLastRpMrt = rp.color_count;
@@ -38349,6 +38717,48 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      indirectOffset:indirectBufferOffset
               threadsPerThreadgroup:threadsPerThreadgroup];
 }
+// ICB execution was a silent zero-stub; fail loudly
+// like the render-side verbs (error log + command-buffer error) instead of dropping
+// the dispatch with a "successful" completion.
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                      withRange:(NSRange)executionRange {
+    if (nm_v2_icb_on()) {
+        nm_v2_icb_execute_compute(self, indirectCommandBuffer, {executionRange, nil, 0u});
+        return;
+    }
+    nm_v2_oslog_err("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
+                    "ICB execution (executeCommandsInBuffer:withRange:) is unsupported");
+    nm_v2_diag_logf("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
+                    "ICB execution (executeCommandsInBuffer:withRange:) is unsupported");
+    if (_cmdBuf) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"ICB execution (executeCommandsInBuffer:withRange:) is unsupported");
+            }
+        }
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                   indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (nm_v2_icb_on()) {
+        nm_v2_icb_execute_compute(self, indirectCommandBuffer, {{0u, 0u}, indirectRangeBuffer, indirectBufferOffset});
+        return;
+    }
+    nm_v2_oslog_err("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
+                    "ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported");
+    nm_v2_diag_logf("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
+                    "ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported");
+    if (_cmdBuf) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported");
+            }
+        }
+    }
+}
 - (void)updateFence:(id<MTLFence>)fence {
     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
     NMV2Fence *f = (NMV2Fence *)fence;
@@ -38376,6 +38786,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 @end
 
 #include "NMV2PassTrace.inc"
+
 @implementation NMV2RenderCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -39504,6 +39915,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NM_CPUPROF_SCOPE(kNmProfDraw);
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+    if (__builtin_expect(!_pipeline && nm_v2_refuse_enc_on(), 0)) {
+        // A draw before any pipeline state is skipped and counted; the command buffer does not fail for it.
+        const uint64_t n = nm_v2_we1::gDrawsNoPipeline.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n == 1u || (n & 1023u) == 0u) {
+            os_log(nm_v2_os_log(), "nmv2-we1-u2 draw skipped, no render pipeline state set (#%llu)", (unsigned long long)n);
+        }
+        return NO;
+    }
     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED
                    message:@"draw issued without valid compiled render pipeline state"];
@@ -40832,6 +41251,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         _tier2HeapsBound ? 1 : 0,
                         _pipeline->_fsUsesDescSet1 ? 1 : 0);
     }
+    if (__builtin_expect(_trace != nil, 0)) nm_v2_trace_draw(self, drawTail);
     return YES;
 }
 
@@ -40977,7 +41397,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _pipeline->_fsFbFetchMask == 0u &&
         ((!_vertexBuffersDirty && ((_vsDirtyVbSlotMask & _pipeline->_vertexBindingSlotMask) == 0u)) ||
          _pipeline->_vertexAttrCount == 0u || _pipeline->_vertexBindingCount == 0u) &&
-        !sLogDrawsFast) {
+        !sLogDrawsFast && !_trace) {
         const uint32_t vsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
         const uint32_t fsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
         const uint32_t vsDirectChanges = _vsDirectUboDirtyBufMask & _pipeline->_vsDirectUboRefBufMask;
@@ -41067,6 +41487,7 @@ regularIndexed:
     drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
     drawTail.draw_prim_restart_flags = prFlags;
     drawTail.draw_prim_restart_index = _primitiveRestartIndex;
+    if (__builtin_expect(_trace != nil, 0)) _trace->_indexBuffer = ib;
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
@@ -41680,6 +42101,10 @@ regularIndexed:
             }
         }
     }
+    if (__builtin_expect(_trace != nil, 0)) {
+        nm_v2_trace_end(_cmdBuf, _trace);
+        _trace = nil;
+    }
 }
 
 - (void)_resetSubEncoderState {
@@ -41802,6 +42227,109 @@ regularIndexed:
 - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
     (void)threadsPerTile;
     [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
+}
+// count-buffer indirect draws, ICB execution and mesh
+// dispatches previously fell through the dynamic resolver to a silent zero-stub (draw
+// dropped, command buffer completed "successfully"). They now fail loudly like the
+// buffer-indirect draws above stay real native GPU work; supportsIndirectDrawAndDispatch
+// remains YES for those.
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+        indirectBuffer:(id<MTLBuffer>)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset
+           countBuffer:(id<MTLBuffer>)countBuffer
+     countBufferOffset:(NSUInteger)countBufferOffset {
+    (void)primitiveType; (void)vertexStart; (void)vertexCount; (void)instanceCount;
+    (void)indirectBuffer; (void)indirectBufferOffset; (void)countBuffer; (void)countBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED
+               message:@"count-buffer indirect draws (drawPrimitives:...countBuffer:) are unsupported"];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance
+        indirectBuffer:(id<MTLBuffer>)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset
+           countBuffer:(id<MTLBuffer>)countBuffer
+     countBufferOffset:(NSUInteger)countBufferOffset {
+    (void)primitiveType; (void)vertexStart; (void)vertexCount; (void)instanceCount; (void)baseInstance;
+    (void)indirectBuffer; (void)indirectBufferOffset; (void)countBuffer; (void)countBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED
+               message:@"count-buffer indirect draws (drawPrimitives:...countBuffer:) are unsupported"];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                  countBuffer:(id<MTLBuffer>)countBuffer
+            countBufferOffset:(NSUInteger)countBufferOffset {
+    (void)primitiveType; (void)indexType; (void)indexBuffer; (void)indexBufferOffset;
+    (void)instanceCount; (void)indirectBuffer; (void)indirectBufferOffset;
+    (void)countBuffer; (void)countBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED
+               message:@"count-buffer indirect draws (drawIndexedPrimitives:...countBuffer:) are unsupported"];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+                 baseInstance:(NSUInteger)baseInstance
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                  countBuffer:(id<MTLBuffer>)countBuffer
+            countBufferOffset:(NSUInteger)countBufferOffset {
+    (void)primitiveType; (void)indexType; (void)indexBuffer; (void)indexBufferOffset;
+    (void)instanceCount; (void)baseInstance; (void)indirectBuffer; (void)indirectBufferOffset;
+    (void)countBuffer; (void)countBufferOffset;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED
+               message:@"count-buffer indirect draws (drawIndexedPrimitives:...countBuffer:) are unsupported"];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                      withRange:(NSRange)executionRange {
+    if (nm_v2_icb_on()) {
+        nm_v2_icb_execute_render(self, indirectCommandBuffer, {executionRange, nil, 0u});
+        return;
+    }
+    [self _recordError:NM_V2_ERR_UNSUPPORTED
+               message:@"ICB execution (executeCommandsInBuffer:withRange:) is unsupported"];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
+                   indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (nm_v2_icb_on()) {
+        nm_v2_icb_execute_render(self, indirectCommandBuffer, {{0u, 0u}, indirectRangeBuffer, indirectBufferOffset});
+        return;
+    }
+    [self _recordError:NM_V2_ERR_UNSUPPORTED
+               message:@"ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported"];
+}
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
+  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+  threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    (void)threadgroupsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"mesh shaders (drawMeshThreadgroups) are unsupported"];
+}
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid
+  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+  threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    (void)threadsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"mesh shaders (drawMeshThreads) are unsupported"];
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                   threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
+                     threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    (void)indirectBuffer; (void)indirectBufferOffset;
+    (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED
+               message:@"mesh shaders (drawMeshThreadgroupsWithIndirectBuffer) are unsupported"];
 }
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
@@ -42226,6 +42754,53 @@ regularIndexed:
         [e drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
     }];
 }
+// Replay the loud-fail verbs onto the real encoder so parallel encoding faults the
+// command buffer exactly like direct encoding (see NMV2RenderCommandEncoder).
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
+    }];
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount baseInstance:baseInstance indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
+    }];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset instanceCount:instanceCount indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
+    }];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset instanceCount:instanceCount baseInstance:baseInstance indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
+    }];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
+    if (!_ended && nm_v2_icb_waits_for_gpu(indirectCommandBuffer, nil)) _waitsForGpu = YES;
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e executeCommandsInBuffer:indirectCommandBuffer withRange:executionRange]; }];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (!_ended && nm_v2_icb_waits_for_gpu(indirectCommandBuffer, indirectRangeBuffer)) _waitsForGpu = YES;
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e executeCommandsInBuffer:indirectCommandBuffer indirectBuffer:indirectRangeBuffer indirectBufferOffset:indirectBufferOffset];
+    }];
+}
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawMeshThreadgroups:threadgroupsPerGrid threadsPerObjectThreadgroup:threadsPerObjectThreadgroup threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
+    }];
+}
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawMeshThreads:threadsPerGrid threadsPerObjectThreadgroup:threadsPerObjectThreadgroup threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
+    }];
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e drawMeshThreadgroupsWithIndirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset threadsPerObjectThreadgroup:threadsPerObjectThreadgroup threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
+    }];
+}
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e useResource:resource usage:usage stages:stages]; }];
 }
@@ -42607,9 +43182,26 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     }
 }
 - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
+    // The CPU output stays CLOCK_UPTIME_RAW nanoseconds,
+    // but the GPU output is the raw kernel counter (method 7 GetTimestamp: GMU
+    // always-on ticks at the fixed 19.2 MHz XO rate, AGXAccelerator.cpp mGetTimestamp /
+    // agx_ticks; same rate as Turnip CP_ALWAYS_ON_COUNTER,
+    // tu_device.cc ALWAYS_ON_FREQUENCY 19200000). GMU ticks and CP-counter
+    // (WriteTimestamp) entries share the rate but have unknown phase offset, so
+    // durations are exact only within each domain. Fallback when the kernel counter
+    // is unavailable (NotReady / no device): scale the CPU clock into tick units so
+    // queryTimestampFrequency (always 19200000) stays consistent with the values.
     const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (cpuTimestamp) *cpuTimestamp = (MTLTimestamp)ns;
-    if (gpuTimestamp) *gpuTimestamp = (MTLTimestamp)ns;
+    if (gpuTimestamp) {
+        uint64_t ticks = 0;
+        NmV2Device *dev = nm_v2_dev_ptr(self, nullptr);
+        if (dev && nm_v2_device_query_timestamp(dev, &ticks) == NM_V2_OK) {
+            *gpuTimestamp = (MTLTimestamp)ticks;
+        } else {
+            *gpuTimestamp = (MTLTimestamp)nm_v2_cpu_ns_to_gpu_ticks(ns);
+        }
+    }
 }
 // CRITICAL non-zero linear/IOSurface alignment SPIs: SkyLight/QuartzCore/CoreImage divide by
 // iosurfaceReadOnlyTextureAlignmentBytes (0 causes SIGFPE crash).
@@ -43014,6 +43606,27 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
         @"gmem_fused_pass_count": @(snap.gmem_fused_pass_count),
         @"active_resources": @(snap.active_resources),
         @"inflight_batches": @(snap.inflight_batches),
+        @"status_page_poll_hits": @(snap.status_page_poll_hits),
+        @"status_page_wait_hits": @(snap.status_page_wait_hits),
+        @"elided_empty": @(snap.elided_empty),
+        @"gpu_class_sysmem_scissored_n": @(snap.gpu_class_sysmem_scissored_n),
+        @"gpu_class_sysmem_scissored_sum_us": @(snap.gpu_class_sysmem_scissored_sum_us),
+        @"gpu_class_sysmem_scissored_max_us": @(snap.gpu_class_sysmem_scissored_max_us),
+        @"gpu_class_sysmem_fb_fetch_n": @(snap.gpu_class_sysmem_fb_fetch_n),
+        @"gpu_class_sysmem_fb_fetch_sum_us": @(snap.gpu_class_sysmem_fb_fetch_sum_us),
+        @"gpu_class_sysmem_fb_fetch_max_us": @(snap.gpu_class_sysmem_fb_fetch_max_us),
+        @"gpu_class_blur_vfx_n": @(snap.gpu_class_blur_vfx_n),
+        @"gpu_class_blur_vfx_sum_us": @(snap.gpu_class_blur_vfx_sum_us),
+        @"gpu_class_blur_vfx_max_us": @(snap.gpu_class_blur_vfx_max_us),
+        @"gpu_class_copy_blit_n": @(snap.gpu_class_copy_blit_n),
+        @"gpu_class_copy_blit_sum_us": @(snap.gpu_class_copy_blit_sum_us),
+        @"gpu_class_copy_blit_max_us": @(snap.gpu_class_copy_blit_max_us),
+        @"gpu_class_clear_only_n": @(snap.gpu_class_clear_only_n),
+        @"gpu_class_clear_only_sum_us": @(snap.gpu_class_clear_only_sum_us),
+        @"gpu_class_clear_only_max_us": @(snap.gpu_class_clear_only_max_us),
+        @"gpu_class_other_n": @(snap.gpu_class_other_n),
+        @"gpu_class_other_sum_us": @(snap.gpu_class_other_sum_us),
+        @"gpu_class_other_max_us": @(snap.gpu_class_other_max_us),
         @"direct_import_count": @(st->_diagDirectIoSurfaceImports.load(std::memory_order_relaxed)),
         @"shadow_import_attempt_count": @(st->_diagShadowImportAttempts.load(std::memory_order_relaxed)),
         @"shadow_import_fail_count": @(st->_diagShadowImportFails.load(std::memory_order_relaxed)),
