@@ -4841,10 +4841,13 @@ pub extern "C" fn nm_v2_resource_set_sample_count(
     sample_count: u32,
 ) -> i32 {
     guard_ffi(|| {
-        if dev.is_null() || token_id == 0 || !matches!(sample_count, 1 | 2 | 4) {
+        if dev.is_null() || token_id == 0 {
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*dev };
+        if !native_metal_schema::is_supported_sample_count(d.chip_id, sample_count) {
+            return NM_V2_ERR_INVALID_ARG;
+        }
         match d.inner.try_lock() {
             Ok(mut g) => {
                 d.drain_pending_heap_ops(&mut g);
@@ -6850,6 +6853,7 @@ fn map_vertex_format(v: u32) -> Option<VertexFormat> {
         49 => Some(VertexFormat::UChar4NormBgra),
         50 => Some(VertexFormat::UInt1010102Norm),
         51 => Some(VertexFormat::Int1010102Norm),
+        52 => Some(VertexFormat::Rg11b10Float),
         _ => None,
     }
 }
@@ -6998,7 +7002,11 @@ fn begin_render_pass_mrt_full_impl(
             return NM_V2_ERR_INVALID_ARG;
         }
         let samples = d.sample_count.max(1);
-        if !matches!(samples, 1 | 2 | 4) {
+        let chip_id = match unsafe { &*batch }.plan.lock() {
+            Ok(plan) => plan.chip_id(),
+            Err(_) => return NM_V2_ERR_FAULT,
+        };
+        if !native_metal_schema::is_supported_sample_count(chip_id, samples) {
             return NM_V2_ERR_UNSUPPORTED;
         }
         let empty = RenderPassAttachment {
@@ -7052,7 +7060,8 @@ fn begin_render_pass_mrt_full_impl(
                 clear_value: a.clear_value,
             };
         }
-        if active_colors == 0 && d.has_depth_stencil == 0 {
+        // A pass without attachments draws for what its shaders write to buffers and textures; it has no tiles to store.
+        if active_colors == 0 && d.has_depth_stencil == 0 && render_mode != RenderMode::Sysmem {
             return NM_V2_ERR_INVALID_ARG;
         }
         let depth_stencil_attachment = if d.has_depth_stencil != 0 {
@@ -7289,6 +7298,53 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
         ds_resolve,
         stencil_resolve,
     )
+}
+
+/// Sample positions of the open pass: one byte per sample from the low end up, in 1/16 pixel, x in bits 0..3, y in 4..7.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_render_sample_positions(batch: *mut NmV2CommandBatch, packed: u64) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_active_pass_sample_positions(packed) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+/// Bytes from one layer to the next of the eight color targets of the open layered pass and of the resolve targets that
+/// belong to them, for linear targets whose allocation pads the layers (0: rows * bytes per row).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_render_layer_strides(
+    batch: *mut NmV2CommandBatch,
+    color_8: *const u32,
+    resolve_8: *const u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || color_8.is_null() || resolve_8.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let strides = unsafe {
+            LayerStrides {
+                color: core::ptr::read_unaligned(color_8.cast::<[u32; 8]>()),
+                resolve: core::ptr::read_unaligned(resolve_8.cast::<[u32; 8]>()),
+            }
+        };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match p.set_active_pass_layer_strides(strides) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -11509,6 +11565,23 @@ pub extern "C" fn nm_v2_batch_set_depth_bias(
     })
 }
 
+/// Restrict the next copy between a buffer and a Depth24Stencil8 texture to one aspect
+/// (`NM_BUFFER_TEXTURE_COPY_*_ASPECT`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_next_copy_flags(batch: *mut NmV2CommandBatch, flags: u32) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.set_next_copy_flags(flags);
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_blit_copy_buffer_to_texture(
@@ -15448,6 +15521,37 @@ mod tests {
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn render_pass_without_attachments_is_planned_and_emitted_in_sysmem() {
+        use backend_xnu_adreno::transport::MockXnuTransport;
+        for mock in ["a740", "a840"] {
+            for samples in [1u32, 4] {
+                let backend = XnuAdrenoBackend::new(MockXnuTransport::for_mock_device(Some(mock)), 1).expect("mock opens");
+                let dev = device_create_with_backend(backend);
+                let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+                assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+                let mut rp = NmV2RenderPassDesc::default();
+                rp.render_mode = RenderMode::Gmem as u32;
+                rp.render_width = 20;
+                rp.render_height = 10;
+                rp.sample_count = samples;
+                assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_ERR_INVALID_ARG, "{mock} {samples}");
+                rp.render_mode = RenderMode::Sysmem as u32;
+                assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK, "{mock} {samples}");
+                assert_eq!(
+                    nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0),
+                    NM_V2_OK
+                );
+                assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+                let mut fence = 0u64;
+                assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK, "{mock} {samples}");
+                assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
+                nm_v2_batch_destroy(batch);
+                nm_v2_device_destroy(dev);
+            }
+        }
     }
 
     #[test]

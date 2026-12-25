@@ -986,6 +986,9 @@ impl CommandPlan {
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
         self.pass_separate_stencil.clear();
+        self.pass_layer_strides.clear();
+        self.pass_sample_positions.clear();
+        self.next_copy_flags = 0;
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
         self.committed = false;
@@ -993,6 +996,10 @@ impl CommandPlan {
 
     /// Configure target GPU chip ID (e.g. `ADRENO750_CHIP_ID = 0x43051401`) so GMEM tile
     /// budgeting matches hardware VPC attr-buf + CCU carveouts.
+    pub fn chip_id(&self) -> u32 {
+        self.chip_id
+    }
+
     pub fn set_chip_id(&mut self, chip_id: u32) {
         if chip_id != 0 {
             self.chip_id = chip_id;
@@ -1127,6 +1134,8 @@ impl CommandPlan {
             && self.pass_use_resources.is_empty()
             && self.pass_visibility.is_empty()
             && self.pass_separate_stencil.is_empty()
+            && self.pass_layer_strides.is_empty()
+            && self.pass_sample_positions.is_empty()
             && self.ubo_patch_entries.is_empty()
             && self.arenas.pass_descs.is_empty()
         {
@@ -1824,6 +1833,29 @@ impl CommandPlan {
             self.pass_separate_stencil.push((pid, st));
         }
         Ok(pid)
+    }
+
+    /// Give the open layered pass the layer distance of its linear color targets and of their resolve targets
+    /// (0: rows * bytes per row).
+    pub fn set_active_pass_layer_strides(&mut self, strides: LayerStrides) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        let pid = self.active_pass_id;
+        self.pass_layer_strides.retain(|&(p, _)| p != pid);
+        self.pass_layer_strides.push((pid, strides));
+        Ok(())
+    }
+
+    /// Give the open pass its own sample positions, packed as `begin_pass_flags::SAMPLE_POSITIONS` says.
+    pub fn set_active_pass_sample_positions(&mut self, packed: u64) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        let pid = self.active_pass_id;
+        self.pass_sample_positions.retain(|&(p, _)| p != pid);
+        self.pass_sample_positions.push((pid, packed));
+        Ok(())
     }
 
     /// Attach a `visibilityResultBuffer` to the currently open render pass (only before draws).
@@ -3455,6 +3487,12 @@ impl CommandPlan {
         });
     }
 
+    /// Restrict the next copy between a buffer and a Depth24Stencil8 texture to one aspect
+    /// (`buffer_texture_copy_flags`).
+    pub fn set_next_copy_flags(&mut self, flags: u32) {
+        self.next_copy_flags = flags;
+    }
+
     /// Phase 3 Layer 8A: Hardware A2D / M2M Buffer -> Texture region copy (`NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE`).
     #[allow(clippy::too_many_arguments)]
     pub fn blit_copy_buffer_to_texture(
@@ -4318,8 +4356,7 @@ impl CommandPlan {
                                         .get_descriptor(ds.texture)
                                         .map(|d| d.pixel_format)
                                         .unwrap_or(0);
-                                    ds_has_stencil = ds_fmt == PixelFormat::Depth32FloatStencil8 as u16
-                                        || ds_fmt == PixelFormat::Stencil8 as u16;
+                                    ds_has_stencil = format_has_stencil(ds_fmt);
                                     ds_has_combined_stencil = ds_has_stencil;
                                     let stencil_clears = ds_has_stencil
                                         && if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -4749,6 +4786,9 @@ impl CommandPlan {
                 }
             }
         }
+        for &(pid, _) in &self.pass_sample_positions {
+            set_pass_flag(pass_flags, pid, PASS_FLAG_SAMPLE_POSITIONS);
+        }
         let allow_gmem_batch = (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
         let allow_ubwc_batch = (self.batch_flags & batch_flags::ALLOW_UBWC) != 0;
 
@@ -5092,6 +5132,12 @@ impl CommandPlan {
                     }
                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                    let layer_strides = pass_layer_strides
+                        .iter()
+                        .find(|&&(pid, _)| pid == pass_id && array_len > 1)
+                        .map_or(LayerStrides::default(), |&(_, s)| s);
+                    let sample_positions =
+                        pass_sample_positions.iter().find(|&&(pid, _)| gen8 && pid == pass_id).map(|&(_, packed)| packed);
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
                     att_relocs.clear();
@@ -5116,7 +5162,7 @@ impl CommandPlan {
                         resolve_descs.clear();
                         resolve_atts.clear();
                         let samples = rp.sample_count.max(1);
-                        if !matches!(samples, 1 | 2 | 4) {
+                        if !native_metal_schema::is_supported_sample_count(self.chip_id, samples) {
                             note_reject_detail(format!("pass {}: unsupported samples={}", pass_id, samples));
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                         }
@@ -5134,11 +5180,9 @@ impl CommandPlan {
                                 return false;
                             }
                             if sep_stencil_entry.is_none()
-                                && registry.get_descriptor(ds.texture).is_ok_and(|d| {
-                                    d.pixel_format == PixelFormat::Stencil8 as u16
-                                        || d.pixel_format
-                                            == PixelFormat::Depth32FloatStencil8 as u16
-                                })
+                                && registry
+                                    .get_descriptor(ds.texture)
+                                    .is_ok_and(|d| format_has_stencil(d.pixel_format))
                             {
                                 use native_metal_schema::attachment_flags;
                                 let s_store = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -5783,11 +5827,10 @@ impl CommandPlan {
                                             .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
                                         (res_desc.gpu_addr.va, ap, 0u32)
                                     } else {
-                                        (
-                                            res_desc.gpu_addr.va,
-                                            res_desc.stride_bytes.saturating_mul(res_desc.height),
-                                            0u32,
-                                        )
+                                        let ap = linear_layer_stride(&res_desc, layer_strides.resolve[i], array_len, || {
+                                            format!("pass {}: resolve target {}", pass_id, i)
+                                        })?;
+                                        (res_desc.gpu_addr.va, ap, 0u32)
                                     };
                                 resolve_descs.push(res_desc);
                                 resolve_atts.push(NmRenderPassAttachmentDesc {
@@ -5838,7 +5881,9 @@ impl CommandPlan {
                             } else {
                                 (
                                     rdesc.gpu_addr.va,
-                                    rdesc.stride_bytes.saturating_mul(rdesc.height),
+                                    linear_layer_stride(&rdesc, layer_strides.color[i], array_len, || {
+                                        format!("pass {}: color {}", pass_id, i)
+                                    })?,
                                 )
                             };
                             pl.colors[i] = NmRenderPassAttachmentDesc {
@@ -5915,15 +5960,18 @@ impl CommandPlan {
                             let is_s8_only = rdesc.pixel_format
                                 == native_metal_schema::PixelFormat::Stencil8 as u16;
                             let has_sep_stencil = sep_stencil_entry.is_some();
-                            if has_sep_stencil && is_s8_only {
-                                note_reject_detail(format!("pass {}: sep_stencil with s8_only ds", pass_id));
+                            let packed = rdesc.pixel_format == PixelFormat::Depth24Stencil8 as u16;
+                            if (has_sep_stencil && (is_s8_only || packed))
+                                || (packed && !native_metal_schema::is_gen8_adreno_chip(self.chip_id))
+                            {
+                                note_reject_detail(format!(
+                                    "pass {}: ds fmt={} with sep_stencil={}",
+                                    pass_id, rdesc.pixel_format, has_sep_stencil
+                                ));
                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                             }
                             let has_embedded_stencil = !has_sep_stencil
-                                && (is_s8_only
-                                    || rdesc.pixel_format
-                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16);
+                                && format_has_stencil(rdesc.pixel_format);
                             let depth_needs_io = !is_s8_only
                                 && (matches!(ds_eff.load_action, LoadAction::Load)
                                     || matches!(ds_eff.store_action, StoreAction::Store)
@@ -5953,16 +6001,8 @@ impl CommandPlan {
                             let ds_is_cleared = (!is_s8_only
                                 && matches!(ds_eff.load_action, LoadAction::Clear))
                                 || emb_stencil_clears;
-                            if (has_embedded_stencil
-                                || rdesc.pixel_format
-                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16)
-                                && needs_io
-                            {
-                                let d32s8_ubwc_ok = rdesc.pixel_format
-                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16
-                                    && rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                                    && crate::layout::validate_ubwc4_surface(&rdesc, samples)
-                                        .is_some();
+                            if format_has_stencil(rdesc.pixel_format) && needs_io {
+                                let d32s8_ubwc_ok = is_d32s8_ubwc_surface(self.chip_id, &rdesc, samples);
                                 let tiled63_ok = rdesc.layout
                                     == native_metal_schema::ImageLayout::Tiled6_3 as u16
                                     && crate::layout::validate_tiled63_surface(&rdesc, samples)
@@ -6373,9 +6413,7 @@ impl CommandPlan {
                             let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
                                 registry.get_descriptor(ds.texture).map_or(true, |d| {
                                     let fmt = d.pixel_format;
-                                    let is_s8 = fmt == PixelFormat::Stencil8 as u16;
-                                    let has_st =
-                                        is_s8 || fmt == PixelFormat::Depth32FloatStencil8 as u16;
+                                    let has_st = format_has_stencil(fmt);
                                     let fmt_ok = fmt == PixelFormat::Depth32Float as u16
                                         || fmt == PixelFormat::Depth16Unorm as u16
                                         || has_st;
@@ -6458,13 +6496,18 @@ impl CommandPlan {
                                             pass_draws,
                                             has_fb_fetch_barrier,
                                         );
-                                    if (tiles > 1 && has_uav_write)
+                                    // GMEM holds one layer of a tile, and the tile store writes one.
+                                    let layered = array_len > 1 && !sysmem_illegal_ds;
+                                    if layered
+                                        || (tiles > 1 && has_uav_write)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
                                         || zero_draw_clear_sysmem
                                         || single_draw_load_store
                                     {
-                                        sysmem_reason = if tiles > 1 && has_uav_write {
+                                        sysmem_reason = if layered {
+                                            "gmem downgraded: layered pass"
+                                        } else if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
                                         } else if fb_fetch_gmem_unsupported {
                                             "gmem downgraded: msaa or depth-only fb-fetch"
@@ -6583,11 +6626,7 @@ impl CommandPlan {
                                 validate_linear_att(ratt, 1)?;
                             }
                             let ds_stencil_clears = if pl.has_depth_stencil != 0
-                                && (pl.depth_stencil.pixel_format
-                                    == native_metal_schema::PixelFormat::Stencil8 as u16
-                                    || pl.depth_stencil.pixel_format
-                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16
+                                && (format_has_stencil(pl.depth_stencil.pixel_format)
                                     || sep_stencil_att_pl.is_some())
                             {
                                 use native_metal_schema::attachment_flags;
@@ -6728,10 +6767,7 @@ impl CommandPlan {
                             let is_s8_only = pl.depth_stencil.pixel_format
                                 == native_metal_schema::PixelFormat::Stencil8 as u16;
                             let has_s = sep_stencil_att_pl.is_none()
-                                && (is_s8_only
-                                    || pl.depth_stencil.pixel_format
-                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16);
+                                && format_has_stencil(pl.depth_stencil.pixel_format);
                             let s_io = if has_s {
                                 use native_metal_schema::attachment_flags;
                                 let (s_load, s_store) = if (pl.depth_stencil.flags
@@ -6843,6 +6879,10 @@ impl CommandPlan {
                             ds_resolve_flag_bits |= begin_pass_flags::HAS_STENCIL_RESOLVE;
                             pay_len += sr_raw.len() as u32;
                         }
+                        if let Some(packed) = sample_positions {
+                            payload.extend_from_slice(&packed.to_ne_bytes());
+                            pay_len += 8;
+                        }
                     }
                     let cmd_idx = commands.len() as u32;
                     // Only engage Adreno 750 SYSMEM FLUSH_PER_OVERLAP_AND_OVERWRITE on true COLOR
@@ -6865,7 +6905,11 @@ impl CommandPlan {
                         begin_pass_flags::RASTER_ORDER_FEEDBACK
                     } else {
                         0
-                    } | vis_flag_bit | uav_flag_bit;
+                    } | if sample_positions.is_some() && pay_len != 0 {
+                        begin_pass_flags::SAMPLE_POSITIONS
+                    } else {
+                        0
+                    } | ds_resolve_flag_bits | vis_flag_bit | uav_flag_bit;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BeginPass as u16,
                         flags: if unsplittable {
@@ -8886,7 +8930,7 @@ impl CommandPlan {
                     validate_ubwc_usage(&dst_desc, 1)?;
                     let bw = crate::layout::block_width(dst_desc.pixel_format);
                     let bh = crate::layout::block_height(dst_desc.pixel_format);
-                    let bpp = crate::layout::block_size_bytes(dst_desc.pixel_format);
+                    let bpp = buffer_copy_block_bytes(dst_desc.pixel_format, flags);
                     if bpp == 0 {
                         note_reject_detail(format!("BlitCopyBufferToTexture bpp=0 fmt={}", dst_desc.pixel_format));
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -9111,7 +9155,7 @@ impl CommandPlan {
                     validate_ubwc_usage(&src_desc, 1)?;
                     let bw = crate::layout::block_width(src_desc.pixel_format);
                     let bh = crate::layout::block_height(src_desc.pixel_format);
-                    let bpp = crate::layout::block_size_bytes(src_desc.pixel_format);
+                    let bpp = buffer_copy_block_bytes(src_desc.pixel_format, flags);
                     if bpp == 0 {
                         note_reject_detail(format!("BlitCopyTextureToBuffer bpp=0 fmt={}", src_desc.pixel_format));
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
@@ -9323,11 +9367,11 @@ impl CommandPlan {
                         true
                     };
                     if (desc.layout != ImageLayout::Linear as u16 && !is_tiled63 && !is_ubwc)
+                        || !layout_ok
                         || crate::layout::is_compressed_format(desc.pixel_format)
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
-                        || desc.pixel_format == PixelFormat::Stencil8 as u16
-                        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+                        || format_has_stencil(desc.pixel_format)
                     {
                         note_reject_detail(format!(
                             "BlitGenerateMipmaps bad lay={} fmt={} {}x{} mips={} arr={}",
@@ -10044,6 +10088,7 @@ const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
 const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
 const PASS_FLAG_FB_FETCH_BARRIER: u8 = 1 << 3;
 const PASS_FLAG_COLOR_FEEDBACK: u8 = 1 << 4;
+const PASS_FLAG_SAMPLE_POSITIONS: u8 = 1 << 5;
 
 #[inline]
 fn set_pass_flag(flags: &mut Vec<u8>, pass_id: u32, bit: u8) {
@@ -10823,7 +10868,7 @@ fn eval_gmem_eligible_for_fusion(
         return None;
     }
     let samples = rp.sample_count.max(1);
-    if !matches!(samples, 1 | 2 | 4) {
+    if !native_metal_schema::is_supported_sample_count(chip_id, samples) {
         return None;
     }
     let mut gmem_checks: Vec<PassGmemAttachment> = Vec::new();
@@ -10921,8 +10966,7 @@ fn eval_gmem_eligible_for_fusion(
             }
         }
         let is_s8_only = rdesc.pixel_format == PixelFormat::Stencil8 as u16;
-        let has_stencil =
-            is_s8_only || rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+        let has_stencil = format_has_stencil(rdesc.pixel_format);
         let depth_needs_io = !is_s8_only
             && (matches!(ds.load_action, LoadAction::Load)
                 || matches!(ds.store_action, StoreAction::Store));
@@ -11644,6 +11688,19 @@ fn pass_visibility_for(
         .map(|&(_, tok, ty)| (tok, ty))
 }
 
+/// Bytes of one block in the buffer of a copy between a buffer and a texture; 0 when the format has no such copy.
+#[inline]
+fn buffer_copy_block_bytes(pixel_format: u16, flags: u32) -> u32 {
+    use native_metal_schema::buffer_texture_copy_flags as aspect;
+    match flags {
+        0 => crate::layout::block_size_bytes(pixel_format),
+        _ if pixel_format != PixelFormat::Depth24Stencil8 as u16 => 0,
+        aspect::DEPTH_ASPECT => 4,
+        aspect::STENCIL_ASPECT => 1,
+        _ => 0,
+    }
+}
+
 #[inline]
 fn pass_separate_stencil_for(
     pass_separate_stencil: &[(u32, RenderPassAttachment)],
@@ -11833,7 +11890,9 @@ fn fuse_legal_intra_cb_gmem_passes(
         );
         // #250.3A: Seam resets viewport 0 only; never fuse a follow-on pass after multi-viewport P1!
         let p1_multi_vp = pass_uses_multi_viewport(p1_body, arenas);
-        if p1_has_sync
+        if arr1 > 1
+            || has_pass_flag(pass_flags, pid1, PASS_FLAG_SAMPLE_POSITIONS)
+            || p1_has_sync
             || p1_has_uav_write
             || p1_multi_vp
             || pass_visibility_for(pass_visibility, pid1).is_some()
@@ -11907,6 +11966,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             // an unpadded linear target fuses behind a Clear+Store P1).
             let merged_body_len = out.len() - body_start;
             if p2_has_sync
+                || has_pass_flag(pass_flags, pid2, PASS_FLAG_SAMPLE_POSITIONS)
                 || p2_has_uav_write
                 || fb2
                 || pass_visibility_for(pass_visibility, pid2).is_some()
@@ -12654,6 +12714,150 @@ mod deferred_store_action_tests {
     }
 
     #[test]
+    fn packed_d24s8_stencil_io_and_pass_fusion() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let chip = native_metal_schema::ADRENO830_CHIP_ID;
+        let fmt = PixelFormat::Depth24Stencil8;
+        let tiled = compute_tiled63_layout(64, 64, fmt as u16, 1, 1).unwrap();
+        let desc = make_tex_desc(
+            21,
+            ADRENO740_VA_START + 0x40_0000,
+            tiled.total_bo_bytes,
+            fmt,
+            ImageLayout::Tiled6_3,
+            64,
+            64,
+            tiled.pixel_pitch,
+        );
+        let ds = reg.register_resource(desc, None, None).unwrap();
+        let pass = |mode, load, store| RenderPassDescriptor {
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: Some(RenderPassAttachment {
+                texture: ds,
+                resolve_texture: None,
+                load_action: LoadAction::DontCare,
+                store_action: StoreAction::DontCare,
+                clear_value: [0; 4],
+            }),
+            render_width: 64,
+            render_height: 64,
+            sample_count: 1,
+            render_mode: mode,
+            stencil_clear_value: 0x5a,
+            stencil_flags: attachment_flags::HAS_STENCIL_ACTIONS
+                | ((load as u32) << attachment_flags::STENCIL_LOAD_SHIFT)
+                | ((store as u32) << attachment_flags::STENCIL_STORE_SHIFT),
+        };
+        for mode in [RenderMode::Gmem, RenderMode::Sysmem] {
+            let mut plan = CommandPlan::new(
+                3,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            plan.set_chip_id(chip);
+            let rp = pass(mode, LoadAction::Clear, StoreAction::Store);
+            let flags = rp.stencil_flags;
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan
+                .freeze_to_batch(&reg, &mut CacheOwnershipTracker::default(), 1)
+                .unwrap();
+            let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+            assert_eq!(pl.render_mode, mode as u32);
+            assert_eq!(pl.depth_stencil.pixel_format, fmt as u16);
+            assert_eq!(pl.depth_stencil.flags, flags);
+            assert_eq!(pl.stencil_clear_value, 0x5a);
+        }
+        // A packed store needs an entire tiled allocation, even when depth is discarded.
+        let safe = |desc: &NmResourceDescriptor| {
+            crate::layout::attachment_safe_for_fast_gmem_resolve_msaa(desc, 64, 64, 1, true)
+        };
+        assert!(safe(&desc));
+        let mut short = desc;
+        short.gpu_addr.size_bytes -= 1;
+        assert!(!safe(&short));
+        for layout in [ImageLayout::Linear, ImageLayout::Ubwc4] {
+            assert!(!safe(&NmResourceDescriptor {
+                layout: layout as u16,
+                ..desc
+            }));
+        }
+        // Only the packed stencil aspect carries data across this pass boundary.
+        let first = pass(RenderMode::Gmem, LoadAction::Clear, StoreAction::Store);
+        let next = pass(RenderMode::Gmem, LoadAction::Load, StoreAction::DontCare);
+        let merged = try_merge_gmem_pass_descs(&first, &next, false, false, RegistryView::Live(&reg), chip, true, false)
+            .expect("stencil store -> load")
+            .0;
+        assert_eq!(
+            merged.stencil_flags,
+            pass(RenderMode::Gmem, LoadAction::Clear, StoreAction::DontCare).stencil_flags
+        );
+        assert_eq!(merged.stencil_clear_value, 0x5a);
+        // A second stencil clear cannot be folded away, even if depth would otherwise merge.
+        let mut reset = first.clone();
+        let mut source = first.clone();
+        source
+            .depth_stencil_attachment
+            .as_mut()
+            .unwrap()
+            .store_action = StoreAction::Store;
+        reset.depth_stencil_attachment.as_mut().unwrap().load_action = LoadAction::Load;
+        assert!(
+            try_merge_gmem_pass_descs(&source, &reset, false, false, RegistryView::Live(&reg), chip, true, false).is_none()
+        );
+    }
+
+    /// A pass that clears or stores only the stencil aspect writes the texture: the pass after it has to wait.
+    #[test]
+    fn stencil_writes_count_for_every_combined_format() {
+        for (fmt, first) in [PixelFormat::Depth32FloatStencil8, PixelFormat::Depth24Stencil8].into_iter().flat_map(|f| {
+            [(f, (LoadAction::Clear, StoreAction::DontCare)), (f, (LoadAction::Load, StoreAction::Store))]
+        }) {
+            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+            let tiled = compute_tiled63_layout(64, 64, fmt as u16, 1, 1).unwrap();
+            let va = ADRENO740_VA_START + 0x40_0000;
+            let desc = make_tex_desc(21, va, tiled.total_bo_bytes, fmt, ImageLayout::Tiled6_3, 64, 64, tiled.pixel_pitch);
+            let ds = reg.register_resource(desc, None, None).unwrap();
+            let mut plan = CommandPlan::new(3, BackendKind::XnuAdreno, 0, batch_flags::RELEASE_NO_SAMPLING);
+            plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+            for (load, store) in [first, (LoadAction::Load, StoreAction::DontCare)] {
+                let rp = RenderPassDescriptor {
+                    color_attachments: Vec::new(),
+                    depth_stencil_attachment: Some(RenderPassAttachment {
+                        texture: ds,
+                        resolve_texture: None,
+                        load_action: LoadAction::Load,
+                        store_action: StoreAction::DontCare,
+                        clear_value: [0; 4],
+                    }),
+                    render_width: 64,
+                    render_height: 64,
+                    sample_count: 1,
+                    render_mode: RenderMode::Sysmem,
+                    stencil_clear_value: 0x5a,
+                    stencil_flags: attachment_flags::HAS_STENCIL_ACTIONS
+                        | ((load as u32) << attachment_flags::STENCIL_LOAD_SHIFT)
+                        | ((store as u32) << attachment_flags::STENCIL_STORE_SHIFT),
+                };
+                plan.begin_render_pass_with_desc(rp, true).unwrap();
+                plan.end_render_pass().unwrap();
+            }
+            let frozen = plan.freeze_to_batch(&reg, &mut CacheOwnershipTracker::default(), 1).unwrap();
+            let hdr = validate_command_batch(&frozen.batch_bytes, 1).unwrap();
+            let opcodes: Vec<u16> = (0..hdr.command_count as usize)
+                .map(|i| {
+                    let at = hdr.commands_offset as usize + i * core::mem::size_of::<NmCommandRecord>();
+                    // SAFETY: a validated batch holds `command_count` records from `commands_offset`.
+                    unsafe { core::ptr::read_unaligned(frozen.batch_bytes[at..].as_ptr().cast::<NmCommandRecord>()) }.opcode
+                })
+                .collect();
+            let (begin, end) = (CommandOpcode::BeginPass as u16, CommandOpcode::EndPass as u16);
+            assert_eq!(opcodes, [begin, end, CommandOpcode::Barrier as u16, begin, end], "{fmt:?} {first:?}");
+        }
+    }
+
+    #[test]
     fn deferred_depth_and_stencil_store_actions_update_independently() {
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
         let mut cache = CacheOwnershipTracker::default();
@@ -12819,6 +13023,71 @@ mod deferred_store_action_tests {
             "resolve target VA must appear in the frozen batch"
         );
         assert!(build(0).is_err(), "non-gen8 DS resolve must be rejected");
+    }
+
+    #[test]
+    fn layered_msaa_pass_leaves_the_tiles_and_keeps_the_layer_distances() {
+        const LAYERS: u32 = 3;
+        let build = |layers: u32, resolve_stride: u32| {
+            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+            let mut cache = CacheOwnershipTracker::default();
+            let mut texture = |id: u64, offset: u64, bytes: u64, stride: u32| {
+                let va = ADRENO740_VA_START + offset;
+                let desc = make_tex_desc(id, va, bytes, PixelFormat::Rgba8Unorm, ImageLayout::Linear, 64, 64, stride);
+                reg.register_resource(desc, None, None).unwrap()
+            };
+            let source = texture(40, 0x50_0000, u64::from(LAYERS) * 0x2_0000, 1024);
+            let target = texture(41, 0x60_0000, u64::from(LAYERS) * 0x8000, 256);
+            let mut plan = CommandPlan::new(
+                7,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            plan.set_chip_id(0x4405_0a31);
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: source,
+                    resolve_texture: Some(target),
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::MultisampleResolve,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 64,
+                render_height: 64,
+                sample_count: 4,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc_array_len(rp, true, layers).unwrap();
+            let mut strides = LayerStrides::default();
+            strides.color[0] = 0x2_0000;
+            strides.resolve[0] = resolve_stride;
+            plan.set_active_pass_layer_strides(strides).unwrap();
+            plan.end_render_pass().unwrap();
+            plan.freeze_to_batch(&reg, &mut cache, 1).map(|frozen| {
+                let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+                let hdr = validate_command_batch(&frozen.batch_bytes, 1).expect("valid batch");
+                let trailing = hdr.payload_offset as usize + core::mem::size_of::<NmRenderPassBeginPayload>();
+                let resolve: NmRenderPassAttachmentDesc =
+                    unsafe { core::ptr::read_unaligned(frozen.batch_bytes.as_ptr().add(trailing).cast()) };
+                (pl, resolve)
+            })
+        };
+        let (single, _) = build(0, 0x8000).unwrap();
+        assert_eq!(single.render_mode, RenderMode::Gmem as u32);
+        // A tile store writes one layer.
+        let (layered, resolve) = build(LAYERS, 0x8000).unwrap();
+        assert_eq!(layered.render_mode, RenderMode::Sysmem as u32);
+        assert_eq!(layered.colors[0].array_pitch_bytes, 0x2_0000);
+        assert_eq!(resolve.array_pitch_bytes, 0x8000);
+        // The third layer would end behind the texture.
+        assert!(matches!(
+            build(LAYERS, 0x1_0000),
+            Err(PlanError::Emit(EmitStatus::BoundsOverflow))
+        ));
     }
 
     #[test]
