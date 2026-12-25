@@ -19,15 +19,18 @@
 #import <OSLog/OSLog.h>
 #include <os/log.h>
 #import <IOSurface/IOSurface.h>
+#import <CoreGraphics/CGColorSpace.h>
 #include <IOKit/IOTypes.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <dlfcn.h>
 #include <os/lock.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #include "NativeMetalV2FFI.h"
 #include "pm4_a740/descriptors_a740.h"
@@ -43,6 +46,7 @@
 #include <ctime>
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -50,9 +54,102 @@
 #error "nmv2_objc_runtime_test relies on assert(); build without -DNDEBUG"
 #endif
 
+// M3b: the host mock answers the A840 kernel's DeviceInfo when NM_V2_MOCK_DEVICE=a840 (ffi host-mock);
+// identity checks expect that chip's names, every other run the upstream A740 ones.
+static bool nmv2_mock_is_a840(void) {
+    const char *m = getenv("NM_V2_MOCK_DEVICE");
+    return m != nullptr && strcmp(m, "a840") == 0;
+}
+// Upstream bd92010 made the Volatile / Empty backing purge opt-in
+// (NATIVE_METAL_ENABLE_VOLATILE_PURGE=1); gen8 (the A840 mock) keeps f884d7e's built-in purge, =0 turns it off.
+static bool nmv2_backing_purge_on(void) {
+    const char *e = getenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
+    if (e != nullptr && e[0] != '\0') return e[0] != '0';
+    return nmv2_mock_is_a840();
+}
+// Depth24Stencil8 is there with NM_A840_D24S8=1, and on gen8 only.
+static bool nmv2_d24s8_expected(void) {
+    const char *e = getenv("NM_A840_D24S8");
+    return e != nullptr && e[0] != '\0' && e[0] != '0' && nmv2_mock_is_a840();
+}
+// gen8 answers 8x MSAA (NM_A840_MSAA8, built in; =0 turns it off); A7XX has none.
+static bool nmv2_msaa8_expected(void) {
+    const char *e = getenv("NM_A840_MSAA8");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// gen8 answers YCbCr / extended YUV (NM_A840_YUV, built in; =0 off); A7XX keeps
+// the 24f03b2 answers (YCBCR NO, extended YES from upstream bd92010).
+static bool nmv2_yuv_expected(void) {
+    const char *e = getenv("NM_A840_YUV");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// gen8 answers custom border colour (NM_A840_BORDER, built in; =0 off); A7XX NO.
+static bool nmv2_border_expected(void) {
+    const char *e = getenv("NM_A840_BORDER");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// gen8 answers MSAA depth resolve (NM_A840_DSRESOLVE, built in; =0 off); A7XX NO.
+static bool nmv2_dsresolve_expected(void) {
+    const char *e = getenv("NM_A840_DSRESOLVE");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// The macOS 26.5 SDK MTLDevice protocol does not declare the
+// depth/stencil-resolve selectors (NativeAdrenoMetalV2.mm defines them on the device
+// class), so messaging an id<MTLDevice> with them is a compile error in this TU. MTLDevice is a
+// protocol, not a class, so `@interface MTLDevice (...)` is not admitted; declare the four
+// selectors on NSObject instead and message through (id) below. Names match the implementations.
+@interface NSObject (NMV2DSResolveAnswers)
+- (BOOL)supportsMSAADepthResolve;
+- (BOOL)supportsMSAADepthResolveFilter;
+- (BOOL)supportsMSAAStencilResolve;
+- (BOOL)supportsMSAAStencilResolveFilter;
+@end
+// The raised gen8 working-set cap (NM_A840_WORKINGSET, built in; =0 keeps 2 GiB).
+static bool nmv2_workingset_raised(void) {
+    const char *e = getenv("NM_A840_WORKINGSET");
+    if (e != nullptr && e[0] == '0') return false;
+    return nmv2_mock_is_a840();
+}
+// From upstream PR #71, MIT: scheduled-present default. Env first
+// (NATIVE_METAL_PRESENT_CPU_SYNC=1 / NATIVE_METAL_POST_COMPLETE_PRESENT=1 /
+// NATIVE_METAL_SCHEDULED_PRESENT=0 force off; =1 forces on, on every chip); with no forcing
+// variable the single-ring chips default on: A750 (0x43051401, PR #71) and A840 (0x44050a31,
+// the A840 mock); A740 (0x43050a01, 2-ring) and everything else keep post-completion.
+static bool nmv2_sched_present_expected_for(uint32_t chip_id) {
+    const char *o = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
+    const char *fs = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
+    const char *fp = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
+    if ((fs != nullptr && fs[0] == '1') || (fp != nullptr && fp[0] == '1') ||
+        (o != nullptr && o[0] == '0')) {
+        return false;
+    }
+    if (o != nullptr && o[0] == '1') return true;
+    return chip_id == 0x43051401u || chip_id == 0x44050a31u;
+}
+static bool nmv2_sched_present_expected(void) {
+    return nmv2_sched_present_expected_for(nmv2_mock_is_a840() ? 0x44050a31u : 0x43050a01u);
+}
+// On the A840 the names follow the "Apple M3" brand mock unless NATIVE_METAL_DISABLE_ID_MOCK=1.
+static bool nmv2_id_mock_expected(void) {
+    const char *e = getenv("NATIVE_METAL_DISABLE_ID_MOCK");
+    return nmv2_mock_is_a840() && !(e && e[0] == '1');
+}
+static const char *nmv2_expected_product_name(void) {
+    if (nmv2_id_mock_expected()) return "Apple M3";
+    return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+}
+static const char *nmv2_expected_family_name(void) {
+    return nmv2_mock_is_a840() ? "Adreno840" : "Adreno740";
+}
+
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
 extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
+extern "C" void nm_v2_host_test_memory_pressure(id<MTLDevice> device, BOOL fire, uint64_t *outEvents, uint64_t *outBytes);
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_msl_options_supported_inprocess(MTLCompileOptions *options);
@@ -95,6 +192,13 @@ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
                                                  uint64_t *outMisses,
                                                  uint64_t *outStageAllocs,
                                                  uint64_t *outIdleBufCount);
+extern "C" void nm_v2_host_test_pool_reinit_stats(id<MTLDevice> device, uint64_t *outN, uint64_t *outUbwc,
+                                                  uint64_t *outBytes, uint64_t *outStale);
+extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *outLen);
+extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *outRt, BOOL *outOn);
+extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *outUboWaits, uint64_t *outRsCommit,
+                                                  BOOL *outOn);
+extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn);
 extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
                                                                              uint32_t *outMissing,
                                                                              uint64_t *outHashXor);
@@ -115,6 +219,9 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
 extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
 extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
+extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus);
+extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends);
+extern "C" BOOL nm_v2_host_test_install_layer_formats(Class layer);
 extern "C" BOOL nm_v2_host_test_texture_backing_info(id<MTLTexture> tex,
                                                      BOOL *outIsShadow,
                                                      BOOL *outIsGpuReadOnly,
@@ -302,17 +409,27 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         return ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel);
     };
 
-    // Adreno 740 has no packed D24S8; Metal clients must fall back to Depth32Float_Stencil8.
+    // Without packed D24S8 clients fall back to Depth32Float_Stencil8.
+    const BOOL d24s8 = nmv2_d24s8_expected() ? YES : NO;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NMV2_CAP_CHECK(![dev isDepth24Stencil8PixelFormatSupported]);
+    NMV2_CAP_CHECK([dev isDepth24Stencil8PixelFormatSupported] == d24s8);
 #pragma clang diagnostic pop
-    NMV2_CAP_CHECK(!getBool("depth24Stencil8PixelFormatSupported"));
+    NMV2_CAP_CHECK(getBool("depth24Stencil8PixelFormatSupported") == d24s8);
     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
-    const char *const unsupported[] = {
+    const char *const supported[] = {
         "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
-        "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
+        "supportsCMPIndirectCommandBuffers", "supportsArgumentBuffers", "supportsArgumentBuffersTier2",
+    };
+    for (const char *name : supported) {
+        if (!getBool(name)) {
+            fprintf(stderr, "FAIL: -%s reports NO\n", name);
+            ++failures;
+        }
+    }
+    const char *const unsupported[] = {
+        "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
         "areProgrammableSamplePositionsSupported",
     };
@@ -322,26 +439,68 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
             ++failures;
         }
     }
+    // Upstream bd92010 (NativeMetal pull request 69) answers shader barycentric coordinates
+    // YES; gen8 (the A840 mock) keeps the f884d7e answers checked here before.
+    const bool gen8 = nmv2_mock_is_a840();
+    const char *const chipAnswered[] = {
+        "areBarycentricCoordsSupported", "supportsShaderBarycentricCoordinates",
+    };
+    for (const char *name : chipAnswered) {
+        if (getBool(name) != (gen8 ? NO : YES)) {
+            fprintf(stderr, "FAIL: -%s reports %s\n", name, gen8 ? "YES" : "NO");
+            ++failures;
+        }
+    }
 
-    NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
-    NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
-    NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
-    NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
-    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
+    // YUV answers. Gen8 (A840 mock) with NM_A840_YUV built in answers YES to both
+    // (biplanar 420F/420V/P010 live); =0 keeps the gen8 superclass answer (NO in this mock).
+    // A7XX keeps 24f03b2 exactly: YCBCR NO, extended YES (upstream bd92010).
+    NMV2_CAP_CHECK(getBool("supportsYCBCRFormats") == (gen8 ? (nmv2_yuv_expected() ? YES : NO) : NO));
+    NMV2_CAP_CHECK(getBool("supportsExtendedYUVFormats") == (gen8 ? (nmv2_yuv_expected() ? YES : NO) : YES));
+    NMV2_CAP_CHECK(getBool("supportsCustomBorderColor") == (nmv2_border_expected() ? YES : NO));
+    NMV2_CAP_CHECK(!getBool("supportsSamplerAddressModeClampToHalfBorder"));
+
+    NMV2_CAP_CHECK([dev queryTimestampFrequency] == 19200000ULL); // 19.2 MHz GPU counter
+    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048u);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier2);
-    NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2"));
+
     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
                                                     sampleCount:1];
     NMV2_CAP_CHECK(sparseSz.width == 0 && sparseSz.height == 0 && sparseSz.depth == 0);
+    // Identity getters name the chip the (mock) kernel reports.
+    NSString *expProduct = [NSString stringWithUTF8String:nmv2_expected_product_name()];
+    NMV2_CAP_CHECK([dev.name rangeOfString:expProduct].location != NSNotFound);
+    auto getString = [&](const char *name) -> NSString * {
+        SEL sel = sel_registerName(name);
+        if (![dev respondsToSelector:sel]) {
+            fprintf(stderr, "FAIL: device does not answer -%s\n", name);
+            ++failures;
+            return nil;
+        }
+        return ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel);
+    };
+    NMV2_CAP_CHECK([getString("productName") isEqualToString:expProduct]);
+    NMV2_CAP_CHECK([getString("familyName") isEqualToString:[NSString stringWithUTF8String:nmv2_expected_family_name()]]);
+    // The mock changes names and the core count only; no Apple GPU family is claimed
+    // (tile shaders and imageblocks are not implemented, so Apple7/8/9 stay NO either way).
+    NMV2_CAP_CHECK(![dev supportsFamily:MTLGPUFamilyApple7]);
+    NMV2_CAP_CHECK(![dev supportsFamily:MTLGPUFamilyApple8]);
+    NMV2_CAP_CHECK(![dev supportsFamily:MTLGPUFamilyApple9]);
+    if (nmv2_id_mock_expected()) {
+        SEL gcc = sel_registerName("gpuCoreCount");
+        if ([dev respondsToSelector:gcc]) {
+            NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, gcc) == 10);
+        }
+    }
 #undef NMV2_CAP_CHECK
     if (failures != 0) {
         fprintf(stderr, "FAIL: %u device capability answers wrong\n", failures);
         std::abort();
     }
-    printf("PASS: device capability getters report Adreno 740 behaviour\n");
+    printf("PASS: device capability getters report %s behaviour\n", nmv2_expected_product_name());
 }
 
 static void test_residency_set_roundtrip(id<MTLDevice> dev) {
@@ -724,6 +883,13 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev) 
             [cb waitUntilCompleted];
             assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
         }
+        // The no-copy buffer's deallocator runs when the last reference drops. The completion
+        // executor releases the batch's retained resources (command buffer, encoder, texture,
+        // buffer) on its own thread, so it can run a moment after waitUntilCompleted returns.
+        // Wait for that asynchronous release (bounded, 2 s); the assert is unchanged.
+        for (int spin = 0; spin < 2000 && !deallocCalled; ++spin) {
+            usleep(1000);
+        }
         assert(deallocCalled);
 
         // Path B: Tight `MTLBuffer` of exact `offset + bpi` length (`< offset + bpr * height`!)
@@ -1002,6 +1168,21 @@ static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) 
     assert(dynLib != nil && dlErr == nil);
     assert(dynLib.device == dev);
     assert(dynLib.installName.length > 0);
+    // Metal takes the AIR of MTLCompileOptions.libraries from here when it compiles a source that calls them, and releases it
+    // itself. So the answer has to outlive the pool, and one release has to free it.
+    __weak dispatch_data_t air = nil;
+    void *owned = nullptr;
+    @autoreleasepool {
+        owned = ((void *(*)(id, SEL))objc_msgSend)(dynLib, sel_registerName("airData"));
+        assert(owned != nullptr);
+        air = (__bridge dispatch_data_t)owned;
+    }
+    assert(air != nil);
+    @autoreleasepool {
+        dispatch_data_t taken = (__bridge_transfer dispatch_data_t)owned;
+        assert(dispatch_data_get_size(taken) > 0u);
+    }
+    assert(air == nil);
 
     // 1. preloadedLibraries alone: every library function, in name order.
     uint32_t missing = 99u;
@@ -1116,6 +1297,81 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
     free(ivars);
     assert(mismatches == 0u);
     printf("PASS: library specialization cache hands out independent, complete clones\n");
+}
+
+// A library answers a name it does not hold with nil and no error; the driver names it once in the unified log, so a
+// client's "(null)" can be understood. With the AIR compiler linked, a 287-byte name (Core Image's folder icons) is
+// listed whole and found.
+static void test_unknown_and_long_function_names(id<MTLDevice> dev) {
+    id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"present_kernel"], 6);
+    NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-1.0];
+    os_log(os_log_create("org.unixnu.nativemetal", "test"), "nmv2-objc-test-canary-nofn");
+    const BOOL canReadLog = nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-objc-test-canary-nofn") > 0;
+    for (int i = 0; i < 3; ++i) assert([lib newFunctionWithName:@"nmv2_unknown_kernel"] == nil);
+    assert([lib newFunctionWithName:@"present_kernel"] != nil);
+    if (canReadLog) {
+        NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
+        assert(nmv2_count_containing(msgs, @"nmv2_unknown_kernel") == 1u);
+        assert(nmv2_count_containing(msgs, @"present_kernel") == 0u);
+    }
+#if !defined(NM_V2_NO_AIR_COMPILER)
+    NSString *fused = [@"ci_affine_clamp_to_alpha_premul_linear_to_srgb_unpremul_linearDodgeBlendMode"
+        stringByPaddingToLength:287 withString:@"_innerGorS" startingAtIndex:0];
+    const uint8_t bitcode[16] = {'B', 'C', 0xC0, 0xDE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    NSData *mtlb = nm_v2_host_test_wrap_air_bitcode_as_mtlb(bitcode, sizeof(bitcode), fused, MTLFunctionTypeKernel);
+    dispatch_data_t dd = dispatch_data_create(mtlb.bytes, mtlb.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *err = nil;
+    id<MTLLibrary> ciLib = [dev newLibraryWithData:dd error:&err];
+    assert(ciLib != nil && err == nil);
+    assert([ciLib.functionNames isEqualToArray:@[fused]]);
+    id<MTLFunction> fn = [ciLib newFunctionWithName:fused];
+    assert(fn != nil && [fn.name isEqualToString:fused] && fn.functionType == MTLFunctionTypeKernel);
+    // The compiler refuses this bitcode. The line about a long name tells of a compiled function, so it stays away.
+    assert([dev newComputePipelineStateWithFunction:fn error:&err] == nil && err != nil);
+    if (canReadLog) assert(nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-longname") == 0u);
+#endif
+    printf("PASS: an unknown function name is nil and named once in the log%s\n",
+           canReadLog ? "" : " (log not readable here)");
+}
+// -newLibraryWithURL: opens the file at the URL's path whatever its scheme (Apple's machine learning runtime names its
+// libraries by URLs without one). A file that was read but holds no library gives the driver's own error, a file that
+// was not found gives Foundation's; one that cannot be used is named once in the log.
+static void test_library_url_is_opened_at_its_path(id<MTLDevice> dev) {
+    NSString *name = [NSString stringWithFormat:@"nmv2 url test %d.metallib", (int)getpid()];
+    NSString *path = [@"/tmp" stringByAppendingPathComponent:name];
+    assert([[@"MTLB, but nothing more" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:path atomically:YES]);
+    NSString *escaped = [path stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
+    NSArray<NSURL *> *there = @[[NSURL fileURLWithPath:path], [NSURL URLWithString:escaped],
+                                [NSURL URLWithString:[@"espresso:" stringByAppendingString:escaped]]];
+    NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-1.0];
+    os_log(os_log_create("org.unixnu.nativemetal", "test"), "nmv2-objc-test-canary-liburl");
+    const BOOL canReadLog = nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-objc-test-canary-liburl") > 0;
+    assert(!there[1].isFileURL && [there[1].path isEqualToString:path]);
+    for (NSURL *url in there) {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+        if (lib || ![err.domain isEqualToString:@"org.blu-sharky.NativeAdrenoMetalV2"]) {
+            fprintf(stderr, "FAIL: %s was not read: %s\n", url.absoluteString.UTF8String, err.description.UTF8String ?: "-");
+        }
+        assert(lib == nil && [err.domain isEqualToString:@"org.blu-sharky.NativeAdrenoMetalV2"]);
+    }
+    unlink(path.fileSystemRepresentation);
+    for (NSURL *url in there) {
+        NSError *err = nil;
+        assert([dev newLibraryWithURL:url error:&err] == nil && [err.domain isEqualToString:NSCocoaErrorDomain]);
+        assert([dev newLibraryWithURL:url error:nil] == nil);
+    }
+    NSError *noPath = nil;
+    assert([dev newLibraryWithURL:[NSURL URLWithString:@"data:,x"] error:&noPath] == nil && noPath != nil);
+    if (canReadLog) {
+        NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
+        NSUInteger unreadable = 0;
+        for (NSString *m in msgs) unreadable += [m containsString:@"library file error 260"] && [m containsString:name];
+        assert(unreadable == 1u);   // six requests for the same missing file
+        assert(nmv2_count_containing(msgs, @"nmv2-liburl") == 1u);
+    }
+    printf("PASS: a library is opened at its URL's path with and without the file scheme%s\n",
+           canReadLog ? "" : " (log not readable here)");
 }
 static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t len) {
     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
@@ -1255,7 +1511,7 @@ static void test_bindless_slice_covers_reflected_slots(id<MTLDevice> dev) {
 //   texture2d<half> gainTex [[texture(0)]], sampler linearSampler [[sampler(0)]],
 //   constant float4 *unusedBuf [[buffer(1)]] (unused), device uint *rwOut [[buffer(2)]] (read_write)
 struct ReflectionTable {
-    NmAirReflTypeNode types[5];
+    NmAirReflTypeNode types[6];
     NmAirReflStructMember members[5];
     NmAirReflArgument args[5];
     NmAirInspectedReflection refl;
@@ -1271,9 +1527,11 @@ static void fill_reflection_table(ReflectionTable &t) {
     t.types[1].array_length = 4;
     t.types[1].array_stride = 4;
     t.types[2].data_type = MTLDataTypeStruct; // ToneCurve
+    snprintf(t.types[2].type_name, sizeof(t.types[2].type_name), "ToneCurve");
     t.types[2].member_start = 0;
     t.types[2].member_count = 2;
     t.types[3].data_type = MTLDataTypeStruct; // GainMapParams
+    snprintf(t.types[3].type_name, sizeof(t.types[3].type_name), "GainMapParams");
     t.types[3].member_start = 2;
     t.types[3].member_count = 3;
     t.types[3].data_size = 96;
@@ -1281,6 +1539,9 @@ static void fill_reflection_table(ReflectionTable &t) {
     t.types[4].element_type_idx = 3;
     t.types[4].alignment = 16;
     t.types[4].data_size = 96;
+    t.types[5].data_type = MTLDataTypeTexture;
+    t.types[5].texture_type = MTLTextureType2D;
+    t.types[5].texture_data_type = MTLDataTypeHalf;
     auto member = [&](uint32_t i, const char *name, uint32_t off, MTLDataType dt, uint32_t typeIdx) {
         snprintf(t.members[i].name, sizeof(t.members[i].name), "%s", name);
         t.members[i].offset = off;
@@ -1301,6 +1562,7 @@ static void fill_reflection_table(ReflectionTable &t) {
         a.active = 1;
         a.buffer_type_idx = kNone;
         a.pointer_type_idx = kNone;
+        a.type_idx = kNone;
         return a;
     };
     NmAirReflArgument &params = arg(0, "params", MTLBindingTypeBuffer, 0);
@@ -1309,9 +1571,11 @@ static void fill_reflection_table(ReflectionTable &t) {
     params.buffer_data_type = MTLDataTypeStruct;
     params.buffer_type_idx = 3;
     params.pointer_type_idx = 4;
+    params.type_idx = 4;
     NmAirReflArgument &tex = arg(1, "gainTex", MTLBindingTypeTexture, 0);
     tex.texture_type = MTLTextureType2D;
     tex.texture_data_type = MTLDataTypeHalf;
+    tex.type_idx = 5;
     arg(2, "linearSampler", MTLBindingTypeSampler, 0);
     NmAirReflArgument &unused = arg(3, "unusedBuf", MTLBindingTypeBuffer, 1);
     unused.active = 0;
@@ -1327,9 +1591,100 @@ static void fill_reflection_table(ReflectionTable &t) {
     t.refl.arguments = t.args;
     t.refl.argument_count = 5;
     t.refl.types = t.types;
-    t.refl.type_count = 5;
+    t.refl.type_count = 6;
     t.refl.members = t.members;
     t.refl.member_count = 5;
+}
+
+// What programs ask of reflection objects beyond the headers. A selector that is missing ends the program that asks.
+static id ask(id object, const char *selector) {
+    const SEL s = sel_registerName(selector);
+    if (![object respondsToSelector:s]) {
+        fprintf(stderr, "FAIL: -[%s %s] is missing\n", class_getName([object class]), selector);
+        std::abort();
+    }
+    return ((id (*)(id, SEL))objc_msgSend)(object, s);
+}
+static uint64_t ask_number(id object, const char *selector) {
+    const SEL s = sel_registerName(selector);
+    if (![object respondsToSelector:s]) {
+        fprintf(stderr, "FAIL: -[%s %s] is missing\n", class_getName([object class]), selector);
+        std::abort();
+    }
+    return ((uint64_t (*)(id, SEL))objc_msgSend)(object, s);
+}
+
+static void check_gainmap_types(NSArray<id<MTLBinding>> *bindings) {
+    id<MTLBufferBinding> params = (id<MTLBufferBinding>)bindings[0];
+    MTLStructType *gm = params.bufferStructType;
+    assert(ask(params, "dataTypeDescription") == params.bufferPointerType && ask(params, "structType") == gm);
+    assert((ask_number(params, "isVertexDescriptorBuffer") & 0xffu) == 0u && ask_number(params, "bufferPixelFormat") == 0u);
+    assert(ask(params.bufferPointerType, "elementTypeDescription") == gm && ask(params.bufferPointerType, "structType") == gm);
+    assert([ask(gm, "typeName") isEqualToString:@"GainMapParams"]);
+    MTLStructMember *curve = [gm memberByName:@"curve"], *weights = [gm memberByName:@"weights"];
+    assert(ask(curve, "dataTypeDescription") == curve.structType && [ask(curve.structType, "typeName") isEqualToString:@"ToneCurve"]);
+    assert(ask(weights, "dataTypeDescription") == weights.arrayType && ask(weights.arrayType, "elementTypeDescription") == nil);
+    assert(ask([gm memberByName:@"colorMatrix"], "dataTypeDescription") == nil);
+    MTLTextureReferenceType *tex = ask(bindings[1], "dataTypeDescription");
+    assert([tex isKindOfClass:[MTLTextureReferenceType class]] && tex.textureType == MTLTextureType2D &&
+           tex.textureDataType == MTLDataTypeHalf);
+    assert(ask(bindings[2], "dataTypeDescription") == nil);
+}
+
+// struct Node { device Node *next; uint value; }, device Node *list [[buffer(0)]]
+static void test_reflection_of_a_list(id<MTLDevice> dev) {
+    NmAirReflTypeNode types[2] = {};
+    NmAirReflStructMember members[2] = {};
+    NmAirReflArgument list{};
+    types[0].data_type = MTLDataTypeStruct;
+    types[0].element_type_idx = UINT32_MAX;
+    types[0].member_count = 2;
+    types[1].data_type = MTLDataTypePointer;
+    types[1].element_type_idx = 0;
+    snprintf(members[0].name, sizeof(members[0].name), "next");
+    members[0].data_type = MTLDataTypePointer;
+    members[0].type_idx = 1;
+    snprintf(members[1].name, sizeof(members[1].name), "value");
+    members[1].offset = 8;
+    members[1].data_type = MTLDataTypeUInt;
+    members[1].type_idx = UINT32_MAX;
+    list.type = (uint32_t)MTLBindingTypeBuffer;
+    list.active = 1;
+    list.buffer_data_type = MTLDataTypeStruct;
+    list.buffer_type_idx = 0;
+    list.pointer_type_idx = 1;
+    list.type_idx = 1;
+    NmAirInspectedReflection refl{};
+    refl.arguments = &list;
+    refl.argument_count = 1;
+    refl.types = types;
+    refl.type_count = 2;
+    refl.members = members;
+    refl.member_count = 2;
+    __weak MTLStructType *gone = nil;
+    @autoreleasepool {
+        id<MTLFunction> f = make_synthetic_ir3_function(dev, @"refl_test_list", MTLFunctionTypeKernel);
+        assert(nm_v2_host_test_install_inspected_reflection(f, &refl));
+        MTLFunctionReflection *r = ((id (*)(id, SEL, MTLPipelineOption))objc_msgSend)(
+            f, sel_registerName("reflectionWithOptions:"), MTLPipelineOptionNone);
+        id<MTLBufferBinding> b = (id<MTLBufferBinding>)r.bindings[0];
+        MTLStructType *node = b.bufferStructType;
+        assert(node != nil && node.members.count == 2 && b.bufferPointerType.elementStructType == node);
+        MTLPointerType *next = [node memberByName:@"next"].pointerType;
+        assert(next.elementType == MTLDataTypeStruct && next.elementStructType == node);
+        gone = node;
+    }
+    assert(gone == nil);  // the way back does not keep the struct
+    printf("PASS: reflection of a struct that points to itself\n");
+
+    // A visible function answers with its parameters as well: that is what RealityKit asks the functions of a material.
+    refl.return_type_idx = UINT32_MAX;
+    id<MTLFunction> v = make_synthetic_ir3_function(dev, @"refl_test_visible", MTLFunctionTypeVisible);
+    assert(nm_v2_host_test_install_inspected_reflection(v, &refl));
+    MTLFunctionReflection *vr = ((id (*)(id, SEL, MTLPipelineOption))objc_msgSend)(
+        v, sel_registerName("reflectionWithOptions:"), MTLPipelineOptionNone);
+    assert(vr.bindings.count == 1 && ((id<MTLBufferBinding>)vr.bindings[0]).bufferStructType.members.count == 2);
+    printf("PASS: reflection of a visible function\n");
 }
 
 static void check_gainmap_bindings(NSArray<id<MTLBinding>> *bindings, const char *where) {
@@ -1388,11 +1743,15 @@ static void test_pipeline_reflection_reported(id<MTLDevice> dev) {
     assert([r1 isKindOfClass:[MTLRenderPipelineReflection class]]);
     assert(r1.vertexBindings.count == 0);
     check_gainmap_bindings(r1.fragmentBindings, "render reflection (miss)");
+    // nm-vfx: a binding that is no argument buffer of an AIR function has no encoder. The answer is nil; _MTLDevice's own
+    // method would end in a selector this device does not have.
+    assert([dev newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)r1.fragmentBindings[0]] == nil);
     MTLRenderPipelineReflection *r2 = nil;
     id<MTLRenderPipelineState> p2 = [dev newRenderPipelineStateWithDescriptor:d options:opts reflection:&r2 error:&err];
     assert(p2 == p1); // served from the pipeline cache
     assert(r2 != nil);
     check_gainmap_bindings(r2.fragmentBindings, "render reflection (cache hit)");
+    check_gainmap_types(r2.fragmentBindings);
     check_gainmap_bindings(p1.reflection.fragmentBindings, "render pipeline .reflection");
 
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -1415,6 +1774,7 @@ static void test_pipeline_reflection_reported(id<MTLDevice> dev) {
     if (!cp1) fprintf(stderr, "compute pipeline: %s\n", err.localizedDescription.UTF8String);
     assert(cp1 != nil && c1 != nil && [c1 isKindOfClass:[MTLComputePipelineReflection class]]);
     check_gainmap_bindings(c1.bindings, "compute reflection (function)");
+    assert([ask(c1, "performanceStatistics") isKindOfClass:[NSDictionary class]] && ask_number(c1, "usageFlags") == 0u);
     MTLComputePipelineDescriptor *cd = [[MTLComputePipelineDescriptor alloc] init];
     cd.computeFunction = cs;
     MTLComputePipelineReflection *c2 = nil;
@@ -1426,7 +1786,65 @@ static void test_pipeline_reflection_reported(id<MTLDevice> dev) {
     id fnRefl = ((id (*)(id, SEL, MTLPipelineOption))objc_msgSend)(fs, sel_registerName("reflectionWithOptions:"), opts);
     assert([fnRefl isKindOfClass:[MTLFunctionReflection class]]);
     check_gainmap_bindings(((MTLFunctionReflection *)fnRefl).bindings, "function reflectionWithOptions:");
+    assert(ask(fnRefl, "visibleFunctionReferences") == nil && ask(fnRefl, "attributes") == nil && ask(fnRefl, "tags") == nil);
+    assert(ask(fs, "functionConstants") != nil);
     printf("PASS: pipeline and function reflection report AIR argument bindings (miss, cache hit, async)\n");
+}
+
+// Vertex stage inputs installed through the same hand-built reflection table
+// path report through -[MTLFunction stageInputAttributes] as MTLAttribute objects.
+static void test_stage_input_attributes(id<MTLDevice> dev) {
+    static NmAirStageInputAttribute stageInputs[5];
+    static NmAirInspectedReflection refl{};
+    memset(&refl, 0, sizeof(refl));
+    refl.stage = NM_AIR_STAGE_VERTEX;
+    auto stageInput = [&](uint32_t i, const char *name, uint32_t index, MTLDataType dt, uint32_t active, uint32_t patch = 0u) {
+        NmAirStageInputAttribute &si = stageInputs[i];
+        snprintf(si.name, sizeof(si.name), "%s", name);
+        si.index = index;
+        si.data_type = (uint32_t)dt;
+        si.active = active;
+        si.patch = patch;
+    };
+    stageInput(0, "pos", 0, MTLDataTypeFloat4, 1);
+    stageInput(1, "color", 1, MTLDataTypeHalf4, 1);
+    stageInput(2, "uv", 2, MTLDataTypeFloat2, 0);
+    stageInput(3, "whole", 3, MTLDataTypeInt3, 1, 1);
+    stageInput(4, "point", 4, MTLDataTypeFloat3, 1, 2);
+    refl.stage_inputs = stageInputs;
+    refl.stage_input_count = 5;
+
+    id<MTLFunction> vs = make_synthetic_ir3_function(dev, @"stage_input_vs", MTLFunctionTypeVertex);
+    assert(nm_v2_host_test_install_inspected_reflection(vs, &refl));
+    NSArray<MTLAttribute *> *attrs = [vs stageInputAttributes];
+    assert(attrs.count == 5u);
+    assert([attrs[0] isKindOfClass:[MTLAttribute class]]);
+    assert([attrs[0].name isEqualToString:@"pos"] && attrs[0].attributeIndex == 0 &&
+           attrs[0].attributeType == MTLDataTypeFloat4 && attrs[0].active);
+    assert([attrs[1].name isEqualToString:@"color"] && attrs[1].attributeIndex == 1 &&
+           attrs[1].attributeType == MTLDataTypeHalf4 && attrs[1].active);
+    assert([attrs[2].name isEqualToString:@"uv"] && attrs[2].attributeIndex == 2 &&
+           attrs[2].attributeType == MTLDataTypeFloat2 && !attrs[2].active);
+    assert(!attrs[0].patchData && !attrs[0].patchControlPointData);
+    assert(attrs[3].patchData && !attrs[3].patchControlPointData);
+    assert(!attrs[4].patchData && attrs[4].patchControlPointData);
+    // -vertexAttributes says the same with objects of the other class.
+    NSArray<MTLVertexAttribute *> *vertexAttrs = [vs vertexAttributes];
+    assert(vertexAttrs.count == 5u && [vs vertexAttributes] == vertexAttrs);
+    for (NSUInteger i = 0; i < 5u; ++i) {
+        MTLVertexAttribute *a = vertexAttrs[i];
+        assert([a isKindOfClass:[MTLVertexAttribute class]]);
+        assert([a.name isEqualToString:attrs[i].name] && a.attributeIndex == attrs[i].attributeIndex &&
+               a.attributeType == attrs[i].attributeType && a.active == attrs[i].active && a.patchData == attrs[i].patchData &&
+               a.patchControlPointData == attrs[i].patchControlPointData);
+    }
+    // A function with no installed reflection still reports an empty (non-nil) array.
+    id<MTLFunction> plain = make_synthetic_ir3_function(dev, @"stage_input_plain_vs", MTLFunctionTypeVertex);
+    assert([plain stageInputAttributes] != nil && [plain stageInputAttributes].count == 0u);
+    assert([plain vertexAttributes] != nil && [plain vertexAttributes].count == 0u);
+    // Only vertex functions have vertex attributes.
+    assert([make_synthetic_ir3_function(dev, @"stage_input_fs", MTLFunctionTypeFragment) vertexAttributes] == nil);
+    printf("PASS: stageInputAttributes and vertexAttributes report AIR vertex stage inputs (name/index/type/active)\n");
 }
 // SkyLight and IconRendering build CoreImage filter kernels with
 // -newComputePipelineStateWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:. _MTLDevice's own
@@ -1900,6 +2318,61 @@ static void test_async_compile_runs_at_caller_qos(id<MTLDevice> dev) {
     printf("PASS: async compiles and reflection run at the caller's QoS, capped at USER_INITIATED\n");
 }
 
+// The asynchronous creation methods with nm-par on (here NATIVE_METAL_PAR_COMPILE=1 for the process). What they were given is
+// read at the call, so the program may change it at once. And a completion handler may wait for another asynchronous request,
+// also when several handlers do so at a time: with a cap on the running compiles they would wait for each other for ever.
+static void test_async_compile_in_parallel(id<MTLDevice> dev) {
+    const char *par = getenv("NATIVE_METAL_PAR_COMPILE");
+    if (!par || par[0] != '1') {
+        printf("PASS: asynchronous creation with nm-par (off here: as before, nothing checked)\n");
+        return;
+    }
+    id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"first"], 6);
+    MTLFunctionConstantValues *noValues = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    const auto inTime = [](dispatch_semaphore_t s) {
+        return dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20ULL * NSEC_PER_SEC))) == 0;
+    };
+    for (int i = 0; i < 200; ++i) {
+        __block id<MTLFunction> byDescriptor = nil, byName = nil;
+        MTLFunctionDescriptor *d = [MTLFunctionDescriptor functionDescriptor];
+        d.name = @"first";
+        [lib newFunctionWithDescriptor:d completionHandler:^(id<MTLFunction> f, NSError *) {
+            byDescriptor = f;
+            dispatch_semaphore_signal(done);
+        }];
+        d.name = @"second";   // there is no such function
+        assert(inTime(done));
+        NSMutableString *name = [NSMutableString stringWithString:@"first"];
+        [lib newFunctionWithName:name constantValues:noValues completionHandler:^(id<MTLFunction> f, NSError *) {
+            byName = f;
+            dispatch_semaphore_signal(done);
+        }];
+        [name setString:@"second"];
+        assert(inTime(done));
+        assert(byDescriptor != nil && byName != nil);
+    }
+    constexpr int kHandlers = 4;
+    auto inside = std::make_shared<std::atomic<int>>(0);
+    auto answered = std::make_shared<std::atomic<int>>(0);
+    MTLFunctionDescriptor *d = [MTLFunctionDescriptor functionDescriptor];
+    d.name = @"first";
+    for (int i = 0; i < kHandlers; ++i) {
+        [lib newFunctionWithDescriptor:d completionHandler:^(id<MTLFunction>, NSError *) {
+            inside->fetch_add(1);
+            for (int k = 0; k < 2000 && inside->load() < kHandlers; ++k) usleep(5000);   // until all are in their handlers
+            dispatch_semaphore_t inner = dispatch_semaphore_create(0);
+            [lib newFunctionWithDescriptor:d completionHandler:^(id<MTLFunction>, NSError *) { dispatch_semaphore_signal(inner); }];
+            if (inTime(inner)) answered->fetch_add(1);
+            dispatch_semaphore_signal(done);
+        }];
+    }
+    for (int i = 0; i < kHandlers; ++i) assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60ULL * NSEC_PER_SEC))) == 0);
+    assert(inside->load() == kHandlers && answered->load() == kHandlers);
+    printf("PASS: asynchronous creation with nm-par: arguments are read at the call, %d handlers wait for requests of their own\n",
+           kHandlers);
+}
+
 // Asynchronous shader/PSO compilation dispatches directly onto GCD without an ad-hoc semaphore cap,
 // so concurrent compiles scale naturally across active CPU cores (aligned with Apple Metal).
 static void test_async_compile_runs_concurrently_without_hardcoded_cap(id<MTLDevice> dev) {
@@ -2306,7 +2779,7 @@ static void test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy(id<MTLDev
     assert(pso != nil && err == nil);
     assert(pso.maxTotalThreadsPerThreadgroup == 1024u);
 
-    // Barrier occupancy cap: max_waves * threadExecutionWidth (clamped to [64, 1024]).
+    // Barrier occupancy cap: max_waves * threadExecutionWidth, at most 1024.
     {
         id<MTLFunction> fnBar64 = make_synthetic_ir3_function(dev, @"test_bar_occ_64_cs", MTLFunctionTypeKernel);
         const uint32_t fullRegs = 24u; // THREAD64 (width=64)
@@ -2319,6 +2792,25 @@ static void test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy(id<MTLDev
         assert(psoBar64 != nil && err == nil);
         assert(psoBar64.threadExecutionWidth == 64u);
         assert(psoBar64.maxTotalThreadsPerThreadgroup == 384u);
+
+        // A threadgroup whose waves are not all on the GPU at once never gets past its barrier: the command buffer fails
+        // instead (after Weverses/NativeMetal-A829 ec0c8b7). A grid smaller than its threadgroup starts only the grid's threads.
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        const struct { MTLSize threads, group; bool fits; } sizes[] = {
+            {MTLSizeMake(32, 12, 1), MTLSizeMake(32, 12, 1), true},
+            {MTLSizeMake(32, 13, 1), MTLSizeMake(32, 13, 1), false},
+            {MTLSizeMake(32, 12, 1), MTLSizeMake(32, 32, 1), true},
+        };
+        for (const auto &s : sizes) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:psoBar64];
+            [enc dispatchThreads:s.threads threadsPerThreadgroup:s.group];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert((cb.status == MTLCommandBufferStatusCompleted) == s.fits && (cb.error == nil) == s.fits);
+        }
 
         id<MTLFunction> fnBar128 = make_synthetic_ir3_function(dev, @"test_bar_occ_128_cs", MTLFunctionTypeKernel);
         const uint32_t flags128 = 1u << 1; // THREAD128 (width=128)
@@ -2566,8 +3058,9 @@ static void test_cpu_error_preserves_shared_desc_arena(id<MTLDevice> dev) {
 }
 
 static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
-    // 1. PR #69 advertises Metal3 + Mac2, shared texture handles + GL caps.
-    assert([dev supportsFamily:MTLGPUFamilyMetal3]);
+    // 1. Shared texture handles + GL caps advertised honestly (Chrome 158).
+    // PR #69 advertises Metal3 + Mac2; gen8 (the A840 mock) keeps Metal3 NO.
+    assert([dev supportsFamily:MTLGPUFamilyMetal3] == (nmv2_mock_is_a840() ? NO : YES));
     assert([dev supportsFamily:MTLGPUFamilyMac2]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPrimitiveRestartOverride")));
@@ -2575,11 +3068,14 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supports32bpcMSAATextures")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsUnalignedVertexFetch")));
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
-    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
+    // NM_A840_BORDER: gen8 answers custom border colour; A7XX and =0 still NO.
+    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")) ==
+           (nmv2_border_expected() ? YES : NO));
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSamplerAddressModeClampToHalfBorder")));
 
     // 2. Working set cap is bounded <= 5.5 GiB (PR #69 ceiling).
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
-    assert(ws > 0ULL && ws <= 5632ULL * 1024ULL * 1024ULL);
+    assert(ws > 0ULL && ws <= (nmv2_mock_is_a840() ? (nmv2_workingset_raised() ? 4096ULL : 2048ULL) : 5632ULL) * 1024ULL * 1024ULL);
 
     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
@@ -2600,22 +3096,55 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     opt31.languageVersion = MTLLanguageVersion3_1;
     NSString *args31 = nm_v2_host_test_msl_compile_args(opt31, nil);
     assert([args31 containsString:@"-std=metal3.1"]);
+    assert(![args31 containsString:@"-Wl,"] && ![args31 containsString:@"-frequired"] && ![args31 containsString:@"-rtz-"]);
+    if (@available(macOS 26.0, *)) {
+        opt31.allowReferencingUndefinedSymbols = YES;
+        opt31.requiredThreadsPerThreadgroup = MTLSizeMake(8, 4, 1);
+        NSString *ck31 = nil;
+        (void)nm_v2_host_test_msl_compile_args(opt31, &ck31);
+        assert([ck31 containsString:@"-Wl,-undefined,suppress"]);
+        assert([ck31 containsString:@"-frequired-threads-per-threadgroup=8,4,1"]);
+    }
+    SEL setMore = sel_registerName("setAdditionalCompilerArguments:"); // As +[CIKernel kernelsWithMetalString:error:] does
+    if ([opt31 respondsToSelector:setMore]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(opt31, setMore, @"-w -DMORE_KEY");
+        NSString *ck31 = nil;
+        (void)nm_v2_host_test_msl_compile_args(opt31, &ck31);
+        assert([ck31 hasSuffix:@" -w -DMORE_KEY"]);
+    }
 
     // 4. Real setPurgeableState: on standalone owned Buffer (> 64 KiB so not slab-allocated).
+    // Sections 4, 5, 6, 8, 9 and 10 expect the purge where it is on (gen8 by default, or
+    // NATIVE_METAL_ENABLE_VOLATILE_PURGE=1); with upstream bd92010's default (off) the backing stays and the
+    // state is only recorded.
+    const bool purgeOn = nmv2_backing_purge_on();
     id<MTLBuffer> buf = [dev newBufferWithLength:256 * 1024 options:MTLResourceStorageModeShared];
     assert(buf != nil && buf.gpuAddress != 0ULL);
     assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
-    assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
-    assert(buf.gpuAddress == 0ULL && buf.allocatedSize == 0);
-    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
-    assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
-    // Volatile -> forced memory pressure purge -> NonVolatile returns Empty and recreates BO.
-    assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
-    nm_v2_host_test_force_purge_volatile(dev);
-    assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-    assert(buf.gpuAddress == 0ULL);
-    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
-    assert(buf.gpuAddress != 0ULL);
+    if (purgeOn) {
+        assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+        assert(buf.gpuAddress == 0ULL && buf.allocatedSize == 0);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+        // Volatile -> forced memory pressure purge -> NonVolatile returns Empty and recreates BO.
+        assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+        nm_v2_host_test_force_purge_volatile(dev);
+        assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert(buf.gpuAddress == 0ULL);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert(buf.gpuAddress != 0ULL);
+    } else {
+        // Upstream bd92010 default: Empty keeps the backing, a forced purge leaves a Volatile buffer alone.
+        assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
+        assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+        nm_v2_host_test_force_purge_volatile(dev);
+        assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+        assert(buf.gpuAddress != 0ULL);
+        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile);
+        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+    }
 
     // 5. Real setPurgeableState: on standalone owned Texture (>64 KiB so not slab-allocated) + child-view protection.
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -2626,10 +3155,17 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(tex != nil && tex.allocatedSize > 0);
     assert([tex setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
     nm_v2_host_test_force_purge_volatile(dev);
-    assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-    assert(tex.allocatedSize == 0);
-    assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
-    assert(tex.allocatedSize > 0);
+    if (purgeOn) {
+        assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert(tex.allocatedSize == 0);
+        assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert(tex.allocatedSize > 0);
+    } else {
+        assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+        assert(tex.allocatedSize > 0);
+        assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile);
+        assert(tex.allocatedSize > 0);
+    }
     id<MTLTexture> childView = [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
     assert(childView != nil);
     assert([tex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
@@ -2642,9 +3178,15 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
     assert(heap != nil);
     assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
-    assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-    assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil); // Empty heap refuses alloc
-    assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    if (purgeOn) {
+        assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil); // Empty heap refuses alloc
+        assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+    } else {
+        // Upstream bd92010 default: an empty heap keeps its backing on Empty.
+        assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+        assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
+    }
     id<MTLBuffer> hbuf = [heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
     assert(hbuf != nil);
     assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
@@ -2743,15 +3285,23 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
         uDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> uTex = [dev newTextureWithDescriptor:uDesc];
         assert(uTex != nil && uTex.allocatedSize > 0);
-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
+        // The A840 mock takes an owned colour render target as UBWC like the A740 one.
+        const uint16_t uLayout = nm_v2_host_test_texture_layout(uTex);
+        assert(uLayout == NM_LAYOUT_UBWC_4);
         assert([uTex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
-        assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
         SEL gaSel = sel_registerName("gpuAddress");
-        assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
-        assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        if (purgeOn) {
+            assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+            assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
+            assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        } else {
+            assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+            assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
+            assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
+        }
         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
         assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
+        assert(nm_v2_host_test_texture_layout(uTex) == uLayout);
     }
 
     // 9. r4-fix1 MUST-FIX #6: Buffer child-texture pin blocks purge until child texture deallocates, then re-tracks Volatile.
@@ -2771,8 +3321,13 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
         }
         // After child texture deallocates, Volatile parent buffer re-tracked and is now purgeable.
         nm_v2_host_test_force_purge_volatile(dev);
-        assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-        assert(pBuf.allocatedSize == 0 && pBuf.contents == nullptr);
+        if (purgeOn) {
+            assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+            assert(pBuf.allocatedSize == 0 && pBuf.contents == nullptr);
+        } else {
+            assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
+            assert(pBuf.allocatedSize > 0 && pBuf.contents != nullptr);
+        }
     }
 
     // 10. r4-fix1 SHOULD-FIX: Heap marked Volatile while non-empty re-tracks and purges once last suballoc frees.
@@ -2791,7 +3346,8 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
             hb = nil;
         }
         nm_v2_host_test_force_purge_volatile(dev);
-        assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] ==
+               (purgeOn ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile));
     }
 
     // 11. r4-fix1 MUST-FIX #7: FAT32 (0xCAFEBABE) and MTLB stay on metallib_bytes; only LLVM bitcode goes to bitcode_bytes.
@@ -3110,11 +3666,25 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     assert(q != nil);
 
     // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
-    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    // The default since bd92010 is off; gen8 (the A840 mock) keeps f884d7e's built-in
+    // lowering, so the A840 run checks the default and other chips check the switch set to 1.
+    if (nmv2_mock_is_a840()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
     assert([dev supportsTextureSampleCount:1]);
     assert([dev supportsTextureSampleCount:2]);
     assert([dev supportsTextureSampleCount:4]);
-    assert(![dev supportsTextureSampleCount:8]);
+    // 8x on gen8 with NM_A840_MSAA8 (built in); A7XX (and gen8 with =0) says no.
+    assert([dev supportsTextureSampleCount:8] == nmv2_msaa8_expected());
+    // Depth and stencil resolve YES on gen8+NM_A840_DSRESOLVE.
+    // (id) receiver: the selectors are declared on NSObject above (NMV2DSResolveAnswers), not in
+    // the SDK MTLDevice protocol -- see there (NM-CIFIX, CI 48420786398).
+    assert([(id)dev supportsMSAADepthResolve] == nmv2_dsresolve_expected());
+    assert([(id)dev supportsMSAADepthResolveFilter] == nmv2_dsresolve_expected());
+    assert([(id)dev supportsMSAAStencilResolve] == nmv2_dsresolve_expected());
+    assert(![(id)dev supportsMSAAStencilResolveFilter]);
+    const char *dylibs = getenv("NATIVE_METAL_ENABLE_DYNAMIC_LIBRARIES");
+    assert(dev.supportsDynamicLibraries == (dylibs && dylibs[0] == '1'));
+    assert(dev.supportsRenderDynamicLibraries == dev.supportsDynamicLibraries);
 
     MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
     msDesc.textureType = MTLTextureType2DMultisample;
@@ -3140,12 +3710,23 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     assert(msTex.textureType == MTLTextureType2DMultisample);
     assert(nm_v2_host_test_texture_hw_sample_count(msTex) == 1u);
     assert(nm_v2_host_test_texture_layout(msTex) == NM_LAYOUT_UBWC_4);
+    assert(nm_v2_host_test_texture_layout(msTex) == nm_v2_host_test_texture_layout(resTex));
     assert(msTex.allocatedSize == resTex.allocatedSize);
     // Guardrail 3: Packed A740 descriptor encodes MSAA_ONE & A6XX_TEX_2D identically to resTex (aside from VA).
     uint32_t msDw[16]{}, resDw[16]{};
     assert(nm_v2_host_test_texture_pack_a740_desc(msTex, msDw));
     assert(nm_v2_host_test_texture_pack_a740_desc(resTex, resDw));
-    assert(msDw[0] == resDw[0] && msDw[1] == resDw[1] && msDw[2] == resDw[2]);
+    if (nmv2_mock_is_a840()) {
+        // gen8 (A8XX_TEX_MEMOBJ, Mesa a8xx_descriptors.xml): the VA is in words 0 / 1 (BASE_LO, then BASE_HI in
+        // bits 0..16 of word 1), where the A6XX layout has format / size / type; two textures never share those.
+        // Compare what the A6XX check compares, at its gen8 place: TYPE + DEPTH (word 1 without BASE_HI),
+        // WIDTH / HEIGHT / SAMPLES (word 2, SAMPLES in bits 30..31 = MSAA_ONE), FMT / SWAP / swizzle (word 3).
+        assert((msDw[1] & ~0x0001ffffu) == (resDw[1] & ~0x0001ffffu));
+        assert(msDw[2] == resDw[2] && msDw[3] == resDw[3]);
+        assert((msDw[2] >> 30) == 0u);
+    } else {
+        assert(msDw[0] == resDw[0] && msDw[1] == resDw[1] && msDw[2] == resDw[2]);
+    }
 
     // Guardrail 2a: Direct-render Clear + MultisampleResolve (no deferred blit needed, 0 msaa_gmem).
     {
@@ -3360,6 +3941,9 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     restoreEnv();
 
     // --- Part C: Fix 2 pooled staging BO reuse + Shared vs Private RT zeroing ---
+    // The staging BOs belong to tiled / UBWC textures: an unaligned upload is packed into a 64B-pitch staging
+    // BO and A2D-blitted in, a sub-rect copy goes detile -> staging BO -> tile. This Private 1x single-level colour
+    // render target is UBWC on the A740 and the A840 mock.
     MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                       width:256
                                                                                      height:256
@@ -3372,6 +3956,10 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     const NSUInteger unalignedBpr = 256 * 4 + 4; // non-64B pitch forces staged buffer->UBWC pack (site 20609)
     id<MTLBuffer> uploadBuf = [dev newBufferWithLength:(unalignedBpr * 256) options:MTLResourceStorageModeShared];
     assert(uploadBuf != nil);
+
+    const uint16_t srcLayout = nm_v2_host_test_texture_layout(srcUbwc);
+    assert(srcLayout == nm_v2_host_test_texture_layout(dstUbwc));
+    assert(srcLayout == NM_LAYOUT_UBWC_4);
 
     // Warm-up CB allocates staging BOs (unaligned buffer->UBWC + UBWC sub-rect) and recycles them on drain.
     @autoreleasepool {
@@ -3437,6 +4025,713 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     }
 
     printf("PASS: test_r7_single_sample_and_staging_pool\n");
+}
+
+// A linear texture of up to 64 KiB is cut out of a shared slab on a path of its own. A 2x or 4x colour target that is
+// lowered to one sample and too narrow for UBWC takes that path too and has to say so: a pass refuses attachments whose
+// sample counts differ, which cost Flutter and Skia applications every pass with such a target and a stencil.
+static void test_small_multisample_targets_lowered_to_one_sample(id<MTLDevice> dev) {
+    const char *origEnv = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    const std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
+    if (nmv2_mock_is_a840()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");   // the default there
+    else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    struct Case { NSUInteger samples, side; MTLPixelFormat format; };
+    std::vector<Case> cases;
+    for (NSUInteger samples : {(NSUInteger)2, (NSUInteger)4}) {
+        for (NSUInteger side : {(NSUInteger)8, (NSUInteger)100, (NSUInteger)300}) {   // UBWC starts at 16 pixels
+            for (MTLPixelFormat format : {MTLPixelFormatRGBA8Unorm, MTLPixelFormatR8Unorm, MTLPixelFormatRGBA16Float}) {
+                cases.push_back(Case{samples, side, format});
+            }
+        }
+    }
+    for (const Case &c : cases) {
+        auto make = [&](MTLPixelFormat format, NSUInteger count) -> id<MTLTexture> {
+            MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
+            d.textureType = count > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+            d.pixelFormat = format;
+            d.width = c.side;
+            d.height = c.side;
+            d.sampleCount = count;
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+            assert(t != nil && t.sampleCount == count);
+            return t;
+        };
+        id<MTLTexture> color = make(c.format, c.samples);
+        id<MTLTexture> stencil = make(MTLPixelFormatStencil8, c.samples);
+        assert(nm_v2_host_test_texture_hw_sample_count(color) == 1u);
+        assert(nm_v2_host_test_texture_hw_sample_count(stencil) == 1u);
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = color;
+        rp.colorAttachments[0].resolveTexture = make(c.format, 1);
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rp.stencilAttachment.texture = stencil;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+    }
+    if (origEnv) setenv("NATIVE_METAL_SINGLE_SAMPLE", savedEnv.c_str(), 1);
+    else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    printf("PASS: small 2x / 4x targets lowered to one sample report it and share a pass\n");
+}
+
+// A Depth24Stencil8 texture as the depth target only, as the stencil target only and as both.
+static void test_one_aspect_of_a_packed_depth_stencil_target(id<MTLDevice> dev) {
+    if (!nmv2_d24s8_expected()) return;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth24Unorm_Stencil8
+                                                                                 width:64 height:64 mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> ds = [dev newTextureWithDescriptor:d];
+    assert(ds != nil);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    for (uint32_t aspects = 1u; aspects <= 3u; ++aspects) {   // 1 depth, 2 stencil
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (aspects & 1u) {
+            rp.depthAttachment.texture = ds;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+        }
+        if (aspects & 2u) {
+            rp.stencilAttachment.texture = ds;
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+        }
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+    }
+    printf("PASS: a packed depth-stencil target with one or both aspects attached\n");
+}
+
+// On a memory-pressure event the idle BO pools are given back and counted (bo_trim_n= / bo_trim_b= of
+// the nmv2-pass-emit line); NATIVE_METAL_DISABLE_BO_TRIM=1 leaves the pools alone. The pressure event is the
+// front end's own answer, called through nm_v2_host_test_memory_pressure (the host has no real pressure to wait for).
+// The idle pool is filled the way test_r7 does it: an unaligned upload into a tiled / UBWC texture and a sub-rect
+// copy each take a staging BO, which goes to the owned-BO pool when the command buffer has drained.
+// Metal lets a caller read an IOSurface once the command buffer that wrote it is scheduled. Where the kernel's IOSurface
+// lock does not wait for the GPU, -waitUntilScheduled has to: until the GPU is done if the buffer wrote a surface, and
+// not at all otherwise.
+static void test_wait_until_scheduled_covers_iosurface_writes(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(64),
+        (id)kIOSurfaceHeight: @(64),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow: @(256),
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:64
+                                                                                 height:64
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> own = [dev newTextureWithDescriptor:td];
+    id<MTLTexture> shared = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+    assert(own != nil && shared != nil);
+    for (id<MTLTexture> target : {own, shared}) {
+        const BOOL surface = (target == shared);
+        nm_v2_host_mock_hold_fences(1);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+        [cb commit];
+        dispatch_semaphore_t back = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [cb waitUntilScheduled];
+            dispatch_semaphore_signal(back);
+        });
+        // The GPU is held: a buffer that wrote no surface still comes back, one that did must not.
+        const int64_t patience = surface ? 200 * (int64_t)NSEC_PER_MSEC : 3 * (int64_t)NSEC_PER_SEC;
+        const BOOL cameBack = dispatch_semaphore_wait(back, dispatch_time(DISPATCH_TIME_NOW, patience)) == 0;
+        nm_v2_host_mock_hold_fences(0);
+        if (cameBack == surface) {
+            fprintf(stderr, "%s: -waitUntilScheduled %s\n", surface ? "surface write" : "no surface write",
+                    cameBack ? "came back before the GPU was done" : "waited although nothing was shared");
+        }
+        assert(cameBack != surface);
+        if (surface) {
+            assert(dispatch_semaphore_wait(back, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC)) == 0);
+        }
+        [cb waitUntilCompleted];
+        assert(cb.error == nil && cb.status == MTLCommandBufferStatusCompleted);
+    }
+    CFRelease(surf);
+    printf("PASS: -waitUntilScheduled waits for the GPU after IOSurface writes, and only then\n");
+}
+
+static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
+    const bool trimOff = (offEnv != nullptr && offEnv[0] == '1');
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:256
+                                                                                     height:256
+                                                                                  mipmapped:NO];
+    ubwcTd.storageMode = MTLStorageModePrivate;
+    ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> srcTex = [dev newTextureWithDescriptor:ubwcTd];
+    id<MTLTexture> dstTex = [dev newTextureWithDescriptor:ubwcTd];
+    assert(srcTex != nil && dstTex != nil);
+    const NSUInteger unalignedBpr = 256 * 4 + 4;
+    id<MTLBuffer> uploadBuf = [dev newBufferWithLength:(unalignedBpr * 256) options:MTLResourceStorageModeShared];
+    assert(uploadBuf != nil);
+    auto stagedCopies = [&]() {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:uploadBuf sourceOffset:0 sourceBytesPerRow:unalignedBpr sourceBytesPerImage:0
+                      sourceSize:MTLSizeMake(256, 256, 1) toTexture:srcTex destinationSlice:0 destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0)
+                       sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstTex destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error == nil);
+        }
+    };
+    auto idleOwnedBufs = [&]() -> uint64_t {
+        uint64_t hits = 0, misses = 0, stage = 0, idle = 0;
+        nm_v2_host_test_owned_pool_stats(dev, &hits, &misses, &stage, &idle);
+        return idle;
+    };
+
+    stagedCopies();
+    const uint64_t idle0 = idleOwnedBufs();
+    assert(idle0 >= 2);
+    uint64_t ev0 = 0, by0 = 0;
+    nm_v2_host_test_memory_pressure(dev, NO, &ev0, &by0);
+
+    // The pressure event.
+    uint64_t ev1 = 0, by1 = 0;
+    nm_v2_host_test_memory_pressure(dev, YES, &ev1, &by1);
+    const uint64_t idle1 = idleOwnedBufs();
+    if (trimOff) {
+        // Switched off: nothing counted, the pool keeps its BOs.
+        assert(ev1 == ev0 && by1 == by0);
+        assert(idle1 >= 2);
+    } else {
+        // One event; the two staging BOs (pool entries are at least 16 KiB each) left the pool and were counted.
+        assert(ev1 == ev0 + 1);
+        assert(by1 >= by0 + 2ULL * 16ULL * 1024ULL);
+        assert(idle1 == 0);
+        // A second event right after it finds the owned-BO pool empty: counted as an event, never as fewer bytes.
+        uint64_t ev2 = 0, by2 = 0;
+        nm_v2_host_test_memory_pressure(dev, YES, &ev2, &by2);
+        assert(ev2 == ev1 + 1);
+        assert(by2 >= by1);
+    }
+
+    // The device still works after the trim, and the pool fills again.
+    stagedCopies();
+    assert(idleOwnedBufs() >= 2);
+    uint64_t ev3 = 0, by3 = 0;
+    nm_v2_host_test_memory_pressure(dev, NO, &ev3, &by3);
+    printf("PASS: test_gbo_memory_pressure_trims_idle_bo_pools (%s: events %llu, bytes %llu)\n",
+           trimOff ? "NATIVE_METAL_DISABLE_BO_TRIM=1" : "built-in", (unsigned long long)(ev3 - ev0),
+           (unsigned long long)(by3 - by0));
+}
+
+// A texture BO recycled through the owned pool is handed out like a fresh BO, Private
+// render targets included (port of zus12873/NativeMetal ddfac71's method). Three owned layouts, each with sizes no
+// other test uses: linear (an 8-pixel-wide colour target is below the UBWC minimum width), TILE6_3 (an 8-pixel-wide
+// depth target) and UBWC 4.0 (320x192 BGRA8, UBWC on the A740 and the A840 mock). The first texture's BO is filled
+// with 0xA5 through the CPU and released into the pool; the second texture of the same descriptor must be a pool hit
+// on that BO and hold no 0xA5 byte. With NATIVE_METAL_DISABLE_POOL_REINIT=1 (upstream's "R7 Fix 2"): the linear and
+// TILE6_3 targets keep the 0xA5 bytes and are counted as stale; UBWC is still reset by the back end (upstream), and
+// nothing is counted as re-initialised.
+static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
+    const bool reinitOff = (offEnv != nullptr && offEnv[0] == '1');
+    uint64_t n0 = 0, u0 = 0, b0 = 0, s0 = 0;
+    nm_v2_host_test_pool_reinit_stats(dev, &n0, &u0, &b0, &s0);
+    uint64_t expectBytes = 0;
+    // Returns how many bytes of the second texture's BO still hold the first texture's 0xA5 fill.
+    auto recycle = [&](MTLTextureDescriptor *td, uint16_t wantLayout, const char *what) -> uint64_t {
+        void *firstBo = nullptr;
+        uint64_t firstLen = 0;
+        @autoreleasepool {
+            id<MTLTexture> a = [dev newTextureWithDescriptor:td];
+            assert(a != nil);
+            assert(nm_v2_host_test_texture_layout(a) == wantLayout);
+            firstBo = nm_v2_host_test_texture_bo_bytes(a, &firstLen);
+            assert(firstBo != nullptr && firstLen >= 16ULL * 1024ULL);
+            memset(firstBo, 0xA5, (size_t)firstLen);
+            a = nil;
+        }
+        uint64_t h0 = 0, m0 = 0, sa = 0, ib = 0;
+        nm_v2_host_test_owned_pool_stats(dev, &h0, &m0, &sa, &ib);
+        uint64_t stale = 0;
+        @autoreleasepool {
+            id<MTLTexture> b = [dev newTextureWithDescriptor:td];
+            assert(b != nil);
+            assert(nm_v2_host_test_texture_layout(b) == wantLayout);
+            uint64_t h1 = 0, m1 = 0;
+            nm_v2_host_test_owned_pool_stats(dev, &h1, &m1, &sa, &ib);
+            uint64_t len = 0;
+            const uint8_t *p = (const uint8_t *)nm_v2_host_test_texture_bo_bytes(b, &len);
+            if (h1 != h0 + 1 || p != firstBo || len != firstLen) {
+                printf("FAIL: test_prst_pool_reinit %s: not a pool hit on the released BO (hits %llu -> %llu)\n", what,
+                       (unsigned long long)h0, (unsigned long long)h1);
+                assert(false);
+            }
+            for (uint64_t i = 0; i < len; ++i) stale += (p[i] == 0xA5) ? 1u : 0u;
+            expectBytes += len;
+            b = nil;
+        }
+        printf("  %s: %llu of %llu bytes still 0xA5\n", what, (unsigned long long)stale, (unsigned long long)firstLen);
+        return stale;
+    };
+
+    MTLTextureDescriptor *linTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:8
+                                                                                    height:1028
+                                                                                 mipmapped:NO];
+    linTd.storageMode = MTLStorageModePrivate;
+    linTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    MTLTextureDescriptor *depthTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                       width:8
+                                                                                      height:1540
+                                                                                   mipmapped:NO];
+    depthTd.storageMode = MTLStorageModePrivate;
+    depthTd.usage = MTLTextureUsageRenderTarget;
+    MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:320
+                                                                                     height:192
+                                                                                  mipmapped:NO];
+    ubwcTd.storageMode = MTLStorageModePrivate;
+    ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+
+    const uint64_t linStale = recycle(linTd, NM_LAYOUT_LINEAR, "linear Private RT");
+    const uint64_t depthStale = recycle(depthTd, NM_LAYOUT_TILED_6_3, "TILE6_3 Private depth RT");
+    const uint64_t ubwcStale = recycle(ubwcTd, NM_LAYOUT_UBWC_4, "UBWC Private RT");
+    uint64_t n1 = 0, u1 = 0, b1 = 0, s1 = 0;
+    nm_v2_host_test_pool_reinit_stats(dev, &n1, &u1, &b1, &s1);
+    assert(ubwcStale == 0);
+    if (reinitOff) {
+        assert(linStale > 0 && depthStale > 0);
+        assert(n1 == n0 && u1 == u0 && b1 == b0);
+        assert(s1 == s0 + 2);
+    } else {
+        assert(linStale == 0 && depthStale == 0);
+        assert(n1 == n0 + 3 && u1 == u0 + 1 && b1 == b0 + expectBytes);
+        assert(s1 == s0);
+    }
+    printf("PASS: test_prst_pool_reinit_zeroes_recycled_textures (%s: reinit %llu, ubwc %llu, bytes %llu, stale %llu)\n",
+           reinitOff ? "NATIVE_METAL_DISABLE_POOL_REINIT=1" : "built-in", (unsigned long long)(n1 - n0),
+           (unsigned long long)(u1 - u0), (unsigned long long)(b1 - b0), (unsigned long long)(s1 - s0));
+}
+
+// On the A840 (NM_V2_MOCK_DEVICE=a840) every render-encoder memory barrier is counted, and the
+// fragment -> fragment render-target ones (-textureBarrier, RenderBox's read-back barrier) are counted as RT barriers;
+// built in they are sent as full drains, with NATIVE_METAL_DISABLE_RB_DRAIN=1 as upstream's framebuffer-fetch-only
+// barrier. The command buffer completes either way. Other chips: nothing counted.
+static void test_nmx_rb_drain_counts_render_barriers(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_RB_DRAIN");
+    const bool off = (offEnv != nullptr && offEnv[0] == '1');
+    uint64_t b0 = 0, r0 = 0;
+    BOOL on = NO;
+    nm_v2_host_test_rb_drain_stats(&b0, &r0, &on);
+    assert((on == YES) == !off);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc != nil);
+    [enc textureBarrier];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers
+                    afterStages:MTLRenderStageVertex
+                   beforeStages:MTLRenderStageFragment];
+    [enc memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                    afterStages:MTLRenderStageFragment
+                   beforeStages:MTLRenderStageFragment];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    uint64_t b1 = 0, r1 = 0;
+    nm_v2_host_test_rb_drain_stats(&b1, &r1, nullptr);
+    if (nmv2_mock_is_a840()) {
+        assert(b1 == b0 + 3 && r1 == r0 + 2);
+    } else {
+        assert(b1 == b0 && r1 == r0);
+    }
+    printf("PASS: test_nmx_rb_drain_counts_render_barriers (%s, %s: barriers %llu, rt %llu)\n",
+           nmv2_mock_is_a840() ? "a840" : "a740", off ? "NATIVE_METAL_DISABLE_RB_DRAIN=1" : "built-in",
+           (unsigned long long)(b1 - b0), (unsigned long long)(r1 - r0));
+}
+
+// A GPU buffer fill before a render pass in the same command buffer is sealed into an earlier
+// segment when the pass begins, and a residency set declared on the command buffer is applied at commit (once). With
+// NATIVE_METAL_DISABLE_SEAL_WRITES=1 neither happens (upstream). The command buffer completes either way and the
+// buffer holds the fill.
+static void test_nmx_seal_writes_before_render_pass(id<MTLDevice> dev) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_SEAL_WRITES");
+    const bool off = (offEnv != nullptr && offEnv[0] == '1');
+    uint64_t s0 = 0, w0 = 0, r0 = 0;
+    BOOL on = NO;
+    nm_v2_host_test_seal_writes_stats(&s0, &w0, &r0, &on);
+    assert((on == YES) == !off);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(buf != nil);
+    MTLResidencySetDescriptor *rsDesc = [[MTLResidencySetDescriptor alloc] init];
+    NSError *rsErr = nil;
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsDesc error:&rsErr];
+    assert(rs != nil && rsErr == nil);
+    [rs addAllocation:buf];
+    [rs commit];
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    [cb useResidencySet:rs];
+    [cb useResidencySet:rs];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit fillBuffer:buf range:NSMakeRange(0, 4096) value:0x5A];
+    [blit endEncoding];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc != nil);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    uint64_t s1 = 0, w1 = 0, r1 = 0;
+    nm_v2_host_test_seal_writes_stats(&s1, &w1, &r1, nullptr);
+    if (off) {
+        assert(s1 == s0 && w1 == w0 && r1 == r0);
+    } else {
+        assert(s1 == s0 + 1 && r1 == r0 + 1);
+    }
+    printf("PASS: test_nmx_seal_writes_before_render_pass (%s: seals %llu, ubo waits %llu, sets at commit %llu)\n",
+           off ? "NATIVE_METAL_DISABLE_SEAL_WRITES=1" : "built-in", (unsigned long long)(s1 - s0),
+           (unsigned long long)(w1 - w0), (unsigned long long)(r1 - r0));
+}
+
+// (after upstream NativeMetal 6a24ac4's FIFO case, MIT): on a real-time-executor device (as
+// WindowServer) a command buffer with -encodeSignalEvent: between two blit encoders signals in the middle. Every
+// asynchronous mid-CB signal is counted as routed through -_dispatchCompletion: (built in) or sent to the completion
+// queue directly (NATIVE_METAL_DISABLE_SIGNAL_FIFO=1, upstream f884d7e). Built in, the command buffer's completed
+// handler runs on the same executor after the signal, so it sees the event at its value. Each command buffer completes
+// and the event reaches every value either way.
+static void test_a7w_mid_cb_signal_fifo(id<MTLDevice>) {
+    const char *offEnv = getenv("NATIVE_METAL_DISABLE_SIGNAL_FIFO");
+    const bool off = (offEnv != nullptr && offEnv[0] == '1');
+    id<MTLDevice> dev = realtime_executor_device();
+    uint64_t routed0 = 0, direct0 = 0;
+    BOOL on = NO;
+    nm_v2_host_test_signal_fifo_stats(&routed0, &direct0, &on);
+    assert((on == YES) == !off);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    assert(q != nil && buf != nil && ev != nil);
+    __block uint32_t handlerSawSignal = 0;
+    for (uint64_t iter = 1; iter <= 16; ++iter) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> b1 = [cb blitCommandEncoder];
+        [b1 fillBuffer:buf range:NSMakeRange(0, 64) value:(uint8_t)iter];
+        [b1 endEncoding];
+        [cb encodeSignalEvent:ev value:iter];
+        id<MTLBlitCommandEncoder> b2 = [cb blitCommandEncoder];
+        [b2 fillBuffer:buf range:NSMakeRange(64, 64) value:(uint8_t)iter];
+        [b2 endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+            if (ev.signaledValue >= iter) __atomic_fetch_add(&handlerSawSignal, 1u, __ATOMIC_RELAXED);
+        }];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+    // waitUntilCompleted may return before the completed handler: drain the executor with one more command buffer.
+    [commit_one_fill(q, buf) waitUntilCompleted];
+    for (int spin = 0; spin < 200 && ev.signaledValue < 16; ++spin) usleep(1000);
+    assert(ev.signaledValue >= 16);
+    uint64_t routed1 = 0, direct1 = 0;
+    nm_v2_host_test_signal_fifo_stats(&routed1, &direct1, nullptr);
+    const uint64_t dr = routed1 - routed0, dd = direct1 - direct0;
+    if (off) {
+        assert(dr == 0);
+    } else {
+        assert(dd == 0);
+        // Every signal that took the asynchronous path was on the handlers' executor, ahead of its handler.
+        if (dr == 16) assert(__atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED) == 16u);
+    }
+    printf("PASS: test_a7w_mid_cb_signal_fifo (%s: routed %llu, direct %llu, handlers after signal %u/16)\n",
+           off ? "NATIVE_METAL_DISABLE_SIGNAL_FIFO=1" : "built-in", (unsigned long long)dr, (unsigned long long)dd,
+           __atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED));
+}
+
+// From upstream PR #71, MIT: the scheduled-present decision. The host
+// mock is an A840 (NM_V2_MOCK_DEVICE=a840) or the upstream A740, so the mock chip follows
+// nmv2_sched_present_expected(); the A750 row is checked through the same accessor with its
+// chip id (the mock transport has no A750 device). A740 expectations are the old ones:
+// off unless the env forces on.
+static void test_sched_scheduled_present_defaults(id<MTLDevice> dev) {
+    const uint32_t origChipId = nm_v2_host_test_set_chip_id(dev, 0u);
+    const uint32_t chips[] = {0x43050a01u, 0x43051401u, 0x44050a31u, 0x44050000u, 0u};
+    for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
+        (void)nm_v2_host_test_set_chip_id(dev, chips[i]);
+        const BOOL got = nm_v2_host_test_scheduled_present_enabled(dev);
+        assert((got == YES) == nmv2_sched_present_expected_for(chips[i]));
+    }
+    const uint32_t mockChip = nmv2_mock_is_a840() ? 0x44050a31u : 0x43050a01u;
+    (void)nm_v2_host_test_set_chip_id(dev, mockChip);
+    assert((nm_v2_host_test_scheduled_present_enabled(dev) == YES) == nmv2_sched_present_expected());
+    (void)nm_v2_host_test_set_chip_id(dev, origChipId);
+    printf("PASS: test_sched_scheduled_present_defaults (%s mock: A740 %d A750 %d A840 %d A830 %d unknown %d)\n",
+           nmv2_mock_is_a840() ? "A840" : "A740", nmv2_sched_present_expected_for(chips[0]) ? 1 : 0,
+           nmv2_sched_present_expected_for(chips[1]) ? 1 : 0, nmv2_sched_present_expected_for(chips[2]) ? 1 : 0,
+           nmv2_sched_present_expected_for(chips[3]) ? 1 : 0, nmv2_sched_present_expected_for(chips[4]) ? 1 : 0);
+}
+
+// NM_A840_UBWC_MIP opt-in nm-ubwc-mip: with the gate at its default (NM_A840_UBWC_MIP unset or 0, no nm-ubwc-mip=1), a
+// Private mipmapped colour texture is created linear, on the device, in an automatic heap and in a placement heap: the
+// copies into a mipmapped UBWC texture use a one-level layout the sampler does not read. 256x256, 9 levels, R8, RGBA8
+// and RGB9E5. With the opt-in set the layouts are only printed (the A840 may then take UBWC 4.0).
+static void test_ubwc_mip_default_linear(id<MTLDevice> dev) {
+    const char *mipEnv = getenv("NM_A840_UBWC_MIP");
+    const bool optIn = mipEnv != nullptr && mipEnv[0] != '\0' && mipEnv[0] != '0';
+    Class texClass = NSClassFromString(@"NMV2Texture");
+    assert(texClass != nil);
+    const MTLPixelFormat fmts[] = {MTLPixelFormatR8Unorm, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGB9E5Float};
+    const char *fmtNames[] = {"R8", "RGBA8", "RGB9E5"};
+    unsigned checked = 0;
+    for (size_t f = 0; f < sizeof(fmts) / sizeof(fmts[0]); ++f) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmts[f]
+                                                                                       width:256
+                                                                                      height:256
+                                                                                   mipmapped:YES];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        assert(td.mipmapLevelCount == 9);
+        id<MTLTexture> devTex = [dev newTextureWithDescriptor:td];
+        assert(devTex != nil && devTex.mipmapLevelCount == 9);
+
+        const MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:td];
+        assert(sa.size > 0);
+        MTLHeapDescriptor *autoDesc = [[MTLHeapDescriptor alloc] init];
+        autoDesc.size = sa.size + sa.align;
+        autoDesc.storageMode = MTLStorageModePrivate;
+        autoDesc.type = MTLHeapTypeAutomatic;
+        id<MTLHeap> autoHeap = [dev newHeapWithDescriptor:autoDesc];
+        assert(autoHeap != nil);
+        id<MTLTexture> autoTex = [autoHeap newTextureWithDescriptor:td];
+        assert(autoTex != nil && autoTex.mipmapLevelCount == 9);
+
+        MTLHeapDescriptor *placeDesc = [[MTLHeapDescriptor alloc] init];
+        placeDesc.size = sa.size + sa.align;
+        placeDesc.storageMode = MTLStorageModePrivate;
+        placeDesc.type = MTLHeapTypePlacement;
+        id<MTLHeap> placeHeap = [dev newHeapWithDescriptor:placeDesc];
+        assert(placeHeap != nil);
+        id<MTLTexture> placeTex = [placeHeap newTextureWithDescriptor:td offset:0];
+        assert(placeTex != nil && placeTex.mipmapLevelCount == 9);
+        assert(ask_number(placeHeap, "allocatedSize") == placeHeap.size);
+        id<MTLTexture> atTex = ((id (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+            placeHeap, sel_registerName("newTextureWithDescriptor:atOffset:"), td, 0u);
+        assert(atTex != nil && atTex.heapOffset == 0u);
+
+        id<MTLTexture> texs[] = {devTex, autoTex, placeTex};
+        const char *where[] = {"device", "automatic heap", "placement heap"};
+        for (size_t i = 0; i < 3; ++i) {
+            assert([(id)texs[i] isKindOfClass:texClass]);
+            const uint16_t layout = nm_v2_host_test_texture_layout(texs[i]);
+            if (!optIn) {
+                if (layout != NM_LAYOUT_LINEAR)
+                    fprintf(stderr, "FAIL: %s 9-level Private texture (%s) has layout %u, expected linear\n",
+                            fmtNames[f], where[i], (unsigned)layout);
+                assert(layout == NM_LAYOUT_LINEAR);
+                ++checked;
+            } else {
+                printf("  ubwc-mip opt-in: %s 9-level Private texture (%s) layout %u\n", fmtNames[f], where[i],
+                       (unsigned)layout);
+            }
+        }
+    }
+    if (!optIn)
+        printf("PASS: test_ubwc_mip_default_linear (%s mock: %u 9-level Private textures linear: R8 / RGBA8 / RGB9E5 on "
+               "the device, in an automatic heap and in a placement heap)\n",
+               nmv2_mock_is_a840() ? "A840" : "A740", checked);
+    else
+        printf("PASS: test_ubwc_mip_default_linear (NM_A840_UBWC_MIP=%s: layouts printed, not checked)\n", mipEnv);
+}
+
+// NATIVE_METAL_REFUSE_ENC=1 is the "on" side. A render pass that cannot be encoded (no descriptor)
+// returns an ended encoder, every call on it is a no-op, and the command buffer reports the error; off, nil as before.
+static void test_we1_u2_refusing_render_encoder(id<MTLDevice> dev) {
+    const char *e = getenv("NATIVE_METAL_REFUSE_ENC");
+    const bool on = e && e[0] == '1';
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    assert(cb != nil);
+    MTLRenderPassDescriptor *none = nil;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:none];
+    if (!on) {
+        assert(enc == nil);
+        [cb commit];
+        [cb waitUntilCompleted];
+        printf("PASS: test_we1_u2_refusing_render_encoder (off: nil encoder)\n");
+        return;
+    }
+    assert(enc != nil);
+    // A client that cached the IMPs (RenderBox) calls through them: no crash, no work.
+    typedef void (*SetCullFn)(id, SEL, MTLCullMode);
+    SetCullFn setCull = (SetCullFn)[(NSObject *)enc methodForSelector:@selector(setCullMode:)];
+    assert(setCull != nullptr);
+    setCull(enc, @selector(setCullMode:), MTLCullModeNone);
+    [enc setViewport:(MTLViewport){0, 0, 16, 16, 0, 1}];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [enc endEncoding];
+    assert(cb.error != nil);
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.error != nil);
+    printf("PASS: test_we1_u2_refusing_render_encoder (on: non-nil encoder, command buffer error)\n");
+}
+
+// (nm-commit-wait, on in every program but WindowServer): a commit made while another thread still has a render
+// encoder open waits for that encoder (at most 250 ms) instead of freezing the plan under it; the command buffer then
+// completes without an error. With NATIVE_METAL_COMMIT_WAIT=0 nothing is asserted about the wait (the old behaviour).
+static void test_t1_r3a_commit_waits_for_open_encoder(id<MTLDevice> dev) {
+    const char *e = getenv("NATIVE_METAL_COMMIT_WAIT");
+    const bool on = !(e && e[0] == '0');
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    dispatch_semaphore_t opened = dispatch_semaphore_create(0);
+    dispatch_semaphore_t mayEnd = dispatch_semaphore_create(0);
+    dispatch_queue_t other = dispatch_queue_create("nmv2.t1.r3a.encoder", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(other, ^{
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        dispatch_semaphore_signal(opened);
+        dispatch_semaphore_wait(mayEnd, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        [enc endEncoding];
+    });
+    assert(dispatch_semaphore_wait(opened, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    // Not on `other`: a serial queue starts nothing else while the encoder's block waits for this signal.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+                   ^{ dispatch_semaphore_signal(mayEnd); });
+    [cb commit];
+    const uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ULL;
+    [cb waitUntilCompleted];
+    dispatch_sync(other, ^{});   // the encoder has ended, whether the commit waited for it or not
+    if (!on) {
+        printf("PASS: test_t1_r3a_commit_waits_for_open_encoder (off: commit returned after %llu ms)\n", (unsigned long long)ms);
+        return;
+    }
+    assert(ms >= 40u);
+    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    printf("PASS: test_t1_r3a_commit_waits_for_open_encoder (on: commit waited %llu ms, completed without error)\n",
+           (unsigned long long)ms);
+}
+
+// From UniXNU/NativeMetal PR #118 (Tinnci): waiting for a command buffer does not commit it, a completed handler that comes after
+// the completion is not called (Swift's waiter is), and a commit waits for a compute or blit encoder of another thread too.
+static void test_wait_no_autocommit_and_post_seal_completed_handler(id<MTLDevice> dev) {
+    for (const char *old : {"NATIVE_METAL_WAIT_COMMITS", "NATIVE_METAL_LATE_HANDLERS"}) {
+        const char *e = getenv(old);
+        if (e && e[0] == '1') {
+            printf("SKIP: test_wait_no_autocommit_and_post_seal_completed_handler (%s=1)\n", old);
+            return;
+        }
+    }
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    dispatch_queue_t other = dispatch_queue_create("nmv2.wait.encoder", DISPATCH_QUEUE_SERIAL);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = make_private_rgba8_64(dev);
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    for (BOOL scheduled : {NO, YES}) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        auto committing = std::make_shared<std::atomic<bool>>(false);
+        dispatch_async(other, ^{
+            usleep(15000);
+            assert(cb.status < MTLCommandBufferStatusCommitted);
+            [enc endEncoding];
+            committing->store(true);
+            [cb commit];
+        });
+        if (scheduled) [cb waitUntilScheduled];
+        else [cb waitUntilCompleted];
+        assert(committing->load());
+        [cb waitUntilCompleted];
+        dispatch_sync(other, ^{});
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+
+    id<MTLCommandBuffer> done = [q commandBuffer];
+    [done commit];
+    [done waitUntilCompleted];
+    auto late = std::make_shared<std::atomic<int>>(0);
+    [done addCompletedHandler:^(id<MTLCommandBuffer>) { late->fetch_add(1); }];
+    dispatch_semaphore_t waiter = dispatch_semaphore_create(0);
+    MTLCommandBufferHandler signal = ^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(waiter); };
+    ((void (*)(id, SEL, MTLCommandBufferHandler))objc_msgSend)(done, sel_registerName("__waitUntilCompletedAsync:"), signal);
+    assert(dispatch_semaphore_wait(waiter, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    usleep(5000);
+    assert(late->load() == 0);
+
+    const char *wait = getenv("NATIVE_METAL_COMMIT_WAIT");
+    for (BOOL blit : {NO, YES}) {
+        if (wait && wait[0] == '0') break;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        dispatch_semaphore_t opened = dispatch_semaphore_create(0);
+        auto ending = std::make_shared<std::atomic<bool>>(false);
+        dispatch_async(other, ^{
+            id<MTLCommandEncoder> enc = blit ? (id<MTLCommandEncoder>)[cb blitCommandEncoder] : [cb computeCommandEncoder];
+            dispatch_semaphore_signal(opened);
+            usleep(15000);
+            ending->store(true);
+            [enc endEncoding];
+        });
+        dispatch_semaphore_wait(opened, DISPATCH_TIME_FOREVER);
+        [cb commit];
+        assert(ending->load());
+        [cb waitUntilCompleted];
+        dispatch_sync(other, ^{});
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+    printf("PASS: test_wait_no_autocommit_and_post_seal_completed_handler\n");
 }
 
 static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
@@ -3823,6 +5118,539 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
     printf("PASS: depth/stencil buffer-texture copies green\n");
 }
 
+// The copy between a buffer and a texture in the last batch the back end got: its command (0: there is none) and what it says.
+extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len,
+                                                          uint64_t *out_as_gen);
+static uint16_t nmv2_last_buffer_texture_copy(id<MTLTexture> t, NmBufferTextureCopyPayload *out) {
+    const id box = object_getIvar((id)t, class_getInstanceVariable(object_getClass((id)t), "_backendBox"));
+    NmV2Device *raw = nullptr;
+    memcpy(&raw, (const uint8_t *)(__bridge const void *)box + ivar_getOffset(class_getInstanceVariable(object_getClass(box), "_dev")),
+           sizeof(raw));
+    std::vector<uint8_t> b(262144);
+    size_t n = 0;
+    uint64_t gen = 0;
+    assert(raw != nullptr && nm_v2_host_test_copy_last_frozen_batch(raw, b.data(), b.size(), &n, &gen) == NM_V2_OK);
+    assert(n >= sizeof(NmCommandBatchHeader));
+    const auto *h = reinterpret_cast<const NmCommandBatchHeader *>(b.data());
+    const auto *c = reinterpret_cast<const NmCommandRecord *>(b.data() + h->commands_offset);
+    for (uint32_t i = 0; i < h->command_count; ++i) {
+        if (c[i].opcode != NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE && c[i].opcode != NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER) continue;
+        assert(c[i].payload_bytes == sizeof(*out));
+        memcpy(out, b.data() + h->payload_offset + c[i].payload_offset, sizeof(*out));
+        return c[i].opcode;
+    }
+    return 0;
+}
+
+// Stands for a CAMetalLayer, with the colour space rule of its -setPixelFormat: (macOS 27.3): a layer whose program has set none
+// gets the default one of the format, a linear one for half-float.
+static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only their addresses are used
+@interface NMV2TestLayer : NSObject {
+@public
+    NSUInteger _format;
+    BOOL _opaque;
+    BOOL _ownSpace;
+    const void *_space;
+}
+- (void)setPixelFormat:(NSUInteger)format;
+- (void)setOpaque:(BOOL)opaque;
+- (BOOL)nonDefaultColorspace;
+- (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own;
+@end
+@implementation NMV2TestLayer
+- (void)setPixelFormat:(NSUInteger)format {
+    if (!_space || !_ownSpace) {
+        _space = format == (NSUInteger)MTLPixelFormatRGBA16Float ? &gTestLinearSpace : &gTestCodedSpace;
+        _ownSpace = NO;
+    }
+    _format = format;
+}
+- (void)setOpaque:(BOOL)opaque { _opaque = opaque; }
+- (BOOL)nonDefaultColorspace { return _ownSpace; }
+- (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own {
+    _space = space;
+    _ownSpace = own;
+}
+@end
+
+// Wide colour (BGR10_XR, BGRA10_XR) in a program (nm-xr10-apps, gen8): half-float inside, 10-bit codes for the processor, a
+// half-float window.
+static void test_xr10_apps(id<MTLDevice> dev) {
+    const char *off = getenv("NATIVE_METAL_DISABLE_XR10_APPS");
+    const char *formatOff = getenv("NM_A840_XR10");
+    if (!nmv2_mock_is_a840() || (off && off[0] == '1') || (formatOff && formatOff[0] == '0')) {
+        printf("PASS: test_xr10_apps (gen8 with nm-xr10-apps only, nothing to check here)\n");
+        return;
+    }
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    // Whatever way the driver makes such a picture, it is stored as the half-float picture of the same description would be.
+    struct Shape { MTLTextureType type; NSUInteger w, h, d, layers, levels, samples; };
+    const Shape shapes[] = {
+        {MTLTextureType2D, 8, 4, 1, 1, 1, 1},        {MTLTextureType2D, 64, 32, 1, 1, 1, 1},
+        {MTLTextureType2D, 256, 256, 1, 1, 1, 1},    {MTLTextureType2D, 64, 32, 1, 1, 3, 1},
+        {MTLTextureType2DArray, 64, 32, 1, 3, 1, 1}, {MTLTextureTypeCube, 32, 32, 1, 1, 1, 1},
+        {MTLTextureType3D, 32, 16, 4, 1, 1, 1},      {MTLTextureType2DMultisample, 64, 32, 1, 1, 1, 4},
+    };
+    auto stored = [](id<MTLTexture> t) {
+        uint64_t v[6] = {};
+        auto get = [&](const char *name, uint64_t *out, size_t bytes) {
+            const Ivar iv = class_getInstanceVariable(object_getClass((id)t), name);
+            assert(iv != nullptr);
+            memcpy(out, (const uint8_t *)(__bridge const void *)t + ivar_getOffset(iv), bytes);
+        };
+        NmV2ResourceInfo res{};
+        memcpy(&res, (const uint8_t *)(__bridge const void *)t +
+                         ivar_getOffset(class_getInstanceVariable(object_getClass((id)t), "_res")), sizeof(res));
+        get("_nmPixelFormat", &v[0], 2);
+        get("_layout", &v[1], 2);
+        get("_bytesPerRow", &v[2], 8);
+        get("_layerSizeBytes", &v[3], 4);
+        v[4] = res.size_bytes;
+        v[5] = res.stride_bytes;
+        return std::vector<uint64_t>(v, v + 6);
+    };
+    for (const MTLPixelFormat f : {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR})
+        for (const MTLStorageMode mode : {MTLStorageModeShared, MTLStorageModeManaged, MTLStorageModePrivate, MTLStorageModeMemoryless})
+            for (const Shape &s : shapes)
+                for (int way = 0; way < 4; ++way) {   // for shaders or as a target, from the device or from a heap
+                    MTLTextureDescriptor *a = [[MTLTextureDescriptor alloc] init];
+                    a.textureType = s.type;
+                    a.pixelFormat = f;
+                    a.width = s.w;
+                    a.height = s.h;
+                    a.depth = s.d;
+                    a.arrayLength = s.layers;
+                    a.mipmapLevelCount = s.levels;
+                    a.sampleCount = s.samples;
+                    a.storageMode = mode;
+                    a.usage = (way & 1) ? (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) : MTLTextureUsageShaderRead;
+                    MTLTextureDescriptor *b = [a copy];
+                    b.pixelFormat = MTLPixelFormatRGBA16Float;
+                    id<MTLTexture> x = nil, y = nil;
+                    if (way < 2) {
+                        x = [dev newTextureWithDescriptor:a];
+                        y = [dev newTextureWithDescriptor:b];
+                        assert(x != nil && y != nil);
+                    } else {
+                        if (mode != MTLStorageModeShared && mode != MTLStorageModePrivate) continue;   // no such heaps
+                        const MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:a];
+                        const MTLSizeAndAlign sb = [dev heapTextureSizeAndAlignWithDescriptor:b];
+                        assert(sa.size != 0 && sa.size == sb.size && sa.align == sb.align);
+                        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+                        hd.storageMode = mode;
+                        hd.size = 2u * (sa.size + sa.align);
+                        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+                        x = [heap newTextureWithDescriptor:a];
+                        y = [heap newTextureWithDescriptor:b];
+                        assert(x != nil && y != nil);
+                    }
+                    assert(x.pixelFormat == f && stored(x)[0] == NM_FMT_RGBA16_FLOAT && stored(x) == stored(y));
+                }
+    for (const MTLPixelFormat f : {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR}) {
+        const bool wide = f == MTLPixelFormatBGRA10_XR;
+        const NSUInteger n = wide ? 8u : 4u, w = 8u, h = 4u;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+        assert(t != nil && t.pixelFormat == f);
+        std::vector<uint8_t> in(w * h * n), out(w * h * n, 0x5A);
+        for (NSUInteger i = 0; i < w * h; ++i) {
+            const uint64_t b = (i * 33u) & 1023u, g = 384u + i, r = 894u - i, a = 384u + i * 16u;
+            const uint64_t px = wide ? (b << 6) | (g << 22) | (r << 38) | (a << 54) : b | (g << 10) | (r << 20);
+            memcpy(in.data() + i * n, &px, n);
+        }
+        [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:in.data() bytesPerRow:w * n];
+        [t getBytes:out.data() bytesPerRow:w * n fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        assert(in == out);
+        assert([t newTextureViewWithPixelFormat:f] != nil);
+        assert([t newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float] == nil);
+        assert([t newTextureViewWithPixelFormat:MTLPixelFormatBGR10_XR_sRGB] == nil);
+        td.pixelFormat = MTLPixelFormatRGBA16Float;
+        assert([[dev newTextureWithDescriptor:td] newTextureViewWithPixelFormat:f] != nil);   // a window's picture
+
+        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.vertexFunction = make_synthetic_ir3_function(dev, @"xr10_vs", MTLFunctionTypeVertex);
+        pd.fragmentFunction = make_synthetic_ir3_function(dev, @"xr10_fs", MTLFunctionTypeFragment);
+        pd.colorAttachments[0].pixelFormat = f;
+        NSError *err = nil;
+        assert([dev newRenderPipelineStateWithDescriptor:pd error:&err] != nil);
+
+        // The bytes of such a texture are not the ones a buffer copy would have to give.
+        id<MTLBuffer> buf = [dev newBufferWithLength:w * h * n options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
+          destinationBytesPerRow:w * n destinationBytesPerImage:w * n * h];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
+
+        // As a render target a Shared picture is compressed, so what the processor writes and reads goes through a staged copy of
+        // the driver's own. That one hands over half-float and must not be refused. Nothing executes here: the copy has to be in
+        // the batch, with the format the picture is stored in.
+        const NSUInteger rw = 64u, rh = 32u;
+        MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:rw height:rh mipmapped:NO];
+        rd.storageMode = MTLStorageModeShared;
+        rd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:rd], rt2 = [dev newTextureWithDescriptor:rd];
+        assert(rt != nil && rt2 != nil && nm_v2_host_test_texture_layout(rt) == NM_LAYOUT_UBWC_4);
+        std::vector<uint8_t> px(rw * rh * n, 0x33);
+        const MTLRegion all = MTLRegionMake2D(0, 0, rw, rh);
+        for (const uint16_t want : {(uint16_t)NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE, (uint16_t)NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER}) {
+            if (want == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE) {
+                [rt replaceRegion:all mipmapLevel:0 withBytes:px.data() bytesPerRow:rw * n];
+            } else {
+                [rt getBytes:px.data() bytesPerRow:rw * n fromRegion:all mipmapLevel:0];
+            }
+            NmBufferTextureCopyPayload cp{};
+            assert(nmv2_last_buffer_texture_copy(rt, &cp) == want);
+            assert(cp.pixel_format == NM_FMT_RGBA16_FLOAT && cp.tex_layout == NM_LAYOUT_UBWC_4);
+            assert(cp.copy_width == rw && cp.copy_height == rh && cp.buf_bytes_per_row == rw * 8u);
+        }
+
+        // The program's own copies between a buffer and it stay refused, both ways. A whole picture goes to another one of the
+        // driver's own, but not to or from an imported surface, which has the 10-bit codes (there is none for BGRA10_XR).
+        id<MTLTexture> codes = nil;
+        if (!wide) {
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+                (id)kIOSurfaceWidth : @(rw), (id)kIOSurfaceHeight : @(rh), (id)kIOSurfaceBytesPerElement : @4,
+                (id)kIOSurfaceBytesPerRow : @(rw * 4u), (id)kIOSurfacePixelFormat : @((uint32_t)'w30r')
+            });
+            assert(surf != nullptr);
+            codes = [dev newTextureWithDescriptor:rd iosurface:surf plane:0];
+            CFRelease(surf);
+            assert(codes != nil);
+        }
+        id<MTLBuffer> bytes = [dev newBufferWithLength:rw * rh * n options:MTLResourceStorageModeShared];
+        const MTLOrigin o = MTLOriginMake(0, 0, 0);
+        const MTLSize sz = MTLSizeMake(rw, rh, 1);
+        for (int way = 0; way < (wide ? 3 : 5); ++way) {
+            id<MTLCommandBuffer> c = [q commandBuffer];
+            id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+            if (way == 0) {
+                [e copyFromTexture:rt sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:sz toTexture:rt2 destinationSlice:0
+                    destinationLevel:0 destinationOrigin:o];
+            } else if (way == 1) {
+                [e copyFromBuffer:bytes sourceOffset:0 sourceBytesPerRow:rw * n sourceBytesPerImage:rw * n * rh sourceSize:sz
+                           toTexture:rt destinationSlice:0 destinationLevel:0 destinationOrigin:o];
+            } else if (way == 2) {
+                [e copyFromTexture:rt sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:sz toBuffer:bytes destinationOffset:0
+                    destinationBytesPerRow:rw * n destinationBytesPerImage:rw * n * rh];
+            } else {
+                [e copyFromTexture:(way == 3 ? rt : codes) sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:sz
+                           toTexture:(way == 3 ? codes : rt) destinationSlice:0 destinationLevel:0 destinationOrigin:o];
+            }
+            [e endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            assert((c.error == nil) == (way == 0));
+        }
+    }
+    // The window. The colour space comes from CoreGraphics, which a program with a CAMetalLayer has and this test has not.
+    assert(dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY) != nullptr);
+    assert(nm_v2_host_test_install_layer_formats([NMV2TestLayer class]));
+    NMV2TestLayer *layer = [[NMV2TestLayer alloc] init];
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatBGRA8Unorm && !layer->_opaque && layer->_space == &gTestCodedSpace);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA10_XR];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && !layer->_opaque);
+    const void *const windowSpace = layer->_space;
+    assert(windowSpace != nullptr && windowSpace != &gTestLinearSpace && windowSpace != &gTestCodedSpace && !layer->_ownSpace);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_opaque);
+    assert(layer->_space == windowSpace && !layer->_ownSpace);
+    // It was only a default: the next format brings its own, and half-float asked for by the program is linear, as on every Mac.
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatRGBA16Float];
+    assert(layer->_space == &gTestLinearSpace && !layer->_ownSpace);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
+    assert(layer->_space == &gTestCodedSpace && !layer->_ownSpace);
+    // A space the program has set stays.
+    [layer setColorspace:(CGColorSpaceRef)&gTestProgramSpace nonDefault:YES];
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_space == &gTestProgramSpace && layer->_ownSpace);
+    printf("PASS: test_xr10_apps\n");
+}
+
+// Depth/stencil textures with mip levels (nm-depth-mips, gen8): the texture Weather asks for, its views, a pass and copies
+// per level. Off (NATIVE_METAL_DISABLE_DEPTH_MIPS=1) and on A7XX such a texture is nil.
+static void test_depth_stencil_mip_levels(id<MTLDevice> dev) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                  width:16 height:16 mipmapped:NO];
+    td.mipmapLevelCount = 4;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+    const char *off = getenv("NATIVE_METAL_DISABLE_DEPTH_MIPS");
+    if (!nmv2_mock_is_a840() || (off && off[0] == '1')) {
+        assert(t == nil);
+        printf("PASS: depth/stencil textures with mip levels are refused here\n");
+        return;
+    }
+    assert(t != nil && t.mipmapLevelCount == 4);
+    auto resOf = [](id<MTLTexture> x) {
+        NmV2ResourceInfo r{};
+        Ivar iv = class_getInstanceVariable(object_getClass((id)x), "_res");
+        assert(iv != nullptr);
+        memcpy(&r, (const uint8_t *)(__bridge const void *)x + ivar_getOffset(iv), sizeof(r));
+        return r;
+    };
+    const uint64_t va = resOf(t).gpu_va;
+    // 16 x 16: every level of both planes is 4 KiB, all depth levels first.
+    struct View { MTLPixelFormat fmt; NSUInteger level, count; uint64_t off, bytes; };
+    const View views[] = {
+        {MTLPixelFormatDepth32Float_Stencil8, 0, 4, 0, 0x8000},
+        {MTLPixelFormatDepth32Float_Stencil8, 1, 1, 0x1000, 0x5000},
+        {MTLPixelFormatDepth32Float, 0, 4, 0, 0x4000},
+        {MTLPixelFormatDepth32Float, 3, 1, 0x3000, 0x1000},
+        {MTLPixelFormatX32_Stencil8, 0, 4, 0x4000, 0x4000},
+        {MTLPixelFormatX32_Stencil8, 2, 1, 0x6000, 0x1000},
+    };
+    auto view = [](id<MTLTexture> x, MTLPixelFormat f, NSUInteger level, NSUInteger count) {
+        return [x newTextureViewWithPixelFormat:f textureType:MTLTextureType2D
+                                         levels:NSMakeRange(level, count) slices:NSMakeRange(0, 1)];
+    };
+    for (const View &v : views) {
+        id<MTLTexture> x = view(t, v.fmt, v.level, v.count);
+        assert(x != nil && x.width == (16u >> v.level) && x.mipmapLevelCount == v.count);
+        assert(resOf(x).gpu_va == va + v.off && resOf(x).size_bytes == v.bytes);
+    }
+    id<MTLTexture> s = view(t, MTLPixelFormatX32_Stencil8, 0, 4);
+    assert(s != nil && resOf(view(s, MTLPixelFormatX32_Stencil8, 1, 1)).gpu_va == va + 0x5000);
+    assert(view(s, MTLPixelFormatDepth32Float, 0, 1) == nil && view(t, MTLPixelFormatR32Float, 0, 1) == nil);
+    assert([t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2DArray
+                                     levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)] == nil);
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    for (int separate = 0; separate < 2; ++separate) {
+        for (NSUInteger l = 0; l < 4; ++l) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.depthAttachment.texture = separate ? view(t, MTLPixelFormatDepth32Float, 0, 4) : t;
+            rp.depthAttachment.level = l;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+            rp.stencilAttachment.texture = t;
+            rp.stencilAttachment.level = l;
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(e != nil);
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+            std::vector<uint32_t> w(16384, 0u);
+            uint32_t n = 0u;
+            assert(nm_v2_host_test_emit_last_batch_pm4(dev, w.data(), (uint32_t)w.size(), &n) && n <= w.size());
+            bool depthSeen = false, stencilSeen = false;
+            for (uint32_t i = 0; i < n;) {
+                const uint32_t cnt = (w[i] >> 28) == 4u ? (w[i] & 0x7Fu) : (w[i] & 0x7FFFu);
+                const uint32_t reg = (w[i] >> 8) & 0x3FFFFu;
+                for (uint32_t k = 0; (w[i] >> 28) == 4u && k < cnt; ++k) {
+                    const uint32_t v = w[i + 1u + k];
+                    if (reg + k == REG_A6XX_RB_DEPTH_BUFFER_BASE && v != 0u) {
+                        assert(v == (uint32_t)(va + 0x1000u * l));
+                        depthSeen = true;
+                    }
+                    if (reg + k == REG_A6XX_RB_STENCIL_BUFFER_BASE && v != 0u) {
+                        assert(v == (uint32_t)(va + 0x4000u + 0x1000u * l));
+                        stencilSeen = true;
+                    }
+                }
+                i += 1u + cnt;
+            }
+            assert(depthSeen && stencilSeen);
+        }
+    }
+    // A render area larger than the level would reach into the next one.
+    MTLRenderPassDescriptor *big = [MTLRenderPassDescriptor renderPassDescriptor];
+    big.depthAttachment.texture = t;
+    big.depthAttachment.level = 2;
+    big.renderTargetWidth = 16;
+    big.renderTargetHeight = 16;
+    assert([[q commandBuffer] renderCommandEncoderWithDescriptor:big] == nil);
+
+    // Copies of level 1 (8 x 8): buffer to texture and back per plane, texture to texture, and a level that does not exist.
+    id<MTLTexture> t2 = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    assert(t2 != nil && buf != nil);
+    const MTLOrigin o = MTLOriginMake(0, 0, 0);
+    const MTLSize sz = MTLSizeMake(8, 8, 1);
+    for (NSUInteger level : {(NSUInteger)1, (NSUInteger)4}) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        for (MTLBlitOption opt : {MTLBlitOptionDepthFromDepthStencil, MTLBlitOptionStencilFromDepthStencil}) {
+            [bl copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:512 sourceSize:sz toTexture:t
+              destinationSlice:0 destinationLevel:level destinationOrigin:o options:opt];
+            [bl copyFromTexture:t sourceSlice:0 sourceLevel:level sourceOrigin:o sourceSize:sz toBuffer:buf
+                 destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:512 options:opt];
+        }
+        [bl copyFromTexture:t sourceSlice:0 sourceLevel:level sourceOrigin:o sourceSize:sz toTexture:t2
+           destinationSlice:0 destinationLevel:level destinationOrigin:o];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert((cb.error == nil) == (level == 1));
+    }
+
+    // Still refused: layers, Shared memory, several samples, more levels than the size has.
+    MTLTextureDescriptor *bad[4] = {[td copy], [td copy], [td copy], [td copy]};
+    bad[0].textureType = MTLTextureType2DArray;
+    bad[0].arrayLength = 2;
+    bad[1].storageMode = MTLStorageModeShared;
+    bad[2].textureType = MTLTextureType2DMultisample;
+    bad[2].sampleCount = 4;
+    bad[3].mipmapLevelCount = 6;
+    for (MTLTextureDescriptor *b : bad) assert([dev newTextureWithDescriptor:b] == nil);
+    // Single-plane formats have levels too.
+    for (MTLPixelFormat f : {MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm, MTLPixelFormatStencil8}) {
+        MTLTextureDescriptor *d1 = [td copy];
+        d1.pixelFormat = f;
+        id<MTLTexture> x = [dev newTextureWithDescriptor:d1];
+        assert(x != nil && resOf(view(x, f, 2, 1)).gpu_va == resOf(x).gpu_va + 0x2000);
+    }
+    printf("PASS: depth/stencil textures with mip levels: views, passes and copies per level\n");
+}
+
+// Encoder verbs with no implementation — count-buffer
+// indirect draws, ICB execution, mesh dispatches — must fail LOUDLY (command-buffer
+// error), not silently zero-stub. Verbs are sent through their IMPs so the test does
+// not depend on which SDK generation declared the newer count-buffer selectors.
+static void test_w2_unsupported_encoder_verbs_fail_loudly(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+    id<MTLTexture> rt = make_private_rgba8_64(dev);
+    id<MTLBuffer> indBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> cntBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> idxBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    assert(indBuf != nil && cntBuf != nil && idxBuf != nil);
+
+    auto passDesc = [&]() {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rt;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        return rp;
+    };
+    auto impFor = [](id target, const char *selName) -> IMP {
+        Method m = class_getInstanceMethod(object_getClass(target), sel_registerName(selName));
+        assert(m != nullptr);
+        return method_getImplementation(m);
+    };
+
+    // 1. Count-buffer indirect draws (all four forms) fault the command buffer.
+    {
+        SEL sel = sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
+        assert(enc != nil);
+        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
+            enc, sel, MTLPrimitiveTypeTriangle, 0, 3, 1, indBuf, 0, cntBuf, 0);
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+    {
+        SEL sel = sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
+        assert(enc != nil);
+        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
+            enc, sel, MTLPrimitiveTypeTriangle, 0, 3, 1, 0, indBuf, 0, cntBuf, 0);
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+    {
+        SEL sel = sel_registerName("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:instanceCount:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
+        assert(enc != nil);
+        ((void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
+            enc, sel, MTLPrimitiveTypeTriangle, MTLIndexTypeUInt16, idxBuf, 0, 1, indBuf, 0, cntBuf, 0);
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+    {
+        SEL sel = sel_registerName("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:instanceCount:baseInstance:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
+        assert(enc != nil);
+        ((void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
+            enc, sel, MTLPrimitiveTypeTriangle, MTLIndexTypeUInt16, idxBuf, 0, 1, 0, indBuf, 0, cntBuf, 0);
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+
+    // 2. ICB execution faults on both render and compute encoders.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
+        assert(enc != nil);
+        SEL sel = sel_registerName("executeCommandsInBuffer:withRange:");
+        ((void (*)(id, SEL, id, NSRange))impFor(enc, sel_getName(sel)))(enc, sel, nil, NSMakeRange(0, 1));
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        assert(enc != nil);
+        SEL sel = sel_registerName("executeCommandsInBuffer:withRange:");
+        ((void (*)(id, SEL, id, NSRange))impFor(enc, sel_getName(sel)))(enc, sel, nil, NSMakeRange(0, 1));
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        assert(enc != nil);
+        SEL sel = sel_registerName("executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:");
+        ((void (*)(id, SEL, id, id, NSUInteger))impFor(enc, sel_getName(sel)))(enc, sel, nil, indBuf, 0);
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+
+    // 3. Mesh dispatches fault instead of silently drawing nothing.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
+        assert(enc != nil);
+        SEL sel = sel_registerName("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:");
+        ((void (*)(id, SEL, MTLSize, MTLSize, MTLSize))impFor(enc, sel_getName(sel)))(
+            enc, sel, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
+        assert(enc != nil);
+        SEL sel = sel_registerName("drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:");
+        ((void (*)(id, SEL, id, NSUInteger, MTLSize, MTLSize))impFor(enc, sel_getName(sel)))(
+            enc, sel, indBuf, 0, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+        [enc endEncoding];
+        assert(cb.error != nil);
+    }
+
+    // 4. The deferred (parallel) encoder replays onto the real encoder and faults too.
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLParallelRenderCommandEncoder> par = [cb parallelRenderCommandEncoderWithDescriptor:passDesc()];
+        assert(par != nil);
+        id<MTLRenderCommandEncoder> sub = [par renderCommandEncoder]; // production parallel encoder vends sub-encoders with no descriptor (CI 48927908294: renderCommandEncoderWithDescriptor: undeclared)
+        assert(sub != nil);
+        SEL sel = sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
+        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(sub, sel_getName(sel)))(
+            sub, sel, MTLPrimitiveTypeTriangle, 0, 3, 1, indBuf, 0, cntBuf, 0);
+        [sub endEncoding];
+        [par endEncoding];
+        assert(cb.error != nil);
+    }
+    printf("PASS: W2 unsupported encoder verbs fail loudly (count-indirect/ICB/mesh)\n");
+}
+
 static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
     MTLArgumentDescriptor *dBuf = [MTLArgumentDescriptor argumentDescriptor];
     dBuf.dataType = MTLDataTypePointer;
@@ -3876,6 +5704,38 @@ static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
     assert(cvals[0] == 0x11223344u && cvals[3] == 0xDDEEFF00u);
     assert([enc constantDataAtIndex:99] == nullptr);
     printf("PASS: Tier-2 MTLArgumentEncoder layout and handle/constant encoding green\n");
+}
+
+// What an argument of each data type takes in an argument buffer, against the tables of Metal.framework itself.
+static void test_argument_encoder_data_types(id<MTLDevice> dev) {
+    auto size_of = (NSUInteger (*)(MTLDataType))dlsym(RTLD_DEFAULT, "MTLDataTypeGetSize");
+    auto align_of = (NSUInteger (*)(MTLDataType))dlsym(RTLD_DEFAULT, "MTLDataTypeGetAlignment");
+    if (!size_of || !align_of) {
+        printf("SKIP: argument encoder data types: Metal.framework does not export its tables\n");
+        return;
+    }
+    MTLArgumentDescriptor *d = [MTLArgumentDescriptor argumentDescriptor];
+    int seen = 0;
+    for (NSUInteger t = MTLDataTypeFloat; t <= 139; ++t) {
+        const NSUInteger size = size_of((MTLDataType)t), align = align_of((MTLDataType)t);
+        if (size == 0) continue;
+        d.dataType = (MTLDataType)t;
+        id<MTLArgumentEncoder> e = [dev newArgumentEncoderWithArguments:@[d]];
+        if (!e || e.encodedLength != ((size + align - 1) & ~(align - 1)) || e.alignment != align) {
+            fprintf(stderr, "FAIL: data type %lu: length %lu, alignment %lu, Metal says %lu and %lu\n", (unsigned long)t,
+                    (unsigned long)e.encodedLength, (unsigned long)e.alignment, (unsigned long)size, (unsigned long)align);
+            std::abort();
+        }
+        ++seen;
+    }
+    assert(seen > 80);
+    // A member that nothing can be written to takes no room and does not cost the others their encoder.
+    MTLArgumentDescriptor *none = [MTLArgumentDescriptor argumentDescriptor];
+    d.dataType = MTLDataTypeFloat4;
+    d.index = 1;
+    id<MTLArgumentEncoder> both = [dev newArgumentEncoderWithArguments:@[none, d]];
+    assert(both.encodedLength == 16);
+    printf("PASS: argument encoder: %d data types\n", seen);
 }
 
 // Regression test for VFX.framework / Metal 3 Tier-2 argument-buffer encoding via
@@ -4127,7 +5987,7 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
         NSString *vendor = ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("vendorName"));
         assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
         assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);
-        assert([dev.name rangeOfString:@"Qualcomm Adreno 740"].location != NSNotFound);
+        assert([dev.name rangeOfString:[NSString stringWithUTF8String:nmv2_expected_product_name()]].location != NSNotFound);
         assert(![dev supportsFamily:MTLGPUFamilyApple5]);
         assert(![dev supportsFamily:MTLGPUFamilyApple7]);
 
@@ -4311,6 +6171,13 @@ static void test_r11b_mtlb_wrap_reflection_and_glir_path(id<MTLDevice> dev) {
         const uint8_t badWrap[20] = { 0xDE, 0xC0, 0x17, 0x0B, 0, 0, 0, 0, 20, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0 };
         assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(badWrap, sizeof(badWrap), @"__main", MTLFunctionTypeVertex) == nil);
         assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), @"__main", (MTLFunctionType)99) == nil);
+        // A name may use all of the tag's 16-bit length, which counts the closing NUL; one byte more is refused.
+        for (NSUInteger n : {(NSUInteger)287u, (NSUInteger)4096u, (NSUInteger)65534u, (NSUInteger)65535u}) {
+            NSString *name = [@"" stringByPaddingToLength:n withString:@"n" startingAtIndex:0];
+            NSData *lib = nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), name, MTLFunctionTypeKernel);
+            assert((lib != nil) == (n < 65535u));
+            if (lib) assert(memmem(lib.bytes, lib.length, name.UTF8String, n + 1u) != nullptr);
+        }
 
         // 2. Verify NMV2RenderPipelineReflection pluginReturnData + usageFlags SPIs.
         NSData *vsRet = [@"vs-bplist" dataUsingEncoding:NSUTF8StringEncoding];
@@ -4674,6 +6541,66 @@ static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t le
 
 extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
     NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
+
+// A copy of level 0 of a compressed texture moves the block rows of that level and nothing behind them: the smaller
+// levels of the destination slice stay as they are. The mock runs no GPU commands, so the range of the recorded copy is
+// checked here; nm-gpubench --only bccopy compares the data on a GPU.
+static void test_bc_level0_copy_range(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    const struct { NSUInteger size, sourceLevels, slices; } cases[] = {{10, 4, 2}, {10, 1, 2}, {256, 4, 2}, {256, 1, 1}};
+    for (const auto &c : cases) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
+                                                                                      width:c.size height:c.size mipmapped:YES];
+        if (c.slices > 1) {
+            td.textureType = MTLTextureType2DArray;
+            td.arrayLength = c.slices;
+        }
+        td.storageMode = MTLStorageModePrivate;
+        td.mipmapLevelCount = c.sourceLevels;
+        id<MTLTexture> src = [dev newTextureWithDescriptor:td];
+        td.mipmapLevelCount = 4;
+        id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
+        assert(src != nil && dst != nil);
+        const NSUInteger slice = c.slices - 1;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        [bl copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(c.size, c.size, 1) toTexture:dst destinationSlice:slice destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+
+        NmV2ResourceInfo s{}, d{};
+        get_ivar_bytes(src, "_res", &s, sizeof(s));
+        get_ivar_bytes(dst, "_res", &d, sizeof(d));
+        NmV2LinearMipLayout l{};
+        assert(nm_v2_compute_linear_mip_layout((uint32_t)c.size, (uint32_t)c.size, NM_FMT_BC7_RGBA_UNORM, 4u,
+                                               (uint32_t)c.slices, &l) == NM_V2_OK);
+        NmV2Device *rawDev = nullptr;
+        get_ivar_bytes(object_getIvar(src, class_getInstanceVariable(object_getClass(src), "_backendBox")), "_dev",
+                       &rawDev, sizeof(rawDev));
+        std::vector<uint8_t> batch(65536);
+        size_t len = 0;
+        uint64_t gen = 0;
+        assert(nm_v2_host_test_copy_last_frozen_batch(rawDev, batch.data(), batch.size(), &len, &gen) == NM_V2_OK);
+        assert(len >= sizeof(NmCommandBatchHeader));
+        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batch.data());
+        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batch.data() + hdr->commands_offset);
+        unsigned copies = 0;
+        for (uint32_t i = 0; i < hdr->command_count; ++i) {
+            if (cmds[i].opcode != NM_CMD_BLIT_COPY_BUFFER) continue;
+            ++copies;
+            assert(cmds[i].inline_args[0] == s.gpu_va);
+            assert(cmds[i].inline_args[1] == d.gpu_va + (uint64_t)slice * l.layer_size_bytes);
+            assert(cmds[i].inline_args[2] == (uint64_t)((c.size + 3u) / 4u) * l.level_pitch[0]);
+            assert(cmds[i].inline_args[2] <= l.level_offset[1]);
+        }
+        assert(copies == 1u);
+    }
+    printf("PASS: a copy of level 0 of a BC7 texture covers that level only\n");
+}
 
 static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
     @autoreleasepool {
@@ -5281,6 +7208,168 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
     }
 }
 
+static void test_command_queue_honours_max_command_buffer_count(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:1];
+    assert(q != nil);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(q, @selector(maxCommandBufferCount)) == 1u);
+
+    // Subtest A: maxCommandBufferCount=1 blocks a second commandBuffer until the first completes.
+    {
+        id<MTLCommandBuffer> cb1 = [q commandBuffer];
+        assert(cb1 != nil);
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+        __block id<MTLCommandBuffer> cb2 = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(started);
+            cb2 = [q commandBuffer];
+            dispatch_semaphore_signal(acquired);
+        });
+        assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        // Must still be blocked while cb1 is uncommitted & alive.
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
+
+        [cb1 commit];
+        [cb1 waitUntilCompleted];
+        assert(cb1.status == MTLCommandBufferStatusCompleted);
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(cb2 != nil);
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        assert(cb2.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // Subtest B: Dropping an uncommitted CB releases its slot in -dealloc.
+    {
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+        __block id<MTLCommandBuffer> cbAfterDealloc = nil;
+        @autoreleasepool {
+            id<MTLCommandBuffer> uncommitted = [q commandBuffer];
+            assert(uncommitted != nil);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                dispatch_semaphore_signal(started);
+                cbAfterDealloc = [q commandBuffer];
+                dispatch_semaphore_signal(acquired);
+            });
+            assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+            assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
+            uncommitted = nil;
+        }
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(cbAfterDealloc != nil);
+        [cbAfterDealloc commit];
+        [cbAfterDealloc waitUntilCompleted];
+        assert(cbAfterDealloc.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // Subtest C: Allocating a new CB inside addCompletedHandler: on maxCommandBufferCount=1 MUST NOT deadlock.
+    {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL nestedOk = NO;
+        id<MTLCommandBuffer> cbOuter = [q commandBuffer];
+        assert(cbOuter != nil);
+        [cbOuter addCompletedHandler:^(id<MTLCommandBuffer> completedCb) {
+            assert(completedCb.status == MTLCommandBufferStatusCompleted);
+            id<MTLCommandBuffer> cbNested = [q commandBuffer];
+            if (cbNested != nil) {
+                [cbNested commit];
+                [cbNested waitUntilCompleted];
+                nestedOk = (cbNested.status == MTLCommandBufferStatusCompleted);
+            }
+            dispatch_semaphore_signal(done);
+        }];
+        [cbOuter commit];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(nestedOk);
+    }
+
+    // Subtest D: Allocating a new CB inside addScheduledHandler: on maxCommandBufferCount=1 MUST NOT deadlock
+    // (completion worker publishes state & releases slot independently of _callbackQueue).
+    {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL nestedOk = NO;
+        id<MTLCommandBuffer> cbOuter = [q commandBuffer];
+        assert(cbOuter != nil);
+        [cbOuter addScheduledHandler:^(id<MTLCommandBuffer> schedCb) {
+            (void)schedCb;
+            id<MTLCommandBuffer> cbNested = [q commandBuffer];
+            if (cbNested != nil) {
+                [cbNested commit];
+                [cbNested waitUntilCompleted];
+                nestedOk = (cbNested.status == MTLCommandBufferStatusCompleted);
+            }
+            dispatch_semaphore_signal(done);
+        }];
+        [cbOuter commit];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(nestedOk);
+    }
+
+    // Subtest E: Committed CB blocked on an unsignaled MTLEvent holds the slot until signaled & completed.
+    {
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        assert(ev != nil);
+        id<MTLCommandBuffer> cbWait = [q commandBuffer];
+        assert(cbWait != nil);
+        [cbWait encodeWaitForEvent:ev value:1];
+        [cbWait commit];
+
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+        __block id<MTLCommandBuffer> cbAfterEv = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(started);
+            cbAfterEv = [q commandBuffer];
+            dispatch_semaphore_signal(acquired);
+        });
+        assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
+
+        ev.signaledValue = 1;
+        [cbWait waitUntilCompleted];
+        assert(cbWait.status == MTLCommandBufferStatusCompleted);
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(cbAfterEv != nil);
+        [cbAfterEv commit];
+        [cbAfterEv waitUntilCompleted];
+        assert(cbAfterEv.status == MTLCommandBufferStatusCompleted);
+    }
+    printf("PASS: test_command_queue_honours_max_command_buffer_count\n");
+}
+
+// The kernel's GPU status polled outside a fence wait. A restart that worked moves `suspends`
+// only and command buffers go on; a restart that failed is reported once, with the address-space generation moved.
+// Runs last: it moves the device's generation.
+static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
+    NmV2DeviceStatus s0 = {}, s1 = {}, s2 = {}, s3 = {};
+    assert(nm_v2_host_test_poll_device_status(dev, &s0) == NM_V2_OK);
+    assert(s0.state == NM_V2_DEVICE_STATE_OK);
+
+    assert(nm_v2_host_test_set_kernel_status(dev, s0.faults, s0.suspends + 1u) == NM_V2_OK);
+    assert(nm_v2_host_test_poll_device_status(dev, &s1) == NM_V2_OK);
+    assert(s1.state == NM_V2_DEVICE_STATE_OK && s1.faults == s0.faults && s1.suspends == s0.suspends + 1u);
+    assert(s1.address_space_generation == s0.address_space_generation);
+    {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted);
+    }
+
+    assert(nm_v2_host_test_set_kernel_status(dev, s0.faults + 1u, s1.suspends) == NM_V2_OK);
+    assert(nm_v2_host_test_poll_device_status(dev, &s2) == NM_V2_ERR_FAULT);
+    assert(s2.state == NM_V2_DEVICE_STATE_LOST && s2.faults == s0.faults + 1u);
+    assert(s2.address_space_generation == s1.address_space_generation + 1u);
+    assert(s2.inflight_batches == 0u);
+
+    assert(nm_v2_host_test_poll_device_status(dev, &s3) == NM_V2_OK);
+    assert(s3.state == NM_V2_DEVICE_STATE_OK && s3.faults == s2.faults);
+    assert(s3.address_space_generation == s2.address_space_generation);
+    printf("PASS: r16 device status poll: restart keeps the generation, a failed restart is reported once\n");
+}
+
 // Regression test for WindowServer AirPlay virtual display SIGABRT:
 // When a 64B-aligned IOSurface is first imported with strict RO usage (ShaderRead = 0x1, mapped
 // coherent WB-IS in the process VM) and while that RO texture is still active a second caller
@@ -5289,7 +7378,9 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
 // NativeAdrenoMetalV2 must transparently fall back to owned RW shadow backing (never nil) while
 // the active RO root lives, mark the IOSurfaceID RW-seen so the RO root destroys immediately on
 // release (skipping the 5s idle LRU), and promote subsequent RO+RW pairs to zero-copy direct RW.
+// gen8 (the A840 mock): that kernel maps the pages read-only and writable side by side, so nothing needs a shadow.
 static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) {
+    const bool needsShadow = !nmv2_mock_is_a840();
     const NSUInteger w = 256;
     const NSUInteger h = 64;
     const NSUInteger bpr = w * 4; // 1024 B (64B-aligned, like WindowServer 2252x1440 stride=9216)
@@ -5339,7 +7430,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
         assert(rwTex.width == w && rwTex.height == h);
         uint64_t rwTok = 0;
         assert(nm_v2_host_test_texture_backing_info(rwTex, &isShadow, &isRo, &rwTok));
-        assert(isShadow && !isRo && rwTok != 0 && rwTok != roTok);
+        assert(isShadow == needsShadow && !isRo && rwTok != 0 && rwTok != roTok);
 
         // 2b. While roTex is STILL live (and surf's IOSurfaceID is now in _rwSeenIoSurfaceIds),
         //     another RO import must keep compatible RO access (never self-conflict into nil).
@@ -5370,7 +7461,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
 
     // 4. After all release, the surface is in _rwSeenIoSurfaceIds: a fresh RO import must map
     //    RW directly so a concurrent RW import reuses the exact same zero-copy direct RW root.
-    @autoreleasepool {
+    if (needsShadow) @autoreleasepool {
         id<MTLTexture> roTex2 = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
         assert(roTex2 != nil);
         BOOL isShadow2 = YES, isRo2 = YES;
@@ -5446,7 +7537,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
 
                 BOOL dstShadow = NO, dstRo = YES;
                 assert(nm_v2_host_test_texture_backing_info(dstTex, &dstShadow, &dstRo, nullptr));
-                assert(dstShadow && !dstRo);
+                assert(dstShadow == needsShadow && !dstRo);
 
                 compRo = nil;
                 srcTex = nil;
@@ -5505,7 +7596,7 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
             assert(tRw != nil);
             BOOL yShadow = NO, yRoFlag = YES;
             assert(nm_v2_host_test_texture_backing_info(tRw, &yShadow, &yRoFlag, nullptr));
-            assert(yShadow && !yRoFlag);
+            assert(yShadow == needsShadow && !yRoFlag);
             tRo = nil;
             tRw = nil;
         }
@@ -5875,7 +7966,9 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     unsetenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
     id<MTLTexture> csTexDefault = [heap newTextureWithDescriptor:csDesc];
     assert(csTexDefault != nil);
-    assert(nm_v2_host_test_texture_layout(csTexDefault) == NM_LAYOUT_TILED_6_3);
+    // gen8 (the A840 mock) keeps UBWC there: its kernels write compressed images.
+    assert(nm_v2_host_test_texture_layout(csTexDefault) ==
+           (nmv2_mock_is_a840() ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_TILED_6_3));
 
     MTLTextureDescriptor *rtDesc = [csDesc copy];
     rtDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
@@ -5917,9 +8010,13 @@ int main() {
         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
+        NMV2_RUN_TEST(test_unknown_and_long_function_names, dev);
+        NMV2_RUN_TEST(test_library_url_is_opened_at_its_path, dev);
         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
+        NMV2_RUN_TEST(test_reflection_of_a_list, dev);
+        NMV2_RUN_TEST(test_stage_input_attributes, dev);
         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
@@ -5929,22 +8026,42 @@ int main() {
         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
         NMV2_RUN_TEST(test_async_compile_runs_at_caller_qos, dev);
+        NMV2_RUN_TEST(test_async_compile_in_parallel, dev);
         NMV2_RUN_TEST(test_async_compile_runs_concurrently_without_hardcoded_cap, dev);
         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
+        NMV2_RUN_TEST(test_bc_level0_copy_range, dev);
         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+        NMV2_RUN_TEST(test_small_multisample_targets_lowered_to_one_sample, dev);
+        NMV2_RUN_TEST(test_one_aspect_of_a_packed_depth_stencil_target, dev);
+        NMV2_RUN_TEST(test_wait_until_scheduled_covers_iosurface_writes, dev);
+        NMV2_RUN_TEST(test_command_queue_honours_max_command_buffer_count, dev);
+        NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+        NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+        NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
+        NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+        NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
+        NMV2_RUN_TEST(test_sched_scheduled_present_defaults, dev);
+        NMV2_RUN_TEST(test_ubwc_mip_default_linear, dev);
+        NMV2_RUN_TEST(test_we1_u2_refusing_render_encoder, dev);
+        NMV2_RUN_TEST(test_t1_r3a_commit_waits_for_open_encoder, dev);
+        NMV2_RUN_TEST(test_wait_no_autocommit_and_post_seal_completed_handler, dev);
         NMV2_RUN_TEST(test_chip_aware_single_sample_and_air_flags, dev);
 #if !defined(NM_V2_NO_AIR_COMPILER)
         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
         NMV2_RUN_TEST(test_concurrent_air_compiler_leases_and_teardown_deferral);
 #endif
         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
+        NMV2_RUN_TEST(test_depth_stencil_mip_levels, dev);
+        NMV2_RUN_TEST(test_xr10_apps, dev);
+        NMV2_RUN_TEST(test_w2_unsupported_encoder_verbs_fail_loudly, dev);
         NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);
+        NMV2_RUN_TEST(test_argument_encoder_data_types, dev);
         NMV2_RUN_TEST(test_argument_encoder_from_buffer_binding_and_layout, dev);
         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
@@ -5959,6 +8076,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+        NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;
