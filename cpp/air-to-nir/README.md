@@ -4,7 +4,7 @@ Self-contained C++20 compiler frontend and Adreno 740 (`chip_id=0x43050a01`) IR3
 
 ## Hard Architectural Guarantees
 
-- **Zero `metal2vulkan` / `m2v` / Turnip / Vulkan runtime dependency**: links only against Mesa's pinned compiler static archives (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`: `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a`) and system `libz`/`libc++`/`libSystem`.
+- **Zero `metal2vulkan` / `m2v` / Turnip / Vulkan runtime dependency**: links only against Mesa's pinned compiler static archives (`1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49` with `patches/`, see `manifests/mesa_pin_a8xx.json`: `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a`) and system `libz`/`libc++`/`libSystem`.
 - **Zero `libLLVM` dependency**: macOS VM ships only `x86_64` `libLLVM` (no `arm64e` slice). `bitcode_reader.cpp` implements a self-contained C++20 LLVM Bitstream/Bitcode reader tailored to Apple AIR 2.4–2.9 (`MODULE_CODE_VERSION=2`, `STRTAB_BLOCK=23`, 100% typed pointers `TYPE_CODE_POINTER=8`, FP16 `half`, full metadata graphs).
 - **Native FP16 Preservation (Milestone 0B)**: preserves IEEE FP16 (`half` → 16-bit NIR SSA, `air.fma.*f16`/`llvm.fmuladd.*f16` → 16-bit `nir_fmad`) so Mesa's A740 `ir3` backend emits hardware `mad.f16` on merged `hr*` half registers with zero FP32 promotion (`mad.f16=16, mad.f32=0` verified via `ir3-disasm -c 43050a01`).
 - **Contract 7 Honesty**: never silently drops unsupported `air.*` intrinsics, unsupported stages/arguments (e.g. Apple TBDR imageblocks `arg 0 (block)`), missing required function constants, or unresolved external/visible linked functions. Every failure returns a structured `NmAirStatus` code plus explicit `error_detail_utf8`.
@@ -39,7 +39,8 @@ MTLB / FAT32 (.metallib)
                              canonical SHA-256 keys (chip_id + compiler rev + AIR bitcode SHA-256 + semantic flags
                              + sorted FCs/linked funcs/VFTs/sibling MTLB functions), sharded `<dir>/<h01>/<h23>/<sha256>.nmir3`,
                              128B LE header + full SHA-256(header[0..96) || payload) authentication,
-                             temp + fsync/F_FULLFSYNC + atomic rename
+                             temp + atomic rename (no flush: the SHA-256 refuses a torn entry);
+                             `nm_air_archive_*`: the same entries in memory and in a file that a Metal program keeps (MTLBinaryArchive)
 ```
 
 ## Deterministic A740 Bindless Descriptor Slot Map (`desc_set = 0`, or `desc_set = 1` for FS with `NM_AIR_FLAG_FS_DESC_SET_1`)
@@ -51,7 +52,17 @@ MTLB / FAT32 (.metallib)
 | `160 .. 175` | Direct `[[sampler(0..15)]]` |
 | `176 .. 191` | Inline `constexpr sampler` states (`!air.sampler_states`) |
 | `192 .. 199` | Framebuffer fetch `[[color(0..7)]]` inputs (`NM_AIR_BIND_FRAMEBUFFER_FETCH`) |
+| `200 .. 255` | A8XX: the levels and faces of a texture that is written (`NM_AIR_BIND_TEXTURE_LEVELS`). A7XX uses `232 .. 247` for this (`NM_AIR_BIND_TEX_MIP_TABLE`) |
 | `256 + B*32 + F` | Argument buffer `[[buffer(B)]]` resource field `[[id(F)]]` (device/constant buffer, texture, sampler, VFT) |
+
+## Passes per GPU Generation
+
+`tuned_passes_on()` (`src/air_to_nir_internal.hpp`) says which pipeline a chip gets:
+
+- **A7XX**: the large set of NIR passes, the retries of `ir3_pipeline.cpp` and `emit_structured_dag`, all tuned on that hardware.
+- **A8XX**: the smaller pipeline that was tested on that hardware; branches are nested ifs along the dominator tree (`emit_graph`).
+  `NATIVE_METAL_AIR_GEN8_PASSES=1` gives it the pipeline of A7XX to compare. The switch is part of the compiler revision, so the
+  two never share an entry of the shader store. `NATIVE_METAL_FLAT_BRANCHES=1` is the old flat list of blocks.
 
 ## macOS 27.3 `26C5035r` Corpus Audit & Phase 4 Precompile Coverage
 
@@ -73,15 +84,15 @@ MTLB / FAT32 (.metallib)
 
 ## Critical Mesa ABI Note (`HAVE_FUNC_ATTRIBUTE_PACKED`)
 
-Mesa `85fda3b36405` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRIBUTE_PACKED -DNDEBUG`. Any C/C++ translation unit including `compiler/nir/nir.h` **must** define `HAVE_FUNC_ATTRIBUTE_PACKED=1` before including Mesa headers (enforced in `src/air_to_nir_internal.hpp` via `static_assert(sizeof(nir_instr_type) == 1)`), otherwise `ENUM_PACKED` expands empty and `sizeof(nir_instr_type)` silently mismatches (`4` vs `1`), corrupting NIR structs at runtime.
+Mesa `1b7dfc3d56f4` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRIBUTE_PACKED -DNDEBUG`. Any C/C++ translation unit including `compiler/nir/nir.h` **must** define `HAVE_FUNC_ATTRIBUTE_PACKED=1` before including Mesa headers (enforced in `src/air_to_nir_internal.hpp` via `static_assert(sizeof(nir_instr_type) == 1)`), otherwise `ENUM_PACKED` expands empty and `sizeof(nir_instr_type)` silently mismatches (`4` vs `1`), corrupting NIR structs at runtime.
 
 ## Build & Verification
 
 ### 1. Linux Host (ASan/UBSan + Live `ir3-disasm -c 43050a01` + Atomic Cache Tests)
 ```bash
 python3 cpp/air-to-nir/tools/run_air_tests.py \
-  --mesa-src /tmp/mesa-host-85fda3b36405/src \
-  --mesa-build /tmp/mesa-host-85fda3b36405/build \
+  --mesa-src /tmp/mesa-host-1b7dfc3d56f4/src \
+  --mesa-build /tmp/mesa-host-1b7dfc3d56f4/build \
   --boundary-metallib <path/to/boundary.metallib> \
   --suite-metallib <path/to/tier1_suite.metallib> \
   --stage2-metallib <path/to/stage2_probe.metallib> \
@@ -95,7 +106,38 @@ python3 cpp/air-to-nir/tools/check_arm64e_vm.py
 
 ### 3. Phase 4 Offline Corpus Precompiler & Atomic Cache Builder
 ```bash
-python3 cpp/air-to-nir/tools/precompile_corpus.py \
+python3 cpp/air-to-nir/tools/precompile_corpus.py --build-tag <12 hex digits> \
   --cache-dir <output_cache_dir> \
   --report-json <output_report.json>
 ```
+
+## Ready-made shaders: the pack in the bundle
+
+`NMAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack` is a read-only file of store entries. With the boot word `nm-pack=1` (or
+`NATIVE_METAL_SEED_PACK=1` for one process) the driver looks there first, then in its store, and compiles only what neither has. It works with
+`nm-disk-cache=0` too, and in sandboxes that may not keep anything. A pack is good for one driver version and one chip: the key of an entry
+contains both, each entry names them again and has a checksum, so a pack of another version is never used. The line `nmv2-seed-pack fits
+programs=N bytes=N rev=<build tag>` says once per process what the driver found.
+
+What the pack holds was compiled from the system's own programs. Make it and keep it on your own machine; it does not belong into a
+repository or a public build.
+
+1. **Collect.** Let the device run with its store on (no `nm-disk-cache=0`), then copy the entries. As root on the device:
+   ```bash
+   find /private/var/tmp/NMAdrenoMetal.cache /private/var/folders -type f \( -name '*.nmir3' -o -path '*/NativeAdrenoMetalV2-air-cache/functions*.data' \) \
+     -print0 2>/dev/null | tar --null -czf - -T - > store.tar.gz
+   ```
+2. **Pack** what this driver version compiled itself (the build tag is `rev=` in the log line `nmv2-air-cache`):
+   ```bash
+   python3 cpp/air-to-nir/tools/pack_air_cache.py --stage-dir store --build-tag <tag> --chip 0x44050a31 --out air-cache.nmpack
+   ```
+3. **For a new driver version**, before the device has run it: every entry says which program it is, so the same programs can be compiled again.
+   ```bash
+   python3 cpp/air-to-nir/tools/build_air_programs.py --entries store --libraries <the system's root folder> --build-tag <new tag> \
+     --mesa-src <src> --mesa-build <build, by clang> --out stage
+   python3 cpp/air-to-nir/tools/pack_air_cache.py --stage-dir stage --build-tag <new tag> --chip 0x44050a31 --out air-cache.nmpack
+   ```
+   This machine must compile exactly as the driver does, and that is not certain: on Linux the C library sorts equal elements in another
+   order than on macOS, which gives other registers for about 2 % of the programs. As soon as the device has compiled a part of the programs
+   with the new version, run step 3 again with those entries: it compares them byte by byte and says whether the result may be used. Entries
+   from the device itself (steps 1 and 2) are always right.

@@ -2,20 +2,28 @@
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/bitcode_reader.hpp"
+#include "air_to_nir/compiler_revision.h"
+#include "air_to_nir/bindless_safe.h"
 #include "air_to_nir/mtlb_parser.hpp"
 #include "air_to_nir_internal.hpp"
+#include "air_patch.hpp"
+#include "airr_reflection.hpp"
+#include "nm_words.hpp"
+#include "shared_compile.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>  // kern.bootargs (the boot word nm-imm-preamble=0)
+#endif
 
 namespace {
 
@@ -67,24 +75,6 @@ bool legacy_v34_revision() {
     return sLegacy;
 }
 
-constexpr const char *kRevisionV34AliasRtPre =
-    "air-to-nir-v34t2c-a750r3-up67-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionV34NoAliasRtPre =
-    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionV34AliasRtNoPre =
-    "air-to-nir-v34t2c-a750r3-up67-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionV34NoAliasRtNoPre =
-    "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-
-constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
         if (out_len) *out_len = 0;
@@ -123,125 +113,6 @@ uint32_t last_bit_u32(uint32_t mask) {
     }
     return b;
 }
-
-constexpr uint32_t kHarvestSemanticFlagsMask =
-    NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
-
-std::mutex g_fc_harvest_mu;
-std::unordered_set<std::string> g_fc_harvest_seen;
-
-std::string json_escape_ident(const std::string &s) {
-    std::string out;
-    out.reserve(s.size() + 4u);
-    for (unsigned char ch : s) {
-        if (ch == '\\') out += "\\\\";
-        else if (ch == '"') out += "\\\"";
-        else if (ch < 0x20u || ch >= 0x80u) {
-            char b[8];
-            std::snprintf(b, sizeof(b), "\\u%04x", ch);
-            out += b;
-        } else {
-            out.push_back(static_cast<char>(ch));
-        }
-    }
-    return out;
-}
-
-// Opt-in specialization logger, active only when NM_AIR_HARVEST_FC_LOG names a file. Appends one JSONL
-// record per distinct successful specialized compile in the format nm_air_precompile --fc-manifest
-// reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
-// other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
-// reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
-                          const nm::air::MtlbArchive &arc,
-                          const std::string &fn_name) {
-    const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
-    if (!log_path || log_path[0] == '\0') return;
-    if (!req || !req->metallib_bytes || req->metallib_size == 0 || fn_name.empty()) return;
-    if (arc.slice_size == 0 || arc.slice_offset > req->metallib_size ||
-        arc.slice_size > req->metallib_size - arc.slice_offset) {
-        return;
-    }
-    if (req->linked_function_count > 0 || req->visible_function_table_count > 0 ||
-        req->stitched_function_count > 0) {
-        return;
-    }
-    const bool has_special =
-        (req->func_constant_count > 0 && req->func_constants != nullptr) ||
-        req->local_size_override[0] != 0u || req->local_size_override[1] != 0u ||
-        req->local_size_override[2] != 0u ||
-        (req->flags & (NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4)) != 0u;
-    if (!has_special) return;
-
-    uint8_t digest[32]{};
-    nm::air::sha256_bytes(req->metallib_bytes + arc.slice_offset, arc.slice_size, digest);
-    static constexpr char kHex[] = "0123456789abcdef";
-    char sha_hex[65];
-    for (int i = 0; i < 32; ++i) {
-        sha_hex[i * 2] = kHex[(digest[i] >> 4) & 0xFu];
-        sha_hex[i * 2 + 1] = kHex[digest[i] & 0xFu];
-    }
-    sha_hex[64] = '\0';
-
-    std::map<uint32_t, NmAirFuncConstValue> canon_fcs;
-    for (uint32_t i = 0; i < req->func_constant_count; ++i) {
-        canon_fcs[req->func_constants[i].index] = req->func_constants[i];
-    }
-
-    const uint32_t sem_flags = req->flags & kHarvestSemanticFlagsMask;
-    std::string line;
-    line.reserve(256u + canon_fcs.size() * 48u);
-    line += "{\"metallib_sha256\":\"";
-    line += sha_hex;
-    line += "\",\"fn\":\"";
-    line += json_escape_ident(fn_name);
-    line += "\",\"flags\":";
-    line += std::to_string(sem_flags);
-    line += ",\"local_size\":[";
-    line += std::to_string(req->local_size_override[0]);
-    line.push_back(',');
-    line += std::to_string(req->local_size_override[1]);
-    line.push_back(',');
-    line += std::to_string(req->local_size_override[2]);
-    line += "],\"fcs\":[";
-    bool first = true;
-    for (const auto &[idx, fc] : canon_fcs) {
-        if (!first) line.push_back(',');
-        first = false;
-        const uint32_t valid = (fc.size > 0u && fc.size <= 16u) ? fc.size : 16u;
-        line.push_back('[');
-        line += std::to_string(idx);
-        line.push_back(',');
-        line += std::to_string(fc.type);
-        line += ",\"";
-        for (uint32_t b = 0; b < valid; ++b) {
-            line.push_back(kHex[(fc.data[b] >> 4) & 0xFu]);
-            line.push_back(kHex[fc.data[b] & 0xFu]);
-        }
-        line += "\"]";
-    }
-    line += "]}\n";
-
-    std::lock_guard<std::mutex> lk(g_fc_harvest_mu);
-    const std::string dedup_key = std::string(log_path) + '\0' + line;
-    if (g_fc_harvest_seen.size() < 4096u) {
-        if (!g_fc_harvest_seen.insert(dedup_key).second) return;
-    } else if (g_fc_harvest_seen.count(dedup_key)) {
-        return;
-    }
-
-    const int fd = ::open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    size_t off = 0u;
-    while (off < line.size()) {
-        const ssize_t n = ::write(fd, line.data() + off, line.size() - off);
-        if (n <= 0) break;
-        off += static_cast<size_t>(n);
-    }
-    ::close(fd);
-}
 } // namespace
 
 struct NmAirCompiler {
@@ -265,9 +136,11 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
-        return NM_AIR_ERR_UNSUPPORTED_CHIP;
-    }
+    const bool is_a7xx = (chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_750);
+    const bool is_a830 = (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
+    const bool is_a840 = (chip_id == NM_AIR_CHIP_ADRENO_840 || chip_id == NM_AIR_CHIP_ADRENO_829);
+    const bool is_a8xx = is_a830 || is_a840;
+    if (!is_a7xx && !is_a8xx) return NM_AIR_ERR_UNSUPPORTED_CHIP;
 
     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
@@ -276,7 +149,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #ifdef NM_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
-    if (!info || fd_dev_gen(&ctx->dev_id) != 7) {
+    const unsigned gen = fd_dev_gen(&ctx->dev_id);
+    const unsigned expected_gen = is_a8xx ? 8u : 7u;
+    if (!info || gen != expected_gen) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -284,7 +159,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
     // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
-    if (alias_rt_disabled()) {
+    // M3b: the A830 / A840 keep alias.rt off (NativeMetal leaves SP_PS_OUTPUT_CONST_CNTL/MASK at 0 there);
+    // on the A7XX it is upstream's choice (on; off with NM_AIR_DISABLE_ALIAS_RT=1).
+    if (is_a8xx || alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
     if (chip_id == NM_AIR_CHIP_ADRENO_750) {
@@ -296,6 +173,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
         // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
         // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+        ctx->dev_info.props.has_early_preamble = false;
+    } else if (is_a8xx) {
+        // The A8XX takes the early preamble over from the a7xx_gen3 in Mesa's table. It stays off: NativeMetal
+        // updates SP_GFX_BINDLESS_BASE across draws of the same pipeline.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
@@ -325,6 +206,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
+    // On the Adreno 840 the shader's immediates are stored to their const registers by the
+    // preamble (Mesa ir3_imm_const_to_preamble, through patches/0005's imm_consts_via_preamble) instead of a
+    // CP_LOAD_STATE6 ST6_CONSTANTS upload. Turnip never uploads shader consts with ST6_CONSTANTS on gen8 (a7xx_gen3
+    // props, inherited by a8xx: load_shader_consts_via_preamble), so the packet path above is one no reference
+    // driver exercises on this GPU. Driver params and the other consts keep NativeMetal's own upload.
+    if (is_a840 && nm_air_a840_imm_preamble_enabled()) {
+        opts.imm_consts_via_preamble = true;
+    }
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
@@ -390,6 +279,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
                 ctx->ir3_nosalu->delay_slots.cat3_src2_read = 0;
             }
         }
+        // Mesa's emit_predicated_branch() uses p0.x for every predt/predf pair, which fails ir3_ra_validate()
+        // for predicates that a loop does not change (e.g. MPSMatrix::f16f32f32MatrixMultiplyNN_NonApple).
         // Keep hardware predt/predf predication disabled by default on A750 (v276 verified
         // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); allow
         // opt-in testing via NM_AIR_ENABLE_PREDICATION=1.
@@ -402,6 +293,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             if (ctx->ir3_nosalu) ctx->ir3_nosalu->has_predication = false;
             if (ctx->ir3_nosalu_safe) ctx->ir3_nosalu_safe->has_predication = false;
         }
+        // The A8XX needs no fixed parts: a pair that does not fit is compiled again with NM_AIR_FLAG_SAFE_CONSTLEN.
         // NativeMetal compiles VS and FS independently at MTLFunction time without
         // Turnip's link-time safe_constlen recompile fallback. Mesa defaults both
         // max_const_geom and max_const_frag to 512, allowing greedy preamble/UBO
@@ -413,10 +305,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             c->max_const_geom = 128;
             c->max_const_frag = 384;
         };
-        apply_gfx_const_partition(ctx->ir3);
-        apply_gfx_const_partition(ctx->ir3_safe);
-        apply_gfx_const_partition(ctx->ir3_gfx);
-        apply_gfx_const_partition(ctx->ir3_gfx_safe);
+        if (ctx->ir3->gen < 8) {
+            apply_gfx_const_partition(ctx->ir3);
+            apply_gfx_const_partition(ctx->ir3_safe);
+            apply_gfx_const_partition(ctx->ir3_gfx);
+            apply_gfx_const_partition(ctx->ir3_gfx_safe);
+        }
     }
     glsl_type_singleton_init_or_ref();
 #endif
@@ -448,16 +342,47 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
 #endif
 }
 
+// Built in (1). Off: the boot-line word nm-imm-preamble=0 (every process; read once from
+// kern.bootargs, whole word, as nm-sysmem-first=0; it wins) or NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 (one process).
+// Off gives the compiler output and cache keys of the build without it, exactly.
+int nm_air_a840_imm_preamble_enabled(void) {
+    static const int on = []() -> int {
+#if defined(__APPLE__)
+        char args[2048];
+        size_t len = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
+            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
+            static const char kOffWord[] = "nm-imm-preamble=0";
+            const size_t wordLen = sizeof(kOffWord) - 1;
+            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
+                const bool startsWord = (w == args) || (w[-1] == ' ');
+                const char after = w[wordLen];
+                if (startsWord && (after == '\0' || after == ' ')) return 0;
+            }
+        }
+#endif
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_IMM_PREAMBLE");
+        return (e && e[0] == '1') ? 0 : 1;
+    }();
+    return on;
+}
+
 const char *nm_air_compiler_revision(void) {
     static const std::string sRev = []() {
         const bool no_alias = alias_rt_disabled();
         const bool no_pre = preamble_consts_disabled();
-        if (legacy_v34_revision()) {
-            if (no_pre) return std::string(no_alias ? kRevisionV34NoAliasRtNoPre : kRevisionV34AliasRtNoPre);
-            return std::string(no_alias ? kRevisionV34NoAliasRtPre : kRevisionV34AliasRtPre);
-        }
-        std::string base(no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)
-                                : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre));
+        // What ends every revision. Each word that changes what a shader compiles to gives the cache a revision of its
+        // own while it is not at its default: the read-only pruning of never-written device buffers and the inputs of
+        // nm-vfx when off, bindless safety and the gen7 passes on the A8XX when on.
+        std::string base = "-a750r3-up69";
+        base += no_alias ? "-noaliasrt" : "-aliasrt";
+        base += no_pre ? "-nopreimm" : "-preimm";
+        base += NM_AIR_COMPILER_MESA NM_AIR_REVISION_SUFFIX;
+        if (nm_air_ro_prune_off()) base += "+noroprune";
+        if (nm_air::bindless_safe_on()) base += "+bindlesssafe";
+        if (nm_air_vfx_off()) base += "+novfx";
+        if (nm::air::gen8_passes_on()) base += "+gen8passes";
+        if (legacy_v34_revision()) return "air-to-nir-v34t2c" + base;
         const char *w128_env = std::getenv("NM_AIR_W128_MAX_REG");
         int w128_cap = 20;
         if (w128_env && w128_env[0]) {
@@ -613,8 +538,8 @@ const char *nm_air_compiler_revision(void) {
             const char *e = std::getenv(k);
             return e && e[0] != '\0' && e[0] != '0';
         };
-        // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v121-tpcap" + std::to_string(fstpcap) +
+        // With every switch unset this is NM_AIR_COMPILER_REVISION (air_to_nir/compiler_revision.h).
+        std::string tag = NM_AIR_COMPILER_VERSION "-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (force_fine_deriv) tag += "-finederiv";
@@ -691,8 +616,7 @@ const char *nm_air_compiler_revision(void) {
         if (early_preamble_disabled()) tag += "-noep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
-        const size_t pos = base.find("-a750r3");
-        return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+        return tag + base;
     }();
     return sRev.c_str();
 }
@@ -1782,6 +1706,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
 
     ReflArenaBuilder arena{mod, {}, {}};
     std::vector<NmAirReflArgument> args_out;
+    std::vector<NmAirStageInputAttribute> stage_inputs_out;
     args_out.reserve(entry->inputs.size());
 
     for (const auto &raw_a : entry->inputs) {
@@ -1925,6 +1850,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
     out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
     out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
+    out_refl->stage_inputs = dup_vec(stage_inputs_out, &out_refl->stage_input_count, oom);
     if (oom) {
         nm_air_free_inspected_reflection(out_refl);
         return NM_AIR_ERR_OUT_OF_MEMORY;
@@ -1937,6 +1863,7 @@ void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
     std::free(refl->arguments);
     std::free(refl->types);
     std::free(refl->members);
+    std::free(refl->stage_inputs);
     std::memset(refl, 0, sizeof(*refl));
 }
 
@@ -2076,6 +2003,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+    lopts.safe_constlen = (req->flags & NM_AIR_FLAG_SAFE_CONSTLEN) != 0;
+    lopts.texture_level_slots = (req->flags & NM_AIR_FLAG_TEXTURE_LEVELS) != 0 && // The A7XX uses slots 200..255 for other things
+                                compiler->chip_id != NM_AIR_CHIP_ADRENO_740 && compiler->chip_id != NM_AIR_CHIP_ADRENO_750;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u
         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
@@ -2793,6 +2723,34 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
     std::memset(shader, 0, sizeof(*shader));
 }
 
+// Mesa ir3_compiler.c (gen >= 6, every A7XX / A8XX incl. A840): VS and FS share max_const_pipeline vec4s,
+// and a stage compiled with key.safe_constlen stays within max_const_safe.
+static constexpr uint32_t kNmAirMaxConstPipeline = 512u;
+static constexpr uint32_t kNmAirMaxConstSafe = 100u;
+
+// Effective per-stage CONSTLEN as programmed (4-vec4 aligned; VS >= 8, FS >= 4 vec4s).
+static uint32_t nm_air_eff_constlen(const NmAirReflection *r, bool is_vs) {
+    if (!r) return 0u;
+    return std::max<uint32_t>(is_vs ? 8u : 4u, (r->constlen_vec4s + 3u) & ~3u);
+}
+
+uint32_t nm_air_link_trim_constlen(const NmAirReflection *vs, const NmAirReflection *fs) {
+    if (!vs) return 0u;
+    // Mesa ir3_shader.c trim_constlens(VERTEX..FRAGMENT, max_const_pipeline, max_const_safe), as Turnip
+    // tu_pipeline.cc runs it through ir3_trim_constlen() before choosing key.safe_constlen per stage.
+    uint32_t cl[2] = {nm_air_eff_constlen(vs, true), nm_air_eff_constlen(fs, false)};
+    uint32_t total = cl[0] + cl[1];
+    uint32_t trimmed = 0u;
+    while (total > kNmAirMaxConstPipeline) {
+        const uint32_t s = (cl[1] >= cl[0]) ? 1u : 0u; // ">=" over VS then FS: a tie trims the FS
+        if (cl[s] <= kNmAirMaxConstSafe) break;         // nothing left to trim (Mesa asserts here)
+        trimmed |= (s == 0u) ? NM_AIR_TRIM_VS : NM_AIR_TRIM_FS;
+        total = total - cl[s] + kNmAirMaxConstSafe;
+        cl[s] = kNmAirMaxConstSafe;
+    }
+    return trimmed;
+}
+
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                               const NmAirReflection *fs,
                               NmAirVsFsLinkage *out_link) {
@@ -2813,10 +2771,11 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     out_link->num_nonpos_var = fs ? fs->total_in : 0u;
 
     // A740 combined VS+FS constant file budget check (max_const_pipeline = 512 vec4s, 4-vec4 aligned).
+    // Callers recompile the stages nm_air_link_trim_constlen() names with NM_AIR_FLAG_SAFE_CONSTLEN first.
     {
-        const uint32_t eff_vs_cl = std::max<uint32_t>(8u, (vs->constlen_vec4s + 3u) & ~3u);
-        const uint32_t eff_fs_cl = fs ? std::max<uint32_t>(4u, (fs->constlen_vec4s + 3u) & ~3u) : 0u;
-        if (eff_vs_cl + eff_fs_cl > 512u) {
+        const uint32_t eff_vs_cl = nm_air_eff_constlen(vs, true);
+        const uint32_t eff_fs_cl = nm_air_eff_constlen(fs, false);
+        if (eff_vs_cl + eff_fs_cl > kNmAirMaxConstPipeline) {
             return NM_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }

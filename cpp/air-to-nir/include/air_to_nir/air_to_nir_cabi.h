@@ -14,7 +14,11 @@ extern "C" {
 
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
-#define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
+#define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050000)
+#define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
+#define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
+#define NM_AIR_CHIP_ADRENO_829      UINT32_C(0x44030a20) /* a8xx_gen2, 2 slices */
+#define NM_AIR_CABI_VERSION         UINT32_C(7) /* v7: v6 (runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer) + stage_in, texture levels, patches, indirect commands */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
@@ -47,6 +51,7 @@ typedef enum NmAirStatus {
     NM_AIR_ERR_IR3_COMPILE_FAILED       = -13,
     NM_AIR_ERR_BACKEND_UNAVAILABLE      = -14,
     NM_AIR_ERR_OUT_OF_MEMORY            = -15,
+    NM_AIR_ERR_MISSING_STAGE_IN         = -16, /* A kernel with [[stage_in]], and NmAirCompileRequest.stage_in is not set */
 } NmAirStatus;
 
 enum NmAirCompileFlags {
@@ -61,6 +66,26 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
+    NM_AIR_FLAG_SAFE_CONSTLEN    = 1u << 11, /* ir3 key.safe_constlen: cap the stage's const file at max_const_safe (Mesa ir3_trim_constlen) */
+    /* The caller fills the slots of NM_AIR_BIND_TEXTURE_LEVELS. In the heap of the textures that argument buffers name, slot
+     * s + 1 + n shows level n of the texture in slot s alone, to write through it, for every cube and every texture with
+     * more than one level that shaders may write. The high word of the texture's id is the number of these slots, 0 for a
+     * texture without: a shader that names another level gets the empty slot 0. Without the flag such writes go to level 0. */
+    NM_AIR_FLAG_TEXTURE_LEVELS   = 1u << 12,
+    NM_AIR_FLAG_TESSELLATION     = 1u << 13, /* VS only: compile a post-tessellation function (native_metal/patch_layout.h); refused without */
+    /* FS with [[barycentric_coord]]: 1 + n in bits 14 to 16, 0 refuses such functions. n says which vertices the i and j of the
+     * hardware's interpolator weigh; no public document does. The vertex of i and that of j, the third has 1 - i - j:
+     * 0: 1, 2   1: 2, 1   2: 0, 2   3: 2, 0   4: 0, 1   5: 1, 0 */
+    NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT = 14,
+    NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK  = 7u << NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT,
+    NM_AIR_FLAG_INDIRECT_COMMANDS = 1u << 17, /* Kernels that encode into an indirect command buffer (native_metal/icb_layout.h); refused without */
+};
+#define NM_AIR_BARYCENTRIC_ORDERS 6u
+
+/* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */
+enum NmAirTrimStages {
+    NM_AIR_TRIM_VS = 1u << 0,
+    NM_AIR_TRIM_FS = 1u << 1,
 };
 
 enum NmAirReflectionFlags {
@@ -89,10 +114,18 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_HAS_BARRIER     = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
     NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
     NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
+    /* Kernels use the two bits of the fragment functions above for the workgroup launch order of A8XX. CS_WG_RULE: Mesa's
+     * A7XX+ rule (ir3_cs_z_column_order / ir3_cs_wg_tile_height) was applied to this fixed-local-size CS; CS_Z_FIRST is its
+     * SP_CS_WGE_CNTL.WORKGROUPRASTORDERZFIRSTEN answer (num_groups not known at compile time). The tile height follows from
+     * local_size[1] and CS_Z_FIRST. */
+    NM_AIR_REFL_CS_WG_RULE         = 1u << 23,
+    NM_AIR_REFL_CS_Z_FIRST         = 1u << 24,
     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
     NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+    NM_AIR_REFL_PREAMBLE_CONSTS        = 1u << 29, /* load_shader_consts_via_preamble (immediates embedded in IR3 bin) */
+    NM_AIR_REFL_QCTDD10982019_PVTMEM2X = 1u << 30, /* A830 erratum: double per-SP pvtmem size in per-wave layout */
 };
 
 typedef enum NmAirBindingKind {
@@ -103,10 +136,18 @@ typedef enum NmAirBindingKind {
     NM_AIR_BIND_SAMPLER            = 5,
     NM_AIR_BIND_INLINE_SAMPLER     = 6,
     NM_AIR_BIND_FRAMEBUFFER_FETCH  = 7,
-    NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
+    NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id). With
+                                         * NM_AIR_ACCESS_WRITE a kernel writes to it and uses only its address (slot 31), not slot B */
     NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
-    NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231); metal_index=B, type_size=field_off */
-    NM_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count */
+    NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231); metal_index=B, type_size=field_off. A7XX only */
+    NM_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count. A7XX only */
+    /* A8XX. The shader writes levels of [[texture(metal_index)]] other than 0, or reads them of a read_write texture. Slot
+     * desc_slot + n - 1 needs a descriptor to write through that shows level n alone, n = 1 .. NM_AIR_TEXTURE_LEVEL_SLOTS;
+     * one for a level the texture does not have stays empty. */
+    NM_AIR_BIND_TEXTURE_LEVELS     = 12,
+    /* The kernel reads the stage-in region: entry 31 of the table of buffer addresses (slot 31) is the address of a
+     * MTLStageInRegionIndirectArguments. Zeros in it are the region of a dispatch that never set one. */
+    NM_AIR_BIND_STAGE_IN_REGION    = 13,
 } NmAirBindingKind;
 
 typedef enum NmAirAccessFlags {
@@ -188,6 +229,22 @@ typedef struct NmAirStitchGraph {
     uint32_t                   function_count;
 } NmAirStitchGraph;
 
+/* MTLStageInputOutputDescriptor of a compute pipeline. All members are uint32_t, so that it can be hashed as it lies. */
+typedef struct NmAirStageInAttribute {
+    uint32_t format;        /* MTLAttributeFormat, 0 = no such attribute */
+    uint32_t offset;
+    uint32_t buffer;        /* [[buffer(N)]] slot; the rest is of this buffer's layout */
+    uint32_t stride;
+    uint32_t step_function; /* MTLStepFunction */
+    uint32_t step_rate;
+} NmAirStageInAttribute;
+
+typedef struct NmAirStageIn {
+    uint32_t index_buffer;  /* [[buffer(N)]] slot, for the indexed step functions */
+    uint32_t index_type;    /* MTLIndexType */
+    NmAirStageInAttribute attributes[31];
+} NmAirStageIn;
+
 typedef struct NmAirCompileRequest {
     /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
      * (or both NULL with stitched_functions for a standalone stitched entry function). */
@@ -226,7 +283,13 @@ typedef struct NmAirCompileRequest {
     uint32_t                         ubo_spec_slots[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_offsets[NM_AIR_MAX_UBO_DIV_SPECS];
     uint32_t                         ubo_spec_values[NM_AIR_MAX_UBO_DIV_SPECS];
+
+    /* Where a kernel's [[stage_in]] comes from (zero-init safe). Of a vertex function: attributes whose format the fetch unit
+     * does not have. FloatRGB9E5 is the one: it is to be fetched as UInt, and the function converts the bits. */
+    const NmAirStageIn              *stage_in;
 } NmAirCompileRequest;
+
+#define NM_AIR_TEXTURE_LEVEL_SLOTS 14u /* Levels 1 .. 14: a texture has up to 16384 texels a side */
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0 / 1):
  *   0..31         : direct [[buffer(0..31)]] (device / constant / argument-buffer POD UBO)
@@ -234,13 +297,15 @@ typedef struct NmAirCompileRequest {
  *   160..175      : direct [[sampler(0..15)]]
  *   176..191      : inline constexpr samplers (!air.sampler_states)
  *   192..199      : framebuffer fetch [[color(0..7)]]
+ *   200..231      : A7XX: promoted read-only argument buffer pointers (NM_AIR_BIND_ARGBUF_TP_PTR)
+ *   232..247      : A7XX: levels of one written texture (NM_AIR_BIND_TEX_MIP_TABLE)
+ *   200..255      : A8XX: levels above 0 of up to 4 textures (NM_AIR_BIND_TEXTURE_LEVELS)
  *   256 + B*32+F  : argument buffer [[buffer(B)]] resource field [[id(F)]]
  *
  * Non-bindless direct hardware ST6_UBO slot map (desc_set = NM_AIR_DIRECT_UBO_DESC_SET):
  *   0..13         : hardware CP_LOAD_STATE6_*(ST6_UBO) dst_off (leaves 14..15 for ir3 consts_ubo) */
 #define NM_AIR_DIRECT_UBO_DESC_SET 0xFFu
 #define NM_AIR_MAX_DIRECT_UBOS     14u
-
 typedef struct NmAirBinding {
     uint32_t kind;          /* NmAirBindingKind */
     uint32_t metal_index;   /* Metal [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] */
@@ -356,7 +421,7 @@ typedef struct NmAirReflection {
     uint32_t shared_size_bytes;
     uint32_t pvtmem_size_bytes;
     uint32_t subgroup_size;
-    uint32_t max_waves;          /* v->info.max_waves (per-SP concurrent wave limit, 0 if unknown) */
+    uint32_t max_waves;          /* per-SP concurrent wave limit (0 if unknown); with CS_HAS_BARRIER only whole wave_granularity groups */
     uint32_t local_size[3];
     uint32_t flags;              /* NmAirReflectionFlags */
     uint8_t  binary_sha256[32];
@@ -471,7 +536,11 @@ typedef struct NmAirFunctionDesc {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
 void        nm_air_compiler_destroy(NmAirCompiler *compiler);
 int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+uint32_t    nm_air_compiler_chip_id(const NmAirCompiler *compiler);
 const char *nm_air_compiler_revision(void);
+/* 1 while Adreno 840 shaders store their immediates from the preamble (built in; the boot
+ * word nm-imm-preamble=0 or NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 turns it off: CP_LOAD_STATE6 immediates as before). */
+int         nm_air_a840_imm_preamble_enabled(void);
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                            size_t metallib_size,
@@ -499,7 +568,8 @@ void        nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs);
  *                   2DMultisampleArray=8, TextureBuffer=9
  *   MTLDataType: None=0, Struct=1, Array=2, Float=3..Float4x4=15, Half=16..Half4x4=28,
  *                Int=29..UInt4=36, Short=37..UShort4=44, Char=45..UChar4=52, Bool=53..Bool4=56,
- *                Texture=58, Sampler=59, Pointer=60, Long=103..ULong4=110, VisibleFunctionTable=115 */
+ *                Texture=58, Sampler=59, Pointer=60, Long=81..ULong4=88, VisibleFunctionTable=115 */
+/* A struct has one node, also when it points to itself: following element_type_idx and type_idx can lead back to it. */
 typedef struct NmAirReflTypeNode {
     uint32_t data_type;          /* MTLDataType */
     uint32_t element_type_idx;   /* Pointer/Array element node index in types[] (UINT32_MAX if none) */
@@ -516,6 +586,7 @@ typedef struct NmAirReflTypeNode {
     uint32_t texture_type;       /* Texture: MTLTextureType */
     uint32_t texture_data_type;  /* Texture: MTLDataType (Float=3, Half=16, Int=29, UInt=33) */
     uint32_t is_depth_texture;   /* Texture: 1 if depth */
+    char     type_name[128];     /* Struct: its name in the shader ("" if unknown) */
 } NmAirReflTypeNode;
 
 typedef struct NmAirReflStructMember {
@@ -535,8 +606,8 @@ typedef struct NmAirReflArgument {
     uint32_t array_length;       /* Resource array length (0 if non-array) */
     uint32_t buffer_alignment;
     uint32_t buffer_data_size;
-    uint32_t buffer_data_type;   /* Pointee MTLDataType */
-    uint32_t buffer_type_idx;    /* Pointee node in types[] (Struct/Array/etc., UINT32_MAX if none) */
+    uint32_t buffer_data_type;   /* Pointee MTLDataType, also of threadgroup memory */
+    uint32_t buffer_type_idx;    /* Pointee node in types[] (Struct/Array/etc., UINT32_MAX if none), also of threadgroup memory */
     uint32_t pointer_type_idx;   /* MTLPointerType node in types[] (UINT32_MAX if none) */
     uint32_t threadgroup_alignment;
     uint32_t threadgroup_data_size;
@@ -544,7 +615,18 @@ typedef struct NmAirReflArgument {
     uint32_t texture_data_type;  /* MTLDataType */
     uint32_t is_depth_texture;
     uint32_t is_multisampled;
+    uint32_t type_idx;           /* Node of the argument's own type (pointer, texture, value; UINT32_MAX if none) */
 } NmAirReflArgument;
+
+/* AIR vertex stage input (Metal [[attribute(N)]]), mirroring
+ * MTLAttribute (name / attributeIndex / attributeType / active). */
+typedef struct NmAirStageInputAttribute {
+    char     name[128];
+    uint32_t index;      /* [[attribute(N)]] location_index (FC-evaluated when dynamic) */
+    uint32_t data_type;  /* MTLDataType */
+    uint32_t active;     /* 1 if active (not air.arg_unused & FC pred != false), 0 if inactive */
+    uint32_t patch;      /* of a post-tessellation function: 1 belongs to the patch, 2 to its control points; else 0 */
+} NmAirStageInputAttribute;
 
 typedef struct NmAirInspectedReflection {
     uint32_t                stage;        /* NmAirShaderStage */
@@ -554,6 +636,11 @@ typedef struct NmAirInspectedReflection {
     uint32_t                type_count;
     NmAirReflStructMember  *members;
     uint32_t                member_count;
+    /* Appended vertex stage inputs (ABI-append only; zero/empty for
+     * shaders without stage inputs, so existing reflection consumers are unchanged). */
+    NmAirStageInputAttribute *stage_inputs;
+    uint32_t                stage_input_count;
+    uint32_t                return_type_idx; /* Visible function: node of its result (UINT32_MAX if none) */
 } NmAirInspectedReflection;
 
 NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
@@ -563,6 +650,14 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                                                uint32_t func_constant_count,
                                                NmAirInspectedReflection *out_refl);
 void        nm_air_free_inspected_reflection(NmAirInspectedReflection *refl);
+
+/* The parameters of a visible (stitchable) function, which come from the metallib's reflection list and not from the AIR.
+ * The binding types are those of -[MTLFunction arguments]: 28 for a pointer or reference, 29 for a struct, 2 and 3 for a texture
+ * and a sampler, 18 for every other value. NM_AIR_ERR_FUNCTION_NOT_FOUND if the list has no such function. */
+NmAirStatus nm_air_metallib_inspect_visible_function(const uint8_t *metallib_bytes,
+                                                     size_t metallib_size,
+                                                     const char *function_name,
+                                                     NmAirInspectedReflection *out_refl);
 
 /* On-demand metadata-only argument-buffer layout inspection for
  * -[MTLFunction newArgumentEncoderWithBufferIndex:] and
@@ -580,7 +675,7 @@ typedef struct NmAirArgBufSlot {
     uint32_t kind;            /* NmAirArgBufFieldKind */
     uint32_t byte_offset;     /* Byte offset from start of this argument buffer */
     uint32_t byte_size;       /* Byte size (8 for resource handles; exact size for constants) */
-    uint32_t nested_layout;   /* Index into layouts[] for nested air.indirect_buffer, or UINT32_MAX */
+    uint32_t nested_layout;   /* Index into layouts[] for nested air.indirect_buffer (its own layout in a list), or UINT32_MAX */
 } NmAirArgBufSlot;
 
 typedef struct NmAirArgBufLayout {
@@ -606,6 +701,22 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
                                                     NmAirInspectedArgBuf *out_argbuf);
 void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
 
+/* A post-tessellation vertex function. The masks have one bit per attribute location: what it takes from the patch and from a
+ * control point, and which of these it wants as floating point. How they reach the compiled shader: patch_layout.h. */
+typedef struct NmAirPatchInfo {
+    uint32_t domain; /* MTLPatchType: 0 for any other function, 1 triangle, 2 quad */
+    uint32_t control_points;
+    uint32_t patch_attributes;
+    uint32_t patch_attributes_float;
+    uint32_t control_point_attributes;
+    uint32_t control_point_attributes_float;
+} NmAirPatchInfo;
+
+NmAirStatus nm_air_metallib_inspect_patch(const uint8_t *metallib_bytes,
+                                          size_t metallib_size,
+                                          const char *function_name,
+                                          NmAirPatchInfo *out_info);
+
 /* Thread-safe for concurrent calls sharing a single live NmAirCompiler* (matching Mesa Turnip's
  * immutable ir3_compiler contract: each compile owns independent bitcode/NIR/IR3 state while
  * ir3_compiler->shader_count is atomic and glsl_type singleton tables are mutex-guarded).
@@ -625,6 +736,14 @@ void        nm_air_shader_free(NmAirCompiledShader *shader);
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                               const NmAirReflection *fs,
                               NmAirVsFsLinkage *out_link);
+
+/* VS + FS share one const file of max_const_pipeline (512) vec4s, but each stage is compiled alone and may fill
+ * up to 512 by itself, so nm_air_link_vs_fs() returns NM_AIR_ERR_IR3_COMPILE_FAILED when the sum is too big.
+ * Returns the NmAirTrimStages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN, chosen the way Mesa ir3_trim_constlen()
+ * / trim_constlens() does (largest stage first, a tie trims the FS), or 0 if the pair already fits.
+ * fs may be NULL (no fragment stage). */
+uint32_t    nm_air_link_trim_constlen(const NmAirReflection *vs,
+                                      const NmAirReflection *fs);
 
 #ifdef __cplusplus
 }

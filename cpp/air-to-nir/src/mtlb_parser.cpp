@@ -437,7 +437,7 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
 
         if (entry.has_offt && entry.has_mdsz) {
             has_module = (mod_size > 0);
-        } else if (entry.has_offt && !entry.has_mdsz) {
+        } else if (entry.has_offt && !entry.has_mdsz && bc_sec_len > 0) {   // a list of functions without modules is no error
             if (entry.mod_rel_off > bc_sec_len) {
                 err = "MTLB function bitcode offset/size out of bounds";
                 return false;

@@ -4,10 +4,13 @@
 #include "air_to_nir/air_module.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+struct nir_shader;
 
 namespace nm::air {
 
@@ -49,9 +52,17 @@ struct LoweringOptions {
     bool fs_desc_set_1 = false;
     bool single_sample = false;
     bool tier2_argbuf = false;
-    bool binning_pass = false;
+    bool binning_pass = false;  // VS: ir3_shader_get_variant(..., binning_pass=true) (NM_AIR_FLAG_BINNING_PASS)
     bool capture_nir = false;
     bool capture_disasm = false;
+    std::function<void(const nir_shader *)> inspect_nir; // Gets the finished NIR, before ir3 takes it over (tests run it on the CPU)
+    bool texture_level_slots = false; // NM_AIR_FLAG_TEXTURE_LEVELS
+    bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
+    bool flat_branches = false; // Branches as a flat list of `if (pc == block)` instead of nested ifs: needs more registers, unrolls fewer loops
+    bool tessellation = false;  // VS: accept [[patch(...)]] (NM_AIR_FLAG_TESSELLATION)
+    uint32_t barycentric_order = 0; // NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK
+    bool indirect_commands = false; // NM_AIR_FLAG_INDIRECT_COMMANDS
+    const NmAirStageIn *stage_in = nullptr; // NmAirCompileRequest.stage_in
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
     uint32_t global_addr_buffer_mask = 0u;
@@ -67,6 +78,9 @@ struct LoweringOptions {
     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0; // Functions in the caller's MTLB (diagnostics only)
+    // Set when other threads compile too: a program that needs much memory takes a place here, or stops with
+    // LoweringResult::no_place when there is none. The caller then waits for one and starts it again without a gate.
+    class LargeCompileGate *large_gate = nullptr;
 };
 
 // Extracts the unmangled identifier from an Itanium C++ mangled symbol name:
@@ -122,13 +136,14 @@ struct LoweredReflectionMeta {
     bool uses_bindless = false;
     bool uses_discard = false;
     bool uses_subgroups = false;
+    bool uses_simdgroup_matrix = false;
     bool uses_shared_mem = false;
     bool has_imageblock_write = false;
-    bool uses_simdgroup_matrix = false;
 };
 
 struct LoweringResult {
     NmAirStatus status = NM_AIR_OK;
+    bool no_place = false; // LoweringOptions::large_gate had no place: nothing was compiled and nothing is held
     std::string error_detail;
     std::string nir_text;
     std::string disasm_text;
@@ -165,13 +180,12 @@ inline uint32_t encode_air_fc_type_str(const std::string &raw) {
     return NM_AIR_FC_MAKE_TYPE(base, comps);
 }
 
-// Mesa freedreno/ir3/ir3_spill.c:compute_next_distance() allocates
-// 2 * sizeof(unsigned) * block_count * definitions_count bytes (~8B per block*def pair)
-// for spill distance tracking. Bound pathological CFG/SSA expansion (e.g. MXI.framework
-// astc_enc_8x8 expanding after indirect-deref lowering to ~9029 blocks * 387006 defs ~= 26.7 GiB)
-// before post-lowering optimization and before ir3_shader_from_nir / ir3_ra / ir3_spill.
-// Compute kernels (e.g. MXI astc_enc_4x4/8x8) heavily spill under ir3_ra and spike multi-GiB
-// spill matrices when blocks * defs exceeds these tight limits.
+// Bound pathological CFG/SSA expansion (e.g. MXI.framework astc_enc_8x8 expanding after indirect-deref
+// lowering to ~9029 blocks * 387006 defs) before post-lowering optimization and before
+// ir3_shader_from_nir / ir3_ra / ir3_spill. The limits were made for two tables of blocks * defs entries in
+// Mesa's ir3_spill.c (26.7 GiB for that one). Since patches/0009 it keeps only live values, and time is the
+// reason now: of the 24 functions of the system's libraries that are refused, 19 compile without the limits
+// with at most 311 MB, but take 57 to 147 s each on a busy PC; the other five are not ready after 300 s.
 inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 128000000ull;
 inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 67108864ull;
 // Graphics uber-shaders (e.g. QuartzCore WindowServer fixed_frag_lph_cph with fc_generic=1:
@@ -194,6 +208,13 @@ inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
     if (limit == 0u || num_blocks == 0u || num_defs == 0u) return false;
     return num_defs > (limit / num_blocks);
 }
+
+// When a program counts as large, that is, may need more than 100 MB (LargeCompileGate, shared_compile.hpp): from this many
+// bytes of bitcode on (reading it takes 69 MB and more; the 49 largest functions of the system's libraries, nothing else lies
+// near it), or from this many NIR instructions on, as the front end hands it over, or after optimization and loop unrolling.
+inline constexpr size_t kLargeBitcodeBytes = 600000u;
+inline constexpr uint64_t kLargeProgramInstrs = 60000u;
+inline constexpr uint64_t kLargeOptimizedInstrs = 16000u;
 
 // Compiles a parsed AirModule entry function all the way through Mesa NIR -> A740 IR3.
 // When NM_AIR_HAS_MESA is not defined, returns NM_AIR_ERR_BACKEND_UNAVAILABLE honestly.

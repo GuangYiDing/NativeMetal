@@ -4,7 +4,7 @@
 #include "air_to_nir/air_to_nir.hpp"
 
 #ifdef NM_AIR_HAS_MESA
-/* Match Mesa 85fda3b36405 release build ABI exactly (prevent PACKED/ENUM_PACKED struct drift!). */
+/* Match Mesa 1b7dfc3d56f4 release build ABI exactly (prevent PACKED/ENUM_PACKED struct drift!). */
 #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
 #define HAVE_FUNC_ATTRIBUTE_PACKED 1
 #endif
@@ -30,6 +30,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
+#include "compiler/nir/nir_format_convert.h"
 #include "freedreno/common/freedreno_dev_info.h"
 #include "freedreno/ir3/ir3_compiler.h"
 #include "freedreno/ir3/ir3_nir.h"
@@ -40,7 +41,19 @@ static_assert(sizeof(nir_instr_type) == 1, "ENUM_PACKED mismatch with Mesa libni
 
 namespace nm::air {
 
+// The larger set of NIR passes and the emitter of structured branches were tuned on gen7. gen8 has the smaller pipeline that was
+// tested on that hardware; NATIVE_METAL_AIR_GEN8_PASSES=1 gives it the larger one to compare (part of the compiler revision).
+inline bool gen8_passes_on() {
+    static const bool on = []() {
+        const char *e = std::getenv("NATIVE_METAL_AIR_GEN8_PASSES");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 #ifdef NM_AIR_HAS_MESA
+inline bool tuned_passes_on(const struct ir3_compiler *compiler) { return compiler->gen < 8 || gen8_passes_on(); }
+
 struct NirBuildOutput {
     NmAirStatus status = NM_AIR_OK;
     std::string error_detail;

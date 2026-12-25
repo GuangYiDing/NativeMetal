@@ -213,7 +213,7 @@ enum class AirArgKind : uint8_t {
     AmplificationId,
     AmplificationCount,
     Position,
-    VertexInput,
+    VertexInput,  // [[attribute(n)]], of a vertex function or in the [[stage_in]] of a kernel
     FragmentInput,
     FrontFacing,
     SampleId,
@@ -240,6 +240,16 @@ enum class AirArgKind : uint8_t {
     RenderTargetInput,
     ArgumentBuffer,
     VisibleFunctionTable,
+    DispatchThreadsPerThreadgroup, // As the dispatch says; the ones without "Dispatch" count the threads that this threadgroup has
+    DispatchSimdgroupsPerThreadgroup,
+    DispatchQuadgroupsPerThreadgroup,
+    PatchControlPoints,  // the handle of a patch_control_point<T>
+    PatchInput,
+    PositionInPatch,
+    PatchId,
+    StageInGridOrigin,  // The region of setStageInRegion:
+    StageInGridSize,
+    BarycentricCoord,
     Imageblock,
 };
 
@@ -297,6 +307,13 @@ struct AirArgMeta {
     uint32_t struct_type_info_md_id = 0;
     uint32_t array_type_info_md_id = 0;
     std::vector<AirArgBufField> argbuf_fields;
+    std::vector<AirArgMeta> control_point_fields;  // of PatchControlPoints, in the order of the members of T
+};
+
+// [[patch(quad, 16)]] of a post-tessellation vertex function.
+struct AirPatchMeta {
+    uint32_t domain = 0;  // MTLPatchType: 0 none, 1 triangle, 2 quad
+    uint32_t control_points = 0;
 };
 
 enum class AirOutputKind : uint8_t {
@@ -322,6 +339,7 @@ struct AirOutputMeta {
     uint32_t rt_index_global_val_id = UINT32_MAX;
     uint32_t rt_color_idx_global_val_id = UINT32_MAX;
     uint32_t fc_pred_global_val_id = UINT32_MAX;
+    bool invariant = false;      // [[position, invariant]]
     std::string stage_io_tag;
     std::string type_name;
     std::string arg_name;
@@ -349,6 +367,8 @@ struct AirEntryPointMeta {
     std::vector<AirArgMeta> inputs;
     uint32_t reqd_workgroup_size[3] = {0, 0, 0};
     uint32_t max_total_threads_per_threadgroup = 0;
+    bool early_fragment_tests = false; // [[early_fragment_tests]]
+    AirPatchMeta patch;
 };
 
 struct AirModule {
