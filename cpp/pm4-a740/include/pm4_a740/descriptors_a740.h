@@ -22,8 +22,8 @@ extern "C" {
 
 #define NM_A740_BINDLESS_DESC_DWORDS         UINT32_C(16)
 #define NM_A740_BINDLESS_DESC_BYTES          UINT32_C(64)
-#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(248)
-#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 248 * 64B (15,872B) */
+#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(256)
+#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages = 256 * 64B */
 /* Stage 2 Wave B (#204/#206): Argument buffer fields map to desc_slot = 256 + B*32 + field_id. */
 #define NM_A740_SLOT_ARGBUF_BASE             UINT32_C(256)
 #define NM_A740_SLOT_ARGBUF_STRIDE           UINT32_C(32)
@@ -45,6 +45,7 @@ extern "C" {
 #define NM_A740_SLOT_ARGBUF_TP_MAX       UINT32_C(32)
 #define NM_A740_SLOT_MIP_WRITE_BASE      UINT32_C(232) /* Per-mip image-store descriptors (lod 0..15) */
 #define NM_A740_SLOT_MIP_WRITE_MAX       UINT32_C(16)
+/* A8XX: 200..255 are the levels above 0 of up to 4 textures, 14 slots each (NM_AIR_BIND_TEXTURE_LEVELS) */
 
 enum NmA740TexType {
     NM_A740_TEX_1D       = 0,
@@ -59,6 +60,7 @@ enum NmA740TexType {
 enum NmA740TexFilter {
     NM_A740_FILTER_NEAREST = 0,
     NM_A740_FILTER_LINEAR  = 1,
+    NM_A740_FILTER_CUBIC   = 2,  /* 2D and 2D array textures; not together with anisotropy, which is then off */
 };
 
 enum NmA740MipFilter {
@@ -79,6 +81,13 @@ enum NmA740BorderColor {
     NM_A740_BORDER_TRANSPARENT_BLACK = 0,
     NM_A740_BORDER_OPAQUE_BLACK      = 1,
     NM_A740_BORDER_OPAQUE_WHITE      = 2,
+};
+
+/* How the texels of a filter footprint are combined (A6XX_TEX_SAMP_2 / A8XX_TEX_SAMP_1 REDUCTION_MODE). */
+enum NmA740ReductionMode {
+    NM_A740_REDUCTION_AVERAGE = 0,
+    NM_A740_REDUCTION_MIN     = 1,
+    NM_A740_REDUCTION_MAX     = 2,
 };
 
 /* Phase 3 Layer 6: Texture swizzle channel selector (maps to A6XX_TEX_MEMOBJ_0_SWIZ_{X,Y,Z,W}). */
@@ -146,6 +155,15 @@ typedef struct NmA740SamplerDescParams {
     float    lod_min_clamp;
     float    lod_max_clamp;
     float    lod_bias;
+    /* NM_A840_BORDER: custom border colour, gen8 packer only. The A740 packer
+     * ignores these fields (every A7XX descriptor is unchanged); the A830 packer writes
+     * A8XX_TEX_SAMP_2_BCOLOR(border_index + 6) with the fast path off when border_custom is set.
+     * 6 is Turnip's TU_BORDER_COLOR_BUILTIN (tu_device.h:40): slots 0..5 are the builtin table
+     * entries, custom slots follow. border_rgba carries the colour the slot was filled with. */
+    uint32_t border_custom;        /* 0 or 1 */
+    uint32_t border_index;         /* TPL1 table slot */
+    float    border_rgba[4];
+    uint32_t reduction_mode;       /* NmA740ReductionMode */
 } NmA740SamplerDescParams;
 
 /* Pack a 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7/8/11/12

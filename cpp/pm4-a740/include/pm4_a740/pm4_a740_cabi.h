@@ -22,14 +22,22 @@ extern "C" {
 /* Per-batch version of NATIVE_METAL_PREFER_GMEM_1X. Keep the caller's
  * single-sample GMEM preference, subject to normal eligibility and costs. */
 #define NM_PM4_EMIT_FLAG_PREFER_GMEM_1X (1u << 2)
+/* The kernel advertises (AGXAbiParams.flags NM_ABI_FLAG_KERNEL_FULL_EPILOGUE, 512) that its
+ * ring epilogue performs the UCHE CACHE_CLEAN + CCU invalidate at every submit end, so the
+ * final-segment close may drop its own UCHE CACHE_CLEAN/WFI and keep only the dirty
+ * CCU/blit cleans + drains (FAST_SUBMIT_END, adapted from 8a563a8 (A7xx) to A840). Clear on
+ * any kernel that does not advertise it: the full final close is emitted. */
+#define NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE (1u << 3)
 
 #define NM_PM4_LRZ_MAX_SLOTS 12u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
 /* Active LRZ slot count inside NmPm4LrzTracker::slots[NM_PM4_LRZ_MAX_SLOTS]:
  * A750 uses 8 slots x 1.5 MiB = 12 MiB (fits 4K / 4096^2 shadows);
- * A740 uses 12 slots x 512 KiB = 6 MiB. */
+ * A740 uses 12 slots x 512 KiB = 6 MiB.
+ * A8XX uses 4 slots. */
 static inline uint32_t nm_pm4_lrz_active_slots(uint32_t chip_id) {
+    if ((chip_id >> 24) == 0x44u) return 4u;
     return (chip_id == NM_ADRENO750_CHIP_ID) ? 8u : 12u;
 }
 
@@ -69,6 +77,12 @@ typedef struct NmPm4EmitConfig {
     uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
     uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
     uint32_t reserved_vsc;
+    /* NM_A840_BORDER: optional 128-byte-aligned GPU VA of the TPL1 border-colour
+     * table (gen8 only; 0 disables: no BASE registers are emitted and samplers keep the fast
+     * border colours). Appended after reserved_vsc so existing initialisers are unaffected. */
+    uint64_t border_table_va;
+    uint32_t border_table_bytes;
+    uint32_t reserved_border;
 } NmPm4EmitConfig;
 
 /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points
@@ -215,12 +229,14 @@ void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
 
 typedef struct NmPm4PassProfileEntry {
     uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT, 5=COMPUTE_INDIRECT, 6=VSC_BIN, 7=TILE_SUB */
+                           /* A8XX: 4 and 5 only with NATIVE_METAL_PROFILE_PASSES_EXT=1; for those c0_fmt holds the NM_CMD opcode
+                            * and width/height/draws are 0; 6 and 7 do not exist */
     uint32_t width;
     uint32_t height;
     uint16_t draws;
     uint16_t mrt;
     uint16_t tiles;
-    uint16_t flags;       /* bit0=vsc, bit1=lrz, bit2=has_ds, bit3=c0_ubwc, bit4=c0_tiled, bit5=ds_ubwc, bit6=ds_load, bit7=ds_store, bit8=c0_load, bit9=c0_store */
+    uint16_t flags;       /* bit0=vsc, bit1=lrz, bit2=has_ds, bit3=c0_ubwc, bit4=c0_tiled, bit5=ds_ubwc, bit6=ds_load, bit7=ds_store, bit8=c0_load, bit9=c0_store; A8XX: bit10=sys_fb_raster, bit11=sys_any_barrier, bit12=raster_order_feedback */
     uint16_t c0_fmt;
     uint16_t ds_fmt;
     uint32_t ts_start_slot;

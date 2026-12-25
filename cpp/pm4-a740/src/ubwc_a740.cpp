@@ -178,10 +178,14 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_BGR10_XR_UNORM:
+        case NM_FMT_BGR10_XR_SRGB:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+        case NM_FMT_DEPTH24_STENCIL8:
+        case NM_FMT_X24S8_UINT:             return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
@@ -728,7 +732,8 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     const uint32_t samples = sample_count ? sample_count : 1u;
-    if (samples != 1u && samples != 2u && samples != 4u) {
+    // 8 samples: only A8XX textures are made with them (the creation of an A7XX texture stops at 4).
+    if (samples != 1u && samples != 2u && samples != 4u && samples != 8u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const uint32_t nlayers = layers ? layers : 1u;

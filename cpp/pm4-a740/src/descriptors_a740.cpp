@@ -106,6 +106,16 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
             hw_fmt = FMT6_32_FLOAT;
             return true;
+        // Depth24Stencil8 (gen8 only, gated in the front end): single packed Z24+S8 plane.
+        // Turnip fd6_format_table.c:224-226 (Z24_UNORM_S8_UINT tex=rb=FMT6_Z24_UNORM_S8_UINT);
+        // the stencil-aspect view X24S8_UINT samples FMT6_Z24_UINT_S8_UINT (fd6_view.cc:252-253,
+        // has_z24uint_s8uint on the A840's a7xx_base chain, freedreno_devices.py:809,1597-1605).
+        case NM_FMT_DEPTH24_STENCIL8:
+            hw_fmt = FMT6_Z24_UNORM_S8_UINT;
+            return true;
+        case NM_FMT_X24S8_UINT:
+            hw_fmt = FMT6_Z24_UINT_S8_UINT;
+            return true;
         case NM_FMT_RG16_UNORM:
             hw_fmt = FMT6_16_16_UNORM;
             return true;
@@ -326,6 +336,17 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_ASTC_12X10_HDR:  hw_fmt = FMT6_ASTC_12x10; return true;
         case NM_FMT_ASTC_12X12_LDR:
         case NM_FMT_ASTC_12X12_HDR:  hw_fmt = FMT6_ASTC_12x12; return true;
+        // BGR10_XR: same 10_10_10_2 hw format as BGR10A2 (Mesa fd6_format_table.c:211,
+        // B10G10R10X2 tex=FMT6_10_10_10_2_UNORM swap WXYZ); the X field reads 1.0 in Metal XR.
+        case NM_FMT_BGR10_XR_UNORM:
+            hw_fmt = FMT6_10_10_10_2_UNORM;
+            swap = WXYZ;
+            return true;
+        case NM_FMT_BGR10_XR_SRGB:
+            hw_fmt = FMT6_10_10_10_2_UNORM;
+            swap = WXYZ;
+            srgb = true;
+            return true;
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:
             hw_fmt = FMT6_R8_G8B8_2PLANE_420_UNORM;
@@ -416,10 +437,14 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_RGB10A2_UINT:
         case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_BGR10_XR_UNORM:
+        case NM_FMT_BGR10_XR_SRGB:
         case NM_FMT_RG11B10_FLOAT:
         case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
-        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
+        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+        case NM_FMT_DEPTH24_STENCIL8:
+        case NM_FMT_X24S8_UINT:             return 4u;
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
@@ -627,6 +652,7 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_R32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT:
         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+        case NM_FMT_DEPTH24_STENCIL8:
         case NM_FMT_RG8_UNORM:
         case NM_FMT_RG8_UNORM_SRGB:
         case NM_FMT_RG8_SNORM:
@@ -655,6 +681,13 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_ETC2_RGB8:
         case NM_FMT_ETC2_RGB8_SRGB:
             base[3] = A6XX_TEX_ONE;
+            break;
+        case NM_FMT_X24S8_UINT:
+            // Stencil aspect of Depth24Stencil8 through FMT6_Z24_UINT_S8_UINT, which yields (d, s, 0, 1):
+            // Mesa fd6_view.cc fdl6_format_swiz X24S8_UINT case with has_z24uint_s8uint (swizzle the
+            // depth away, zero the rest): (Y, ZERO, Z, W).
+            base[0] = A6XX_TEX_Y;
+            base[1] = A6XX_TEX_ZERO;
             break;
         case NM_FMT_GBGR422:
         case NM_FMT_BGRG422:
@@ -1371,6 +1404,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
         (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
          params->pixel_format == NM_FMT_STENCIL8 ||
+         params->pixel_format == NM_FMT_DEPTH24_STENCIL8 ||
+         params->pixel_format == NM_FMT_X24S8_UINT ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
     if (is_tiled63 ||
         (is_ubwc && (is_depth_stencil_fmt || mips > 1u || explicit_ubwc ||
@@ -1433,16 +1468,18 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
 
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
 
-    const enum a6xx_tex_aniso aniso = map_aniso(params->max_anisotropy);
-    const bool use_aniso = (aniso != A6XX_TEX_ANISO_1);
-    const enum a6xx_tex_filter mag =
-        (params->mag_filter == NM_A740_FILTER_LINEAR)
-            ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
-            : A6XX_TEX_NEAREST;
-    const enum a6xx_tex_filter min =
-        (params->min_filter == NM_A740_FILTER_LINEAR)
-            ? (use_aniso ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR)
-            : A6XX_TEX_NEAREST;
+    // Vulkan rules out cubic together with anisotropy (VUID-VkSamplerCreateInfo-magFilter-01081).
+    const bool cubic = params->mag_filter == NM_A740_FILTER_CUBIC || params->min_filter == NM_A740_FILTER_CUBIC;
+    const enum a6xx_tex_aniso aniso = cubic ? A6XX_TEX_ANISO_1 : map_aniso(params->max_anisotropy);
+    const auto map_filter = [&](uint32_t filter) {
+        switch (filter) {
+            case NM_A740_FILTER_LINEAR: return aniso != A6XX_TEX_ANISO_1 ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR;
+            case NM_A740_FILTER_CUBIC:  return A6XX_TEX_CUBIC;
+            default:                    return A6XX_TEX_NEAREST;
+        }
+    };
+    const enum a6xx_tex_filter mag = map_filter(params->mag_filter);
+    const enum a6xx_tex_filter min = map_filter(params->min_filter);
     const bool mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR);
     const bool mip_none = (params->mip_filter == NM_A740_MIP_NONE);
 
@@ -1480,6 +1517,10 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
     out_dwords[2] =
         A6XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc) |
         A6XX_TEX_SAMP_2_FASTBORDERCOLOREN |
+        A6XX_TEX_SAMP_2_REDUCTION_MODE(
+            (params->reduction_mode == NM_A740_REDUCTION_MIN)   ? A6XX_REDUCTION_MODE_MIN
+            : (params->reduction_mode == NM_A740_REDUCTION_MAX) ? A6XX_REDUCTION_MODE_MAX
+                                                                : A6XX_REDUCTION_MODE_AVERAGE) |
         (params->chroma_linear ? A6XX_TEX_SAMP_2_CHROMA_LINEAR : 0u);
     out_dwords[3] = 0u;
     return NM_EMIT_OK;
