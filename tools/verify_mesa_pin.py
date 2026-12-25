@@ -11,8 +11,27 @@ import sys
 from pathlib import Path
 
 MESA_REPO = "https://gitlab.freedesktop.org/mesa/mesa"
-MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
-MESA_TREE = "b72ff1eb2138026ed6aba524770899faabf7d7c8"
+# Register headers of the A7XX emitter, and of the A8XX emitter (newer Mesa; the shader compiler is built from it too).
+PINS = [
+    {
+        "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+        "tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
+        "registers": "cpp/pm4-a740/third_party/mesa-registers",
+        "manifest": "manifests/mesa_pin.json",
+        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from UniXNU adreno-compiler-inputs.json pin",
+    },
+    {
+        "commit": "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
+        "tree": "b7eb8787f9d499670539a56cf22f57748a579eae",
+        "registers": "cpp/pm4-a740/third_party/mesa-registers-a8xx",
+        "manifest": "manifests/mesa_pin_a8xx.json",
+        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
+        "extra_specs": [
+            ("adreno/a8xx_enums.xml", "c-defines", "a8xx_enums.xml.h"),
+            ("adreno/a8xx_descriptors.xml", "c-defines", "a8xx_descriptors.xml.h"),
+        ],
+    },
+]
 
 GEN_SPECS = [
     ("adreno/a6xx.xml", "c-defines", "a6xx.xml.h"),
@@ -33,20 +52,21 @@ def sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def main() -> int:
+def verify(pin: dict) -> int:
     repo_root = Path(__file__).resolve().parents[1]
-    reg_root = repo_root / "cpp/pm4-a740/third_party/mesa-registers"
+    reg_root = repo_root / pin["registers"]
+    specs = GEN_SPECS + pin.get("extra_specs", [])
     xml_root = reg_root / "xml"
     gen_root = reg_root / "generated"
     gen_py = xml_root / "gen_header.py"
 
     write_manifest = "--write-manifest" in sys.argv
-    manifest_path = repo_root / "manifests/mesa_pin.json"
+    manifest_path = repo_root / pin["manifest"]
 
     repro_results = {}
     mismatches = []
 
-    for xml_rel, mode, hdr_name in GEN_SPECS:
+    for xml_rel, mode, hdr_name in specs:
         xml_path = xml_root / xml_rel
         hdr_path = gen_root / hdr_name
         cmd = [
@@ -95,13 +115,19 @@ def main() -> int:
     manifest = {
         "schema": "nativemetal-mesa-pin/v1",
         "mesa_repository": MESA_REPO,
-        "mesa_commit": MESA_COMMIT,
-        "mesa_tree": MESA_TREE,
-        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from UniXNU adreno-compiler-inputs.json pin",
+        "mesa_commit": pin["commit"],
+        "mesa_tree": pin["tree"],
+        "provenance": pin["provenance"],
         "all_headers_bit_exact_reproduced": len(mismatches) == 0,
         "generated_headers": repro_results,
         "source_files": extra_files,
     }
+
+    # The Mesa patches that the compiler needs on top of its pin: kept by hand, not derived.
+    if manifest_path.is_file():
+        carried = json.loads(manifest_path.read_text()).get("carried_mesa_patches")
+        if carried is not None:
+            manifest["carried_mesa_patches"] = carried
 
     if write_manifest:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,9 +144,13 @@ def main() -> int:
         return 1
 
     print(
-        f"PASS: all {len(GEN_SPECS)} Mesa XML headers bit-exact reproduced from pinned commit {MESA_COMMIT}"
+        f"PASS: all {len(specs)} Mesa XML headers bit-exact reproduced from pinned commit {pin['commit']}"
     )
     return 0
+
+
+def main() -> int:
+    return max(verify(pin) for pin in PINS)
 
 
 if __name__ == "__main__":

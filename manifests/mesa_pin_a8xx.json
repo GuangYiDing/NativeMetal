@@ -1,0 +1,286 @@
+{
+  "schema": "nativemetal-mesa-pin/v1",
+  "mesa_repository": "https://gitlab.freedesktop.org/mesa/mesa",
+  "mesa_commit": "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
+  "mesa_tree": "b7eb8787f9d499670539a56cf22f57748a579eae",
+  "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
+  "all_headers_bit_exact_reproduced": true,
+  "generated_headers": {
+    "a6xx.xml.h": {
+      "xml_source": "adreno/a6xx.xml",
+      "mode": "c-defines",
+      "bytes": 628977,
+      "sha256": "d3de99fde298ee6bde094bd2f625fb191d558059a7c39986ef7ef3fc59db1977",
+      "reproduced_bit_exact": true
+    },
+    "a6xx-pack.xml.h": {
+      "xml_source": "adreno/a6xx.xml",
+      "mode": "c-pack-structs",
+      "bytes": 1878299,
+      "sha256": "58319f1b795d2d56f53c4ad08b6945fcfa53f9126489c5701bdb885262bf4653",
+      "reproduced_bit_exact": true
+    },
+    "a6xx_descriptors.xml.h": {
+      "xml_source": "adreno/a6xx_descriptors.xml",
+      "mode": "c-defines",
+      "bytes": 17962,
+      "sha256": "baee53125daa0884153b111cb3ac7c31d58a26f08d9874bf387410539cd4d77d",
+      "reproduced_bit_exact": true
+    },
+    "a6xx_enums.xml.h": {
+      "xml_source": "adreno/a6xx_enums.xml",
+      "mode": "c-defines",
+      "bytes": 8387,
+      "sha256": "480573aae33d04d00d43fbc9fdd4d1c10974ab582c22e29a6046eda59431b4da",
+      "reproduced_bit_exact": true
+    },
+    "a7xx_enums.xml.h": {
+      "xml_source": "adreno/a7xx_enums.xml",
+      "mode": "c-defines",
+      "bytes": 6146,
+      "sha256": "502cb504c9f4c2670d6ab470fd5c9e90c97139d1793e9b8898b765e5d120a190",
+      "reproduced_bit_exact": true
+    },
+    "a7xx_perfcntrs.xml.h": {
+      "xml_source": "adreno/a7xx_perfcntrs.xml",
+      "mode": "c-defines",
+      "bytes": 39321,
+      "sha256": "79404148de08829d1942575fd75e902155c269e1ecfdef4b06cf00e829a2b560",
+      "reproduced_bit_exact": true
+    },
+    "adreno_common.xml.h": {
+      "xml_source": "adreno/adreno_common.xml",
+      "mode": "c-defines",
+      "bytes": 18058,
+      "sha256": "e0ab8e0134d12e62a8780dca14a955872be3fdaed1c7890981581228db681830",
+      "reproduced_bit_exact": true
+    },
+    "adreno_control_regs.xml.h": {
+      "xml_source": "adreno/adreno_control_regs.xml",
+      "mode": "c-defines",
+      "bytes": 38160,
+      "sha256": "77b3848721905b4a1279817a22e6280e66bbffcb19cf6ae984fa0ba90bc0ec65",
+      "reproduced_bit_exact": true
+    },
+    "adreno_pipe_regs.xml.h": {
+      "xml_source": "adreno/adreno_pipe_regs.xml",
+      "mode": "c-defines",
+      "bytes": 5928,
+      "sha256": "9693d907461ef9dffc58b32a442e784bead79b0d9696ec5520d4c919cf0bafe0",
+      "reproduced_bit_exact": true
+    },
+    "adreno_pm4.xml.h": {
+      "xml_source": "adreno/adreno_pm4.xml",
+      "mode": "c-defines",
+      "bytes": 113755,
+      "sha256": "0853b170e9fd14d9c3163714d32487044aadc43c945c4fd04c6a86159d94cbbd",
+      "reproduced_bit_exact": true
+    },
+    "adreno-pm4-pack.xml.h": {
+      "xml_source": "adreno/adreno_pm4.xml",
+      "mode": "c-pack-structs",
+      "bytes": 213441,
+      "sha256": "3a031a608073123d064d3a6c17ea3deaf9976da07e8822efc4e42f73f0552c00",
+      "reproduced_bit_exact": true
+    }
+  },
+  "source_files": {
+    "xml/adreno/a6xx.xml": {
+      "bytes": 282723,
+      "sha256": "34cb733cf172df5520b6c9883a1e4a1db9b8a75bca16a7b77ff78486a9be23e4"
+    },
+    "xml/adreno/a6xx_descriptors.xml": {
+      "bytes": 8874,
+      "sha256": "6eb6ecd53653a3beb1d09c5855e5550bedc318b410eac870b5a99d8a3c61ce7d"
+    },
+    "xml/adreno/a6xx_enums.xml": {
+      "bytes": 17095,
+      "sha256": "a74d05a36e508263a3195aaca1c96ed6dd4e779472812ed2709026ecf39202cd"
+    },
+    "xml/adreno/a6xx_gmu.xml": {
+      "bytes": 14906,
+      "sha256": "f13f07aa3c975c1d671c1a7f5ba62ddaaf525aedb7a0e481186cbfffe461f88b"
+    },
+    "xml/adreno/a6xx_perfcntrs.xml": {
+      "bytes": 31055,
+      "sha256": "e9030cfe9aeff35ddddd05e4f58c487394d0decc30198750a77a75dc346b54ff"
+    },
+    "xml/adreno/a7xx_enums.xml": {
+      "bytes": 10053,
+      "sha256": "8649a48eb99b71d3d882ed32021c0afb3400eb6623dc0a10afc2389bef40c497"
+    },
+    "xml/adreno/a7xx_perfcntrs.xml": {
+      "bytes": 59576,
+      "sha256": "c86cce2b27de6df79d4f68c18c145d42fbf449f4e48dff838bb8ad685af83ce2"
+    },
+    "xml/adreno/a8xx_descriptors.xml": {
+      "bytes": 8703,
+      "sha256": "9cd1aef6e79b34e70ab302357b1bf38cebe37fb375aad15b8a06520399eabf51"
+    },
+    "xml/adreno/a8xx_enums.xml": {
+      "bytes": 15668,
+      "sha256": "dcfadd9e7abc8b7c1c21f66f633f027ef131007f100e2ee34c20144d2659ce9c"
+    },
+    "xml/adreno/a8xx_perfcntrs.xml": {
+      "bytes": 115927,
+      "sha256": "a0e5e561185977d8d0ce95309a5a836345cdbf003e9a31400212d2bb192e04f0"
+    },
+    "xml/adreno/adreno_common.xml": {
+      "bytes": 17977,
+      "sha256": "90441aae6cfeb4a904cb3ceadad04b5b75bb5b1f84bb6de36896d60142a4df6d"
+    },
+    "xml/adreno/adreno_control_regs.xml": {
+      "bytes": 22364,
+      "sha256": "3a823344c642464525d01e37afaa7b1ccd405b20365a59bb012724a562ef62e9"
+    },
+    "xml/adreno/adreno_pipe_regs.xml": {
+      "bytes": 5490,
+      "sha256": "fe117be7f9751eb45accea14753c4340a12d0ba1b122f1c46585a04d997e6628"
+    },
+    "xml/adreno/adreno_pm4.xml": {
+      "bytes": 97246,
+      "sha256": "2a071d5bc2f50b5ef6dff023c100f48787b9dbcf7f7c8873b22b541d0d3b7d9d"
+    },
+    "xml/adreno/ocmem.xml": {
+      "bytes": 1783,
+      "sha256": "b1a0c79e15e3bdfa78ee1f1e5856dfa2eed16cd153dcc1bb6016b56ba2de8bed"
+    },
+    "xml/adreno.xml": {
+      "bytes": 604,
+      "sha256": "f3fb2639b2b1c58216eb5f7cc5bf1a891daf296812110534a0bb60ecc0c44d58"
+    },
+    "xml/freedreno_copyright.xml": {
+      "bytes": 1582,
+      "sha256": "16e6fda4963d01a6d2fa6c938a26082d6f0afd0988db7f953c9e4dea38739f2f"
+    },
+    "xml/gen_header.py": {
+      "bytes": 42055,
+      "sha256": "c408fefdac46af2cef0e8e7ac4900338b950eef4100527dec4321de7f26955ed"
+    },
+    "xml/rules-fd.xsd": {
+      "bytes": 12463,
+      "sha256": "7489aba32d88e2de4bf0b9979b773c961b84e5058fa21ae2294bb0aa45628968"
+    },
+    "generated/freedreno_pm4.h": {
+      "bytes": 3739,
+      "sha256": "ac682801b7309f9ef0c7ab8a1a52719f236e171a5a85716c2f4552a326148779"
+    }
+  },
+  "carried_mesa_patches": [
+    {
+      "patch": "patches/0003-ir3-nir-opt-preamble-promote-load-global.patch",
+      "kind": "nm-native",
+      "merge_request": null
+    },
+    {
+      "patch": "patches/0004-darwin-host-freedreno-tools-build.patch",
+      "kind": "nm-native",
+      "merge_request": null
+    },
+    {
+      "patch": "patches/0005-ir3-immediates-stored-by-the-preamble-option.patch",
+      "kind": "nm-native",
+      "merge_request": null
+    },
+    {
+      "patch": "patches/0006-ir3-mad32-u16-addh-cat-u32-mr47224.patch",
+      "kind": "upstream-mr-cherry-pick",
+      "merge_request": 47224,
+      "state_at_carry": "open",
+      "tip_commit": "e82df2b6e7e6053517880b3bf1e96fa2a99ce36a",
+      "base_commit": "5734e2284c924eb0f15fbf29d38d753f5f87905a",
+      "commits": [
+        "691fa890160506d71116bbefa94e795a6b374a19",
+        "88c7136d575c5543e98e343922cbd6694022c9be",
+        "fea4ed808ef30ede18874e5195b2e2d74e07e672",
+        "6fb26a874c7af97fa62468744696ef79bc064cb3",
+        "91eadf390325a102e5dfca8d43b0237cd2e012a8",
+        "a3210200728d610e294a0b7fad27841771a17453",
+        "be98d1daa522e8e7e07fad7161b3f30863198ca1",
+        "b1f3875793d10dd050a150b2cbb988cf5c6e6dd1",
+        "c7688778d3a2c0252c96280a10927b4971b3284c",
+        "064e7c13dff11fa4596ecdb11de374f39333ba2b",
+        "e82df2b6e7e6053517880b3bf1e96fa2a99ce36a"
+      ]
+    },
+    {
+      "patch": "patches/0007-ir3-nir-optest-fixes-mr47276.patch",
+      "kind": "upstream-mr-cherry-pick",
+      "merge_request": 47276,
+      "state_at_carry": "open",
+      "tip_commit": "2c2d0241e389ab63792619a83afefdd19237466f",
+      "base_commit": "4a8bf17d03473330ade442d7aa18623b9170a551",
+      "commits": [
+        "1b9a9e73bab85d2f740dfc253be20ab9c1506df4",
+        "2123cf4dfe167c04c0d17c55ab56bf7b65639c83",
+        "89ce503cb8b989dfd213056a854db97ec671e472",
+        "7077652d8f1a57c213070dfe318e6fc828d088d5",
+        "2c2d0241e389ab63792619a83afefdd19237466f"
+      ]
+    },
+    {
+      "patch": "patches/0008-ir3-def-live-after-mr47185.patch",
+      "kind": "upstream-mr-cherry-pick",
+      "merge_request": 47185,
+      "state_at_carry": "open",
+      "tip_commit": "a5445d03047328b411e2d4405f518c4348463a18",
+      "base_commit": "e4668e5ac1903c31b47a029bbe56d1e670949d49",
+      "commits": [
+        "bc972a1f03c3f586a5c6edf813673223af6779d9",
+        "a5445d03047328b411e2d4405f518c4348463a18"
+      ]
+    },
+    {
+      "patch": "patches/0009-ir3-spill-next-use-of-live-values.patch",
+      "kind": "nm-native",
+      "merge_request": null
+    },
+    {
+      "patch": "patches/0010-ir3-opt-if-avoid-64bit-phis.patch",
+      "kind": "nm-native",
+      "merge_request": null
+    },
+    {
+      "patch": "patches/0011-ir3-fibers-that-left-a-loop.patch",
+      "kind": "third-party-port",
+      "merge_request": null,
+      "source": "https://github.com/yzddmr6/onepluspad-2pro-macos",
+      "source_commit": "368aaed379225debcdbee8cc610c17de005e1f55"
+    },
+    {
+      "patch": "patches/0012-ir3-lane-of-a-compute-thread-from-the-hardware.patch",
+      "kind": "third-party-port",
+      "merge_request": null,
+      "source": "https://github.com/yzddmr6/onepluspad-2pro-macos",
+      "source_commit": "1fb2dee974aaa9bb9766fc2ddba38959849b9017"
+    },
+    {
+      "patch": "patches/0013-ir3-offsets-of-64-bit-constant-bases.patch",
+      "kind": "third-party-port",
+      "merge_request": null,
+      "source": "https://github.com/yzddmr6/onepluspad-2pro-macos",
+      "source_commit": "14fe4a4b2c1e758b10dd69e12b2a986268272e62"
+    },
+    {
+      "patch": "patches/0014-ir3-gradients-of-compute-threads.patch",
+      "kind": "third-party-port",
+      "merge_request": null,
+      "source": "https://github.com/yzddmr6/onepluspad-2pro-macos",
+      "source_commit": "b349e387a8616875c36b6277b731ee339bb0a259"
+    },
+    {
+      "patch": "patches/0015-ir3-fail-the-compile-instead-of-ending-the-process.patch",
+      "kind": "third-party-port",
+      "merge_request": null,
+      "source": "https://github.com/yzddmr6/onepluspad-2pro-macos",
+      "source_commit": "49db080eb6bccb24fb019bb05f6ff6ca6b9b161b"
+    },
+    {
+      "patch": "patches/0016-ir3-last-use-of-special-registers.patch",
+      "kind": "third-party-port",
+      "merge_request": null,
+      "source": "https://github.com/yzddmr6/onepluspad-2pro-macos",
+      "source_commit": "49db080eb6bccb24fb019bb05f6ff6ca6b9b161b"
+    }
+  ]
+}
