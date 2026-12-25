@@ -17,8 +17,39 @@ pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VP
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
     if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
+    } else if chip_id == native_metal_schema::ADRENO829_CHIP_ID {
+        native_metal_schema::ADRENO829_GMEM_USABLE_BYTES
+    } else if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+        // NM0: A840 GMEM below the gen8 GMEM-mode carve-out (Mesa fd6_gmem_cache.h, chip 8),
+        // the value the A8XX pm4 instantiation plans tiles with (pm4_chip.hpp a8xx_ccu_config).
+        native_metal_schema::ADRENO840_GMEM_USABLE_BYTES
     } else {
         ADRENO740_GMEM_USABLE_BYTES
+    }
+}
+
+/// NM0: GMEM tile maximum per chip (A740 2016 x 2032; gen8 A830 / A840 16416 x 16384, Mesa
+/// freedreno_devices.py), mirroring the C++ planner's chip-instantiated limits.
+#[inline]
+pub const fn tile_max_for_chip(chip_id: u32) -> (u32, u32) {
+    if chip_id == native_metal_schema::ADRENO829_CHIP_ID {
+        (native_metal_schema::ADRENO829_TILE_MAX_W, native_metal_schema::ADRENO840_TILE_MAX_H)
+    } else if native_metal_schema::is_gen8_adreno_chip(chip_id) {
+        (native_metal_schema::ADRENO840_TILE_MAX_W, native_metal_schema::ADRENO840_TILE_MAX_H)
+    } else {
+        (ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
+    }
+}
+/// GMEM tile alignment per chip (Mesa freedreno_devices.py tile_align_w / tile_align_h: A740 and
+/// the 3-slice A840 are both 96 x 32; the 2-slice A840 0x...a21, 64 x 32, is not a supported chip).
+#[inline]
+pub const fn tile_align_for_chip(chip_id: u32) -> (u32, u32) {
+    if chip_id == native_metal_schema::ADRENO829_CHIP_ID {
+        (native_metal_schema::ADRENO829_TILE_ALIGN_W, native_metal_schema::ADRENO840_TILE_ALIGN_H)
+    } else if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+        (native_metal_schema::ADRENO840_TILE_ALIGN_W, native_metal_schema::ADRENO840_TILE_ALIGN_H)
+    } else {
+        (ADRENO740_TILE_ALIGN_W, ADRENO740_TILE_ALIGN_H)
     }
 }
 pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
@@ -35,6 +66,7 @@ pub const ADRENO740_UBWC_MIN_WIDTH: u32 = 16;
 pub const ADRENO740_UBWC_BASE_ALIGN: u64 = 4096;
 pub const ADRENO740_UBWC_FLAG_PITCH_ALIGN: u32 = 64;
 pub const ADRENO740_UBWC_FLAG_HEIGHT_ALIGN: u32 = 16;
+pub const ADRENO740_UBWC_FLAG_MIP_H_ALIGN: u32 = 64;
 pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
 /// UBWC 4.0 uncompressed block sentinel byte (`0x1F`, bits[4:0]=0x1F, bits[7:5]=0).
 /// Verified on real Adreno 750 silicon across all 17 UBWC 4.0 color/depth formats:
@@ -44,7 +76,10 @@ pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
 pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0x1F;
 pub const ADRENO740_UBWC_UNCOMPRESSED_U32: u32 = 0x1F1F_1F1F;
 
-/// Bit-exact Rust mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
+pub const ADRENO740_UBWC_MAX_MIP_LEVELS: usize = 15;
+
+/// Mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`) with the per-level tables of
+/// `NmA8xxUbwcLayout` (`cpp/pm4-a8xx/include/pm4_a8xx/ubwc_a8xx.h`), which are filled for every chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ubwc4Layout {
     pub block_width: u32,
@@ -63,6 +98,18 @@ pub struct Ubwc4Layout {
     pub flag_logh: u32,
     pub flag_pitch_reg_val: u32,
     pub total_bo_bytes: u64,
+    /// per-mip tables mirroring Mesa `fdl6_layout_image` (`slices[]`/`ubwc_slices[]`).
+    /// Zero past `mip_levels`. `level_linear[lvl]` marks the linear levels (Adreno 8xx only, minified
+    /// width < 16 texels), which carry no flag slice.
+    pub mip_levels: u32,
+    pub level_linear: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+    pub level_pitch: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+    pub level_pixel_offset: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+    pub level_pixel_size: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+    pub level_flag_pitch: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+    pub level_flag_offset: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+    pub level_flag_size: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+    pub level_flag_pitch_reg_val: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
 }
 
 #[inline]
@@ -123,6 +170,8 @@ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || pixel_format == PixelFormat::Rgb10A2Uint as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
@@ -155,6 +204,8 @@ const fn ubwc_blocksize(pixel_format: u16, base_cpp: u32, samples: u32) -> Optio
         return match samples {
             2 => Some((8, 4)),
             4 => Some((4, 4)),
+            // NM_A840_MSAA8: Mesa fd6_layout.c <=2cpp@8x special case {4,2}.
+            8 => Some((4, 2)),
             _ => None,
         };
     }
@@ -167,9 +218,112 @@ const fn ubwc_blocksize(pixel_format: u16, base_cpp: u32, samples: u32) -> Optio
     }
 }
 
-/// Computes the exact Adreno 740 UBWC 4.0 layout matching `nm_a740_compute_ubwc4_layout` and
-/// pinned Mesa `85fda3b36405` (`fd6_layout.c`, `fd6_view.cc`) bit-for-bit.
+/// Computes the exact Adreno 740 UBWC 4.0 layout matching `nm_a740_compute_ubwc4_layout` /
+/// `nm_a740_compute_ubwc4_mip_layout` and pinned Mesa `85fda3b36405` (`fd6_layout.c`, `fd6_view.cc`) bit-for-bit.
 pub fn compute_ubwc4_layout(
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    sample_count: u32,
+    mip_levels: u32,
+    layers: u32,
+) -> Option<Ubwc4Layout> {
+    compute_ubwc_layout(false, width, height, pixel_format, sample_count, mip_levels, layers)
+}
+
+/// [`compute_ubwc4_layout`] for the chip at hand: Adreno 8xx follows `nm_a8xx_compute_ubwc_layout`. The two differ only
+/// where a texture has levels (see `compute_ubwc_layout`) and in what they accept.
+pub fn compute_ubwc_layout_for_chip(
+    chip_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    sample_count: u32,
+    mip_levels: u32,
+    layers: u32,
+) -> Option<Ubwc4Layout> {
+    let gen8 = native_metal_schema::is_gen8_adreno_chip(chip_id);
+    compute_ubwc_layout(gen8, width, height, pixel_format, sample_count, mip_levels, layers)
+}
+
+/// Layout of a surface with one level and one layer, for code that does not know the chip: it is the same on every
+/// supported chip, and what a chip does not have (8 samples, a format) was refused when the texture was made.
+pub(crate) fn compute_ubwc_single_level(
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    sample_count: u32,
+) -> Option<Ubwc4Layout> {
+    compute_ubwc_layout(false, width, height, pixel_format, sample_count, 1, 1)
+        .or_else(|| compute_ubwc_layout(true, width, height, pixel_format, sample_count, 1, 1))
+}
+
+/// Finds the sample and level count of a one-layer UBWC allocation, which callers do not pass: the layout whose total
+/// size is exactly `size_bytes`, else the first single-level one that fits. `(samples, mip_levels, layout)`.
+pub fn find_ubwc_layout_for_chip(
+    chip_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    stride_bytes: u32,
+    size_bytes: u64,
+) -> Option<(u32, u32, Ubwc4Layout)> {
+    let sample_counts: &[u32] = if native_metal_schema::is_gen8_adreno_chip(chip_id) {
+        &[1, 2, 4, 8]
+    } else {
+        &[1, 2, 4]
+    };
+    let layout = |samples: u32, mips: u32| {
+        compute_ubwc_layout_for_chip(chip_id, width, height, pixel_format, samples, mips, 1)
+            .filter(|u| u.pixel_pitch == stride_bytes)
+            .map(|u| (samples, mips, u))
+    };
+    sample_counts
+        .iter()
+        .find_map(|&s| {
+            (1..=ADRENO740_UBWC_MAX_MIP_LEVELS as u32)
+                .find_map(|m| layout(s, m).filter(|(_, _, u)| u.total_bo_bytes == size_bytes))
+        })
+        .or_else(|| {
+            sample_counts
+                .iter()
+                .find_map(|&s| layout(s, 1).filter(|(_, _, u)| size_bytes >= u.total_bo_bytes))
+        })
+}
+
+/// Whether a UBWC image of this size and pitch may be placed in a heap. A8XX heaps also hold mipmapped colour and
+/// multisampled depth images.
+pub fn heap_ubwc_fits(
+    chip_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    stride_bytes: u32,
+    size_bytes: u64,
+) -> bool {
+    if native_metal_schema::is_gen8_adreno_chip(chip_id) {
+        find_ubwc_layout_for_chip(chip_id, width, height, pixel_format, stride_bytes, size_bytes).is_some()
+    } else {
+        compute_ubwc4_layout(width, height, pixel_format, 1, 1, 1)
+            .is_some_and(|u| u.pixel_pitch == stride_bytes && size_bytes >= u.total_bo_bytes)
+    }
+}
+
+/// Byte that marks a block as uncompressed in a flag plane: Adreno 8xx keeps the 0xFF it was verified with.
+pub const fn ubwc_uncompressed_byte_for_chip(chip_id: u32) -> u8 {
+    if native_metal_schema::is_gen8_adreno_chip(chip_id) {
+        0xFF
+    } else {
+        ADRENO740_UBWC_UNCOMPRESSED_BYTE
+    }
+}
+
+/// Mesa `fdl6_layout_image` (fd6_layout.c). With mipmapping the UBWC flag plane is power-of-two sized and its height
+/// alignment is 64. A tiled level aligns its height, 4 KiB-aligns the cumulative pixel size and carries a flag slice.
+/// Adreno 7xx textures are described as `TILE_ALL`, so there every level is tiled; on Adreno 8xx levels narrower than 16
+/// texels are linear, without alignment or flag slice.
+fn compute_ubwc_layout(
+    gen8: bool,
     width: u32,
     height: u32,
     pixel_format: u16,
@@ -184,15 +338,25 @@ pub fn compute_ubwc4_layout(
         return None;
     }
     let samples = if sample_count == 0 { 1 } else { sample_count };
-    if !matches!(samples, 1 | 2 | 4) {
+    // 8 samples on Adreno 8xx only (NM_A840_MSAA8; Mesa fd6_layout.c cpp table covers it).
+    if !matches!(samples, 1 | 2 | 4) && !(gen8 && samples == 8) {
         return None;
     }
     let mips = if mip_levels == 0 { 1 } else { mip_levels };
     let nlayers = if layers == 0 { 1 } else { layers };
-    if mips > 15
-        || nlayers > 2048
-        || (mips > 1 && samples > 1)
-        || (pixel_format == PixelFormat::Depth32FloatStencil8 as u16 && (mips > 1 || nlayers > 1))
+    if mips as usize > ADRENO740_UBWC_MAX_MIP_LEVELS || nlayers > 2048 {
+        return None;
+    }
+    let is_d32s8 = pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+    if gen8 {
+        // The stencil plane behind the compressed depth plane is an Adreno 7xx layout.
+        if is_d32s8 {
+            return None;
+        }
+    } else if (mips > 1 && samples > 1)
+        || (is_d32s8 && (mips > 1 || nlayers > 1))
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
     {
         return None;
     }
@@ -221,35 +385,58 @@ pub fn compute_ubwc4_layout(
     let pitch0 = pitch0_64 as u32;
     let ubwc_w0_tex = if mips > 1 { width.next_power_of_two() } else { width };
     let ubwc_h0_tex = if mips > 1 { height.next_power_of_two() } else { height };
-    let ubwc_h_align = if mips > 1 { 64u32 } else { ADRENO740_UBWC_FLAG_HEIGHT_ALIGN };
+    let ubwc_h_align = if mips > 1 {
+        ADRENO740_UBWC_FLAG_MIP_H_ALIGN
+    } else {
+        ADRENO740_UBWC_FLAG_HEIGHT_ALIGN
+    };
     let flag_pitch = align_up_u32(ceil_div_u32(ubwc_w0_tex, bw), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
     let flag_height_aligned = align_up_u32(ceil_div_u32(ubwc_h0_tex, bh), ubwc_h_align);
+    // Depth and stencil images are tile_all in Mesa too, on every chip.
+    let linear_fallback = gen8
+        && pixel_format != PixelFormat::Depth16Unorm as u16
+        && pixel_format != PixelFormat::Depth32Float as u16;
+
+    let mut level_linear = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
+    let mut level_pitch = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
+    let mut level_pixel_offset = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
+    let mut level_pixel_size = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
+    let mut level_flag_pitch = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
+    let mut level_flag_offset = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
+    let mut level_flag_size = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
     let mut pixel_layer_size = 0u64;
     let mut flag_layer_size = 0u64;
     let mut h0_aligned = 0u32;
     for lvl in 0..mips {
-        let lh = (height >> lvl).max(1);
+        let li = lvl as usize;
+        let is_linear = linear_fallback && (width >> lvl).max(1) < 16;
         let l_pitch = align_up_u32((pitch0 >> lvl).max(1), pitch_align_bytes as u32);
-        let mut l_h = align_up_u32(lh, height_align);
+        let mut l_h = (height >> lvl).max(1);
+        if !is_linear {
+            l_h = align_up_u32(l_h, height_align);
+        }
         if lvl + 1 == mips {
             l_h = align_up_u32(l_h, 4);
         }
         if lvl == 0 {
             h0_aligned = l_h;
         }
-        let l_sz = align_up_u64(
-            u64::from(l_h).checked_mul(u64::from(l_pitch))?,
-            ADRENO740_UBWC_BASE_ALIGN,
-        );
-        pixel_layer_size = pixel_layer_size.checked_add(l_sz)?;
-
-        let mp = align_up_u32((flag_pitch >> lvl).max(1), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
-        let mh = align_up_u32((flag_height_aligned >> lvl).max(1), ubwc_h_align);
-        let m_sz = align_up_u64(
-            u64::from(mp).checked_mul(u64::from(mh))?,
-            ADRENO740_UBWC_FLAG_PLANE_ALIGN,
-        );
-        flag_layer_size = flag_layer_size.checked_add(m_sz)?;
+        let l_sz = u64::from(l_h) * u64::from(l_pitch);
+        level_linear[li] = u32::from(is_linear);
+        level_pitch[li] = l_pitch;
+        level_pixel_offset[li] = u32::try_from(pixel_layer_size).ok()?;
+        level_pixel_size[li] = u32::try_from(l_sz).ok()?;
+        pixel_layer_size += l_sz;
+        if !is_linear {
+            pixel_layer_size = align_up_u64(pixel_layer_size, ADRENO740_UBWC_BASE_ALIGN);
+            let mp = align_up_u32((flag_pitch >> lvl).max(1), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
+            let mh = align_up_u32((flag_height_aligned >> lvl).max(1), ubwc_h_align);
+            let m_sz = align_up_u64(u64::from(mp) * u64::from(mh), ADRENO740_UBWC_FLAG_PLANE_ALIGN);
+            level_flag_pitch[li] = mp;
+            level_flag_offset[li] = u32::try_from(flag_layer_size).ok()?;
+            level_flag_size[li] = u32::try_from(m_sz).ok()?;
+            flag_layer_size += m_sz;
+        }
     }
     pixel_layer_size = align_up_u64(pixel_layer_size, ADRENO740_UBWC_BASE_ALIGN);
 
@@ -261,10 +448,19 @@ pub fn compute_ubwc4_layout(
         return None;
     }
 
+    // Exact A6XX_RB_*_FLAG_BUFFER_PITCH encoding: (pitch >> 6) | (((flag_layer_size >> 2) >> 7) << 11)
+    let pitch_reg = |pitch: u32| (pitch >> 6) | ((((flag_layer_size as u32) >> 2) >> 7) << 11);
+    let mut level_flag_pitch_reg_val = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
+    for li in 0..mips as usize {
+        if level_linear[li] == 0 {
+            level_flag_pitch_reg_val[li] = pitch_reg(level_flag_pitch[li]);
+        }
+    }
+
     let flag_total_bytes = flag_layer_size.checked_mul(u64::from(nlayers))?;
     let pixel_total_bytes = pixel_layer_size.checked_mul(u64::from(nlayers))?;
     let mut total_bo_bytes = flag_total_bytes.checked_add(pixel_total_bytes)?;
-    if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+    if is_d32s8 {
         let st_tiled = compute_tiled63_layout(
             width,
             height,
@@ -274,9 +470,6 @@ pub fn compute_ubwc4_layout(
         )?;
         total_bo_bytes = total_bo_bytes.checked_add(u64::from(st_tiled.layer_size))?;
     }
-
-    // Exact A6XX_RB_*_FLAG_BUFFER_PITCH encoding: (pitch >> 6) | (((flag_layer_size >> 2) >> 7) << 11)
-    let flag_pitch_reg_val = (flag_pitch >> 6) | ((((flag_layer_size as u32) >> 2) >> 7) << 11);
 
     Some(Ubwc4Layout {
         block_width: bw,
@@ -293,8 +486,17 @@ pub fn compute_ubwc4_layout(
         flag_total_bytes,
         flag_logw: ceil_log2_u32(ceil_div_u32(width, bw)),
         flag_logh: ceil_log2_u32(ceil_div_u32(height, bh)),
-        flag_pitch_reg_val,
+        flag_pitch_reg_val: pitch_reg(flag_pitch),
         total_bo_bytes,
+        mip_levels: mips,
+        level_linear,
+        level_pitch,
+        level_pixel_offset,
+        level_pixel_size,
+        level_flag_pitch,
+        level_flag_offset,
+        level_flag_size,
+        level_flag_pitch_reg_val,
     })
 }
 
@@ -307,14 +509,7 @@ pub fn validate_ubwc4_surface(
     if desc.gpu_addr.va == 0 || (desc.gpu_addr.va & (ADRENO740_UBWC_BASE_ALIGN - 1)) != 0 {
         return None;
     }
-    let ubwc = compute_ubwc4_layout(
-        desc.width,
-        desc.height,
-        desc.pixel_format,
-        sample_count,
-        1,
-        1,
-    )?;
+    let ubwc = compute_ubwc_single_level(desc.width, desc.height, desc.pixel_format, sample_count)?;
     if desc.stride_bytes != ubwc.pixel_pitch || desc.gpu_addr.size_bytes < ubwc.total_bo_bytes {
         return None;
     }
@@ -380,9 +575,13 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || pixel_format == PixelFormat::Rgb10A2Uint as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Rgb9E5Float as u16
         || pixel_format == PixelFormat::Depth32Float as u16
+        || pixel_format == PixelFormat::Depth24Stencil8 as u16
+        || pixel_format == PixelFormat::X24S8Uint as u16
         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
     {
         4
@@ -448,7 +647,8 @@ pub fn compute_tiled63_layout(
         return None;
     }
     let samples = if sample_count == 0 { 1 } else { sample_count };
-    if !matches!(samples, 1 | 2 | 4) {
+    // NM_A840_MSAA8: 8 accepted (creation gates keep A7XX at 1/2/4).
+    if !matches!(samples, 1 | 2 | 4 | 8) {
         return None;
     }
     let (bw, bh, bpb) = format_block_info(pixel_format);
@@ -555,6 +755,68 @@ pub fn validate_tiled63_surface(
 }
 
 pub const ADRENO740_MAX_MIP_LEVELS: usize = 15;
+
+/// Rust mirror of `NmA8xxDsMipLayout` (`cpp/pm4-a8xx/include/pm4_a8xx/ubwc_a8xx.h`): one layer of a 1x `TILE6_3`
+/// depth/stencil texture with mip levels. Index 0 is the depth plane (or the only plane), index 1 the stencil plane of
+/// `Depth32FloatStencil8`, whose levels come after all depth levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsMipLayout {
+    pub mip_levels: u32,
+    pub layer_size: u32,
+    pub level_offset: [[u32; ADRENO740_MAX_MIP_LEVELS]; 2],
+    pub level_pitch: [[u32; ADRENO740_MAX_MIP_LEVELS]; 2],
+    pub level_size: [[u32; ADRENO740_MAX_MIP_LEVELS]; 2],
+}
+
+/// Same numbers as `nm_a8xx_compute_ds_mip_layout` (Mesa `fd6_layout.c`: every level tiled, its pitch from the pitch of
+/// level 0).
+pub fn compute_ds_mip_layout(
+    width: u32,
+    height: u32,
+    pixel_format: u16,
+    mip_levels: u32,
+) -> Option<DsMipLayout> {
+    let planes: &[u16] = if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
+        &[PixelFormat::Depth32Float as u16, PixelFormat::Stencil8 as u16]
+    } else if pixel_format == PixelFormat::Depth16Unorm as u16 {
+        &[PixelFormat::Depth16Unorm as u16]
+    } else if pixel_format == PixelFormat::Depth32Float as u16 {
+        &[PixelFormat::Depth32Float as u16]
+    } else if pixel_format == PixelFormat::Stencil8 as u16 {
+        &[PixelFormat::Stencil8 as u16]
+    } else {
+        return None;
+    };
+    if mip_levels == 0
+        || mip_levels as usize > ADRENO740_MAX_MIP_LEVELS
+        || (width.max(height) >> (mip_levels - 1)) == 0
+    {
+        return None;
+    }
+    let mut out = DsMipLayout {
+        mip_levels,
+        layer_size: 0,
+        level_offset: [[0; ADRENO740_MAX_MIP_LEVELS]; 2],
+        level_pitch: [[0; ADRENO740_MAX_MIP_LEVELS]; 2],
+        level_size: [[0; ADRENO740_MAX_MIP_LEVELS]; 2],
+    };
+    let mut end = 0u64;
+    for (plane, &fmt) in planes.iter().enumerate() {
+        let level0 = compute_tiled63_layout(width, height, fmt, 1, 1)?;
+        for l in 0..mip_levels as usize {
+            let pitch = align_up_u32((level0.pixel_pitch >> l).max(1), level0.pitch_align_bytes);
+            let rows = align_up_u32((height >> l).max(1), level0.height_align);
+            let bytes = u64::from(rows) * u64::from(pitch);
+            out.level_offset[plane][l] = u32::try_from(end).ok()?;
+            out.level_pitch[plane][l] = pitch;
+            out.level_size[plane][l] = u32::try_from(bytes).ok()?;
+            end += bytes;
+        }
+        end = align_up_u64(end, ADRENO740_UBWC_BASE_ALIGN);
+    }
+    out.layer_size = u32::try_from(end).ok()?;
+    Some(out)
+}
 
 /// Exact Adreno 740 linear mipmap + array-layer layout matching `nm_a740_compute_linear_mip_layout`
 /// (`cpp/pm4-a740/src/descriptors_a740.cpp`) and pinned Mesa `85fda3b36405` (`fd6_layout.c` / `fdl_pitch`).
@@ -786,6 +1048,13 @@ const fn align_up_u32(v: u32, a: u32) -> u32 {
     (v + a - 1) / a * a
 }
 
+/// Includes packed D24S8. Only D32S8 needs an extra plane in the same allocation.
+pub(crate) const fn format_has_stencil(fmt: u16) -> bool {
+    fmt == PixelFormat::Stencil8 as u16
+        || fmt == PixelFormat::Depth24Stencil8 as u16
+        || fmt == PixelFormat::Depth32FloatStencil8 as u16
+}
+
 /// Depth plane cpp for A740 GMEM (`Depth32FloatStencil8` depth plane is 4B; stencil plane is separate).
 pub const fn bytes_per_pixel_gmem(pixel_format: u16) -> u32 {
     if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
@@ -795,18 +1064,17 @@ pub const fn bytes_per_pixel_gmem(pixel_format: u16) -> u32 {
     }
 }
 
-/// Exact mirror of `nm_a740_gmem_blit_can_resolve` and Mesa `tu_clear_blit.cc:5690-5722`:
+/// Exact mirror of `nm_a8xx_gmem_blit_can_resolve` (Mesa `tu_clear_blit.cc:5690-5722` without the sRGB formats):
 /// `BLIT_EVENT_STORE` hardware MSAA resolve averages <=10-bit unsigned normalized color formats.
-/// Formats like `Rgba16Float` or `Rg8Unorm` route to A2D MSAA resolve (`SAMPLES_AVERAGE`).
+/// Formats like `Rgba16Float`, `Rg8Unorm` or sRGB ones route to A2D MSAA resolve (`SAMPLES_AVERAGE`).
 pub const fn blit_can_resolve(pixel_format: u16) -> bool {
     pixel_format == PixelFormat::A8Unorm as u16
         || pixel_format == PixelFormat::R8Unorm as u16
         || pixel_format == PixelFormat::Rgba8Unorm as u16
-        || pixel_format == PixelFormat::Rgba8UnormSrgb as u16
         || pixel_format == PixelFormat::Bgra8Unorm as u16
-        || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
 }
 
 /// Exact mirror of `cpp/pm4-a740/src/gmem_a740.cpp::attachment_safe_for_fast_gmem_resolve`
@@ -828,13 +1096,11 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         return false;
     }
     let eff_samples = samples.max(1);
-    // Stage B Run #8 + Item 4: Support standalone Stencil8 (253, TILE6_3) and combined
-    // Depth32FloatStencil8 (260, TILE6_3 or dual-plane UBWC4 D32F + TILE6_3 S8) in GMEM.
-    if desc.pixel_format == PixelFormat::Stencil8 as u16
-        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
-    {
-        let is_s8_only = desc.pixel_format == PixelFormat::Stencil8 as u16;
-        if is_s8_only && desc.layout == ImageLayout::Ubwc4 as u16 {
+    // Either depth or stencil may require DDR LOAD/STORE: TILE6_3, or for Depth32FloatStencil8 (Adreno 7xx)
+    // dual-plane UBWC4 D32F + TILE6_3 S8.
+    if format_has_stencil(desc.pixel_format) {
+        let is_d32s8 = desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+        if !is_d32s8 && desc.layout == ImageLayout::Ubwc4 as u16 {
             return false;
         }
         if !needs_mem_io {
@@ -842,7 +1108,7 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         }
         let aligned_w = align_up_u32(render_w, ADRENO740_GMEM_ALIGN_W);
         let aligned_h = align_up_u32(render_h, ADRENO740_GMEM_ALIGN_H);
-        if !is_s8_only && desc.layout == ImageLayout::Ubwc4 as u16 {
+        if desc.layout == ImageLayout::Ubwc4 as u16 {
             if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0
                 || (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0
             {
@@ -881,7 +1147,7 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         {
             return false;
         }
-        if !is_s8_only {
+        if is_d32s8 {
             let Some(st_tiled) = compute_tiled63_layout(
                 desc.width,
                 desc.height,
@@ -901,9 +1167,7 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         return true;
     }
     let is_depth = desc.pixel_format == PixelFormat::Depth16Unorm as u16
-        || desc.pixel_format == PixelFormat::Depth32Float as u16
-        || desc.pixel_format == PixelFormat::Stencil8 as u16
-        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+        || desc.pixel_format == PixelFormat::Depth32Float as u16;
     // Contract 7 (#228.2): Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW.
     if is_depth && needs_mem_io && desc.layout == ImageLayout::Linear as u16 {
         return false;
@@ -974,7 +1238,6 @@ pub fn attachment_safe_for_fast_gmem_resolve(
     attachment_safe_for_fast_gmem_resolve_msaa(desc, render_w, render_h, 1, needs_mem_io)
 }
 
-/// One attachment of a pass for the GMEM decision, with its load/store and colour/depth role.
 /// Validates an explicit per-mip / per-slice UBWC 4.0 surface attachment (works for any mip width,
 /// including `< 16` under `TILE_ALL`). Returns `(pixel_pitch, pixel_height_aligned, cpp, slice_bytes)`.
 pub fn validate_explicit_ubwc4_surface(
@@ -1041,6 +1304,7 @@ pub fn validate_explicit_ubwc4_surface(
     Some((desc.stride_bytes, h_aligned, cpp, slice_bytes as u32))
 }
 
+/// One attachment of a pass for the GMEM decision, with its load/store and colour/depth role.
 #[derive(Debug, Clone, Copy)]
 pub struct GmemAttachmentCheck<'a> {
     pub desc: &'a NmResourceDescriptor,
@@ -1186,7 +1450,8 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         };
     }
     let samples = sample_count.max(1);
-    if !matches!(samples, 1 | 2 | 4) {
+    // NM_A840_MSAA8: 8 is a supported sample count on this path.
+    if !matches!(samples, 1 | 2 | 4 | 8) {
         return RenderModeDecision::Sysmem {
             reason: "unsupported_sample_count",
         };
@@ -1295,13 +1560,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     }
 
     // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
-    let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+    let (mut tile_align_w, tile_align_h) = tile_align_for_chip(chip_id);
     let mut block_align_shift = 3u32;
     if min_cpp == 1 && (tile_align_w % 64) != 0 {
         tile_align_w *= 2;
         block_align_shift -= 1;
     }
-    let tile_align_h = ADRENO740_TILE_ALIGN_H;
     let gmem_align = (1u32 << block_align_shift) * tile_align_w * tile_align_h;
     let mut gmem_blocks = gmem_usable_bytes_for_chip(chip_id) / gmem_align;
     let mut rem_cpp = cpp_total;
@@ -1321,10 +1585,9 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
-        * tile_align_w;
-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
-        * tile_align_h;
+    let (tile_max_w, tile_max_h) = tile_max_for_chip(chip_id);
+    let max_w = (tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w) * tile_align_w;
+    let max_h = (tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h) * tile_align_h;
     let mut best_w = 0u32;
     let mut best_h = 0u32;
     let mut best_tiles = u32::MAX;
@@ -1524,7 +1787,11 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg11B10Float as u16
         || pixel_format == PixelFormat::Rgb9E5Float as u16
         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || pixel_format == PixelFormat::Depth32Float as u16
+        || pixel_format == PixelFormat::Depth24Stencil8 as u16
+        || pixel_format == PixelFormat::X24S8Uint as u16
     {
         4
     } else {
@@ -1699,6 +1966,8 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
         || desc.pixel_format == PixelFormat::Rgba8UnormSrgb as u16
         || desc.pixel_format == PixelFormat::Rgb10A2Unorm as u16
         || desc.pixel_format == PixelFormat::Bgr10A2Unorm as u16
+        || desc.pixel_format == PixelFormat::Bgr10XrUnorm as u16
+        || desc.pixel_format == PixelFormat::Bgr10XrSrgb as u16
         || desc.pixel_format == PixelFormat::Rgba16Float as u16;
     if !valid_fmt {
         return Err("unsupported present drawable pixel format");

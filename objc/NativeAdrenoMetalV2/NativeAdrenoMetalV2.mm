@@ -11909,7 +11909,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint32_t _fsDirectUboRefBufMask;
     uint32_t _vertexBindingSlotMap[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingStrides[kNMV2MaxVertexBindings];
-    uint32_t _vertexBindingPerInstance[kNMV2MaxVertexBindings];
+    uint32_t _vertexBindingStepRate[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingDynamicStrideMask; // bit i: binding i uses MTLBufferLayoutStrideDynamic
     uint32_t _vertexBindingSlotMask;          // bit slot: slot is referenced by a vertex attribute binding
     uint32_t _vertexBindingCount;
@@ -37779,7 +37779,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 vbBindings[i].token_flags = zeroBo->_res.token_flags;
                 vbBindings[i].offset = (uint32_t)zeroOff;
                 vbBindings[i].stride = 0u;
-                vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
+                vbBindings[i].instance_step_rate = _pipeline->_vertexBindingStepRate[i];
                 vbSizes[i] = 64u;
                 continue;
             }
@@ -37798,7 +37798,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             vbBindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
                                      ? _slots->vertexAttributeStrides[slot]
                                      : _pipeline->_vertexBindingStrides[i];
-            vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
+            vbBindings[i].instance_step_rate = _pipeline->_vertexBindingStepRate[i];
             vbSizes[i] = _slots->vertexSizes[slot];
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS;
@@ -46271,7 +46271,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t bindingSlotMap[kNMV2MaxVertexBindings]{};
     uint32_t bindingStrides[kNMV2MaxVertexBindings]{};
     uint32_t bindingDynamicStrideMask = 0u;
-    uint32_t bindingPerInstance[kNMV2MaxVertexBindings]{};
+    uint32_t bindingStepRate[kNMV2MaxVertexBindings]{};
     uint32_t bindingCount = 0;
     NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
     uint32_t parsedAttrMetalLoc[kNMV2MaxVertexAttrs]{};
@@ -46358,8 +46358,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                         (unsigned long)bufIdx);
                     }
                 }
-                bindingPerInstance[bindingCount] =
-                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
+                bindingStepRate[bindingCount] =
+                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? (uint32_t)ld.stepRate : 0u;
                 bindingCount += 1;
             }
             parsedAttrs[attrCount].buffer_index = (uint32_t)packedBinding;
@@ -46473,7 +46473,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         CC_SHA256_Update(&ctx, &bindingCount, sizeof(bindingCount));
         CC_SHA256_Update(&ctx, bindingSlotMap, sizeof(bindingSlotMap));
         CC_SHA256_Update(&ctx, bindingStrides, sizeof(bindingStrides));
-        CC_SHA256_Update(&ctx, bindingPerInstance, sizeof(bindingPerInstance));
+        CC_SHA256_Update(&ctx, bindingStepRate, sizeof(bindingStepRate));
         CC_SHA256_Update(&ctx, &attrCount, sizeof(attrCount));
         CC_SHA256_Update(&ctx, parsedAttrs, sizeof(parsedAttrs));
         // Only hashed when set, so the layout hash (and every cached pipeline key) of static layouts is unchanged.
@@ -47126,7 +47126,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_vertexBindingSlotMap[i] = bindingSlotMap[i];
         if (bindingSlotMap[i] < 32u) vbSlotMask |= (1u << bindingSlotMap[i]);
         pso->_vertexBindingStrides[i] = bindingStrides[i];
-        pso->_vertexBindingPerInstance[i] = bindingPerInstance[i];
+        pso->_vertexBindingStepRate[i] = bindingStepRate[i];
     }
     pso->_vertexBindingSlotMask = vbSlotMask;
     pso->_vertexAttrCount = attrCount;

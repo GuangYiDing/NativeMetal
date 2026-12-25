@@ -314,6 +314,178 @@ mod tests {
         assert_eq!(mgr.inflight_count(), 0);
     }
 
+    // Registry with a heap, two aliasing heap sub-buffers, a host-import buffer and an
+    // owned buffer; `build` records the same plan on every call.
+    fn g15_registry() -> (ResourceRegistry, [NmResourceToken; 5]) {
+        let mut reg = ResourceRegistry::new(3, MemoryLimits::default());
+        let heap_desc = NmResourceDescriptor {
+            token: NmResourceToken { id: 200, generation: 1, kind: ResourceKind::Heap as u16, flags: 0 },
+            ..make_buffer_desc(200, ADRENO740_VA_START, 65536, 3, CoherencyMode::OwnedCoherent)
+        };
+        let heap = reg.register_resource(heap_desc, None, None).unwrap();
+        let sub = |reg: &mut ResourceRegistry, id: u64, off: u64| {
+            reg.create_heap_subresource(
+                heap,
+                NmResourceToken { id, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+                off,
+                8192,
+                4096,
+                ImageLayout::Linear,
+                PixelFormat::None as u16,
+                8192,
+                1,
+                8192,
+            )
+            .unwrap()
+        };
+        let a = sub(&mut reg, 201, 0);
+        let b = sub(&mut reg, 202, 4096);
+        let imp = reg
+            .register_resource(
+                make_buffer_desc(203, ADRENO740_VA_START + 0x10_0000, 4096, 3, CoherencyMode::HostImportExplicitMaint),
+                None,
+                None,
+            )
+            .unwrap();
+        let own = reg
+            .register_resource(
+                make_buffer_desc(204, ADRENO740_VA_START + 0x20_0000, 4096, 3, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        (reg, [heap, a, b, imp, own])
+    }
+
+    fn g15_plan(t: &[NmResourceToken; 5]) -> CommandPlan {
+        let mut plan = CommandPlan::new(7, BackendKind::XnuAdreno, 0, 0);
+        plan.blit_fill_buffer(t[1], 0, 4096, 0xAAAA);
+        plan.blit_fill_buffer(t[2], 0, 4096, 0xBBBB);
+        plan.blit_copy_buffer(t[3], 0, t[4], 0, 1024);
+        plan.blit_copy_buffer(t[4], 0, t[1], 0, 1024);
+        plan
+    }
+
+    #[test]
+    fn g15_pinned_snapshot_prepare_equals_locked_prepare() {
+        // Locked prepare.
+        let (reg_a, t) = g15_registry();
+        let mut cache_a = CacheOwnershipTracker::default();
+        cache_a.mark_cpu_written(t[3]);
+        let mut plan_a = g15_plan(&t);
+        let mut scratch_a = PrepareScratch::default();
+        let prep_a = plan_a
+            .prepare_inprocess_in_place_with_scratch(&reg_a, &mut cache_a, 3, &mut scratch_a, PreparedVecs::default())
+            .unwrap();
+        let actions_a = prep_a.required_cache_actions.clone();
+        let frozen_a = prep_a.serialize_inprocess().unwrap();
+
+        // Pin + snapshot (locked), prepare against the snapshot (unlocked), cache step (locked).
+        let (mut reg_b, t_b) = g15_registry();
+        assert_eq!(t, t_b);
+        let mut cache_b = CacheOwnershipTracker::default();
+        cache_b.mark_cpu_written(t[3]);
+        let mut plan_b = g15_plan(&t);
+        let mut anc = Vec::new();
+        let mut scratch_b = PrepareScratch::default();
+        let mut vecs_b = PreparedVecs::default();
+        plan_b
+            .pin_and_snapshot_with_scratch(&mut reg_b, &mut scratch_b, &mut vecs_b, &mut anc)
+            .unwrap();
+        // The heap (ancestor of both sub-buffers) is pinned too.
+        assert_eq!(plan_b.explicit_leases().len(), 5);
+        assert_eq!(reg_b.accounting().inflight_bytes, 65536 + 4096 + 4096);
+        let mut prep_b = plan_b
+            .prepare_inprocess_unlocked_with_scratch(3, &mut scratch_b, vecs_b)
+            .unwrap();
+        assert!(prep_b.required_cache_actions.is_empty(), "the cache step waits for the lock");
+        for (desc, access) in core::mem::take(&mut prep_b.pending_cache_prep) {
+            let act = cache_b.prepare_for_gpu(&desc, access);
+            if act != CacheAction::None {
+                prep_b.required_cache_actions.push(act);
+            }
+        }
+        assert_eq!(prep_b.required_cache_actions, actions_a);
+        assert_eq!(actions_a, vec![CacheAction::MakeGpuVisible(t[3])]);
+        let mut frozen_b = prep_b.serialize_inprocess().unwrap();
+        assert_eq!(frozen_a.batch_bytes, frozen_b.batch_bytes, "same wire batch");
+        assert_eq!(frozen_a.command_count, frozen_b.command_count);
+        // 4 blits plus at least the a/b alias barrier.
+        assert!(frozen_b.command_count >= 5);
+
+        // The pins hold across a destroy; the fence binds them and retirement frees.
+        let mut mgr = BatchLifecycleManager::new(8);
+        assert_eq!(reg_b.request_destroy(t[4]).unwrap(), false, "pinned: destroy defers");
+        let pinned = core::mem::take(&mut frozen_b.leases);
+        let ps = mgr.prepare_already_pinned_submit(7, pinned).unwrap();
+        let f = NmFenceToken::new(BackendKind::XnuAdreno as u32, 0, 3, 1);
+        mgr.commit_pinned(&mut reg_b, ps, f);
+        assert_eq!(reg_b.accounting().inflight_bytes, 65536 + 4096 + 4096);
+        let freed = mgr.on_gpu_completion(&mut reg_b, f);
+        assert_eq!(freed, vec![t[4]]);
+        assert_eq!(reg_b.accounting().inflight_bytes, 0);
+        assert_eq!(reg_b.get_live(t[3]).unwrap().active_leases, 0);
+    }
+
+    #[test]
+    fn g15_unpin_frees_deferred_destroys_and_failed_pin_takes_nothing() {
+        let (mut reg, t) = g15_registry();
+        let mut plan = g15_plan(&t);
+        let mut late = g15_plan(&t);
+        let mut anc = Vec::new();
+        let mut scratch = PrepareScratch::default();
+        plan.pin_and_snapshot_with_scratch(&mut reg, &mut scratch, &mut PreparedVecs::default(), &mut anc)
+            .unwrap();
+        assert_eq!(reg.request_destroy(t[1]).unwrap(), false);
+        assert_eq!(reg.request_destroy(t[4]).unwrap(), false);
+        // A batch that fails before its submit drops its pins; the deferred destroys complete.
+        let mut freed = reg.unpin_prepared_leases(plan.explicit_leases());
+        freed.sort_by_key(|x| x.id);
+        assert_eq!(freed, vec![t[1], t[4]]);
+        assert_eq!(reg.accounting().inflight_bytes, 0);
+        assert_eq!(reg.get_live(t[0]).unwrap().active_leases, 0);
+
+        // Pinning a set with a dead token (t[1] and t[4] are freed) fails and pins nothing.
+        let mut scratch = PrepareScratch::default();
+        assert!(
+            late.pin_and_snapshot_with_scratch(&mut reg, &mut scratch, &mut PreparedVecs::default(), &mut anc)
+                .is_err()
+        );
+        assert_eq!(reg.get_live(t[3]).unwrap().active_leases, 0);
+        assert_eq!(reg.get_live(t[2]).unwrap().active_leases, 0);
+    }
+
+    #[test]
+    fn g15_snapshot_miss_reopens_the_plan_for_the_locked_prepare() {
+        let (mut reg, t) = g15_registry();
+        let mut cache = CacheOwnershipTracker::default();
+        let mut plan = g15_plan(&t);
+        // Drop the leases the ops need, so the snapshot cannot answer for them.
+        plan.set_explicit_leases(ResourceLeaseSet::default());
+        plan.use_resource(t[3], ACCESS_READ);
+        let mut anc = Vec::new();
+        let mut scratch = PrepareScratch::default();
+        let mut vecs = PreparedVecs::default();
+        plan.pin_and_snapshot_with_scratch(&mut reg, &mut scratch, &mut vecs, &mut anc)
+            .unwrap();
+        let res = plan.prepare_inprocess_unlocked_with_scratch(3, &mut scratch, vecs);
+        assert!(matches!(res, Err(PlanError::NeedsLiveRegistry)));
+        let prep = plan
+            .prepare_inprocess_after_pin_locked_with_scratch(
+                &reg,
+                &mut cache,
+                3,
+                &mut scratch,
+                PreparedVecs::default(),
+                true,
+            )
+            .unwrap();
+        let frozen = prep.serialize_inprocess().unwrap();
+        assert!(frozen.command_count >= 5);
+        let _ = reg.unpin_prepared_leases(&frozen.leases);
+        assert_eq!(reg.accounting().inflight_bytes, 0);
+    }
+
     #[test]
     fn rule2_bindless_descriptor_not_reused_before_fence_completion() {
         let mut pool = BindlessDescriptorPool::new(1);
@@ -547,7 +719,7 @@ mod tests {
         // PipelineCacheKey rejects missing linked functions (Contract 7)
         let mut key = PipelineCacheKeyInput {
             chip_id: ADRENO740_CHIP_ID,
-            compiler_rev: "mesa-85fda3b36405".into(),
+            compiler_rev: "mesa-1b7dfc3d56f4+47224+47276+47185".into(),
             shader_abi: 1,
             shader_content_hash: [1u8; 32],
             function_constants_hash: [2u8; 32],
@@ -842,7 +1014,7 @@ mod tests {
             0,
         ).unwrap();
         plan.set_vertex_buffers(
-            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: false }],
+            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, instance_step_rate: 0 }],
             vec![
                 VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float3, dst_regid: 0 },
                 VertexAttributeSpec { buffer_index: 0, offset: 12, format: VertexFormat::Float4, dst_regid: 4 },
@@ -1396,12 +1568,61 @@ mod tests {
 
         // Ineligible widths/MSAA+mips/D32S8+mips return None; 1x multi-mip BGRA8 and single-mip D32S8 are supported.
         assert!(compute_ubwc4_layout(15, 64, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).is_none());
+        // Adreno 8xx computes the Mesa fdl6 per-mip layout, with linear levels below 16 texels.
+        let gen8 = |w, h, fmt, samples, mips, layers| {
+            compute_ubwc_layout_for_chip(native_metal_schema::ADRENO840_CHIP_ID, w, h, fmt, samples, mips, layers)
+        };
+        let mip4 = gen8(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
+        assert_eq!(mip4.mip_levels, 4);
+        assert_eq!(mip4.pixel_pitch, 1024);
+        assert_eq!(mip4.level_pitch, [1024, 512, 256, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(mip4.level_pixel_offset[..4], [0, 262144, 327680, 344064]);
+        assert_eq!(mip4.pixel_layer_size, 352256);
+        assert_eq!(mip4.flag_layer_size, 16384);
+        assert_eq!(mip4.level_flag_offset[..4], [0, 4096, 8192, 12288]);
+        assert_eq!(mip4.level_linear, [0u32; 15]);
+        assert_eq!(mip4.total_bo_bytes, 368640);
+        // Tiny chain crosses the <16px linear-fallback threshold at level 3 (width 8).
+        let tiny = gen8(64, 64, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
+        assert_eq!(tiny.level_linear[..4], [0, 0, 0, 1]);
+        assert_eq!(tiny.level_pixel_offset[3], 28672);
+        assert_eq!(tiny.level_pixel_size[3], 2048);
+        assert_eq!(tiny.level_flag_pitch[3], 0);
+        assert_eq!(tiny.pixel_layer_size, 32768);
+        assert_eq!(tiny.flag_layer_size, 12288);
+        // Mesa fd6_layout_test.c a660 testcase: RGBA8 1024x1, 11 levels.
+        let mesa = gen8(1024, 1, PixelFormat::Rgba8Unorm as u16, 1, 11, 1).unwrap();
+        assert_eq!(mesa.level_pixel_offset[..11], [0, 65536, 98304, 114688, 122880, 126976, 131072, 135168, 135424, 135680, 135936]);
+        assert_eq!(mesa.level_pitch[..11], [4096, 2048, 1024, 512, 256, 256, 256, 256, 256, 256, 256]);
+        assert_eq!(mesa.level_flag_offset[..7], [0, 4096, 8192, 12288, 16384, 20480, 24576]);
+        assert_eq!(mesa.level_linear[6], 0);
+        assert_eq!(mesa.level_linear[7], 1);
+        assert!(gen8(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 16, 1).is_none());
+        assert!(gen8(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_none());
         let u256_m1 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
         let u256_m4 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
         assert!(u256_m4.total_bo_bytes > u256_m1.total_bo_bytes);
         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 2, 4, 1).is_none());
         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_some());
         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 2, 1).is_none());
+        // Adreno 7xx keeps every level tiled: the 8 texel wide level has the pixel and flag size of a whole block row.
+        let tiled = compute_ubwc4_layout(64, 64, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
+        assert_eq!(tiled.level_linear, [0u32; 15]);
+        assert_eq!(tiled.level_pixel_offset[..4], tiny.level_pixel_offset[..4]);
+        assert_eq!((tiled.pixel_layer_size, tiled.flag_layer_size), (32768, 16384));
+        // One level: the same numbers on both.
+        assert_eq!(gen8(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1), Some(u256_m1));
+        assert_eq!(gen8(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1), Some(u256_m4));
+
+        // NM_A840_MSAA8: Mesa fd6_layout.c blocksize table at cpp 32 / <=2cpp@8.
+        let x8 = gen8(256, 256, PixelFormat::Bgra8Unorm as u16, 8, 1, 1).unwrap();
+        assert_eq!(x8.cpp, 32);
+        assert_eq!((x8.block_width, x8.block_height), (4, 2));
+        assert_eq!(x8.pixel_pitch, 8192);
+        let x8r = gen8(256, 256, PixelFormat::Rg8Unorm as u16, 8, 1, 1).unwrap();
+        assert_eq!((x8r.block_width, x8r.block_height), (4, 2));
+        assert!(gen8(256, 256, PixelFormat::Rgba16Float as u16, 8, 1, 1).is_none());
+        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 8, 1, 1).is_none());
 
         // 2. GMEM + UBWC 4.0 combined pass + LINEAR <-> UBWC_4 transitions + strict Contract-7 negatives
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
@@ -2710,6 +2931,43 @@ mod tests {
             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
         ));
 
+        // Both generations generate mips of a UBWC texture, each in its own level layout.
+        for (i, chip) in [ADRENO740_CHIP_ID, native_metal_schema::ADRENO840_CHIP_ID].into_iter().enumerate() {
+            let l = compute_ubwc_layout_for_chip(chip, 128, 128, PixelFormat::Bgra8Unorm as u16, 1, 3, 1).unwrap();
+            let tex = |reg: &mut ResourceRegistry, id: u64, va: u64, size: u64| {
+                reg.register_resource(
+                    mk_tex(
+                        id,
+                        va,
+                        size,
+                        128,
+                        128,
+                        l.pixel_pitch,
+                        PixelFormat::Bgra8Unorm,
+                        ImageLayout::Ubwc4,
+                        visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let va = ADRENO740_VA_START + 0x5021_0000 + 0x10_0000 * i as u64;
+            let whole = tex(&mut reg, 922 + 2 * i as u64, va, l.total_bo_bytes);
+            let short = tex(&mut reg, 923 + 2 * i as u64, va + 0x8_0000, l.total_bo_bytes - 4096);
+            let mut plan = CommandPlan::new(9021, BackendKind::XnuAdreno, 0, flags_all);
+            plan.set_chip_id(chip);
+            plan.blit_generate_mipmaps(whole, 3, 1).unwrap();
+            assert!(plan.freeze_to_batch(&reg, &mut cache, 1).unwrap().command_count >= 1);
+            let mut plan = CommandPlan::new(9022, BackendKind::XnuAdreno, 0, flags_all);
+            plan.set_chip_id(chip);
+            plan.blit_generate_mipmaps(short, 3, 1).unwrap();
+            assert!(matches!(
+                plan.freeze_to_batch(&reg, &mut cache, 1),
+                Err(PlanError::Emit(EmitStatus::BoundsOverflow))
+            ));
+        }
+
         // Negative 2: Misaligned indirect offsets rejected immediately!
         let mut p_bad_ind = CommandPlan::new(903, BackendKind::XnuAdreno, 0, flags_all);
         assert!(p_bad_ind
@@ -3858,6 +4116,48 @@ mod tests {
         assert!(validate_command_batch(&frozen_b.batch_bytes, as_gen).is_ok());
     }
 
+    /// Numbers of Mesa's fd6_layout.c for the same images (chip 0x44050a31, 6 CCUs); the C++ mirror is checked against
+    /// the same table in a8xx_perf_rules_test (mode dsmips).
+    #[test]
+    fn ds_mip_layout_matches_mesa_numbers() {
+        let l = |w, h, f: PixelFormat, m| crate::layout::compute_ds_mip_layout(w, h, f as u16, m);
+        let a = l(16, 16, PixelFormat::Depth32FloatStencil8, 4).unwrap();
+        assert_eq!(a.layer_size, 32768);
+        assert_eq!(a.level_offset[0][..4], [0, 4096, 8192, 12288]);
+        assert_eq!(a.level_pitch[0][..4], [256; 4]);
+        assert_eq!(a.level_offset[1][..4], [16384, 20480, 24576, 28672]);
+        assert_eq!(a.level_pitch[1][..4], [128; 4]);
+        let b = l(257, 257, PixelFormat::Depth32FloatStencil8, 4).unwrap();
+        assert_eq!(b.layer_size, 643072);
+        assert_eq!(b.level_offset[0][..4], [0, 348160, 446464, 479232]);
+        assert_eq!(b.level_pitch[0][..4], [1280, 768, 512, 256]);
+        assert_eq!(b.level_offset[1][..4], [487424, 598016, 630784, 638976]);
+        assert_eq!(b.level_pitch[1][..4], [384, 256, 128, 128]);
+        // One level is the surface without levels, for every format; the planes of D32F_S8 are the ones of D32F and S8.
+        for f in [
+            PixelFormat::Depth16Unorm,
+            PixelFormat::Depth32Float,
+            PixelFormat::Stencil8,
+            PixelFormat::Depth32FloatStencil8,
+        ] {
+            let one = l(1696, 1000, f, 1).unwrap();
+            let t = crate::layout::compute_tiled63_layout(1696, 1000, f as u16, 1, 1).unwrap();
+            assert_eq!((one.layer_size, one.level_pitch[0][0]), (t.layer_size, t.pixel_pitch));
+        }
+        let d = l(257, 257, PixelFormat::Depth32Float, 4).unwrap();
+        assert_eq!(d.level_offset[0], b.level_offset[0]);
+        assert_eq!(d.layer_size, b.level_offset[1][0]);
+        assert_eq!(d.level_size[1], [0; 15]);
+        // Refused: more levels than the size has, none, other formats, too large.
+        assert!(l(16, 16, PixelFormat::Depth32FloatStencil8, 5).is_some());
+        assert!(l(16, 16, PixelFormat::Depth32FloatStencil8, 6).is_none());
+        assert!(l(16, 16, PixelFormat::Depth32Float, 0).is_none());
+        assert!(l(16, 16, PixelFormat::Depth24Stencil8, 2).is_none());
+        assert!(l(16, 16, PixelFormat::Rgba8Unorm, 2).is_none());
+        assert!(l(16385, 16, PixelFormat::Depth32Float, 2).is_none());
+        assert!(l(16384, 16384, PixelFormat::Depth32FloatStencil8, 15).is_some());
+    }
+
     #[test]
     fn stage_b_run8_stencil8_and_persistent_d32s8_plan_and_gmem_fusion() {
         use native_metal_schema::{attachment_flags, LoadAction, RenderMode, StoreAction};
@@ -4369,7 +4669,7 @@ mod tests {
                 buffer: data_arena,
                 offset: 64,
                 stride: 16,
-                per_instance: false,
+                instance_step_rate: 0,
             }],
             vec![128],
             vec![VertexAttributeSpec {
@@ -4475,7 +4775,7 @@ mod tests {
                     buffer: data_arena,
                     offset: 64,
                     stride: 16,
-                    per_instance: false,
+                    instance_step_rate: 0,
                 }],
                 vec![0],
                 vec![VertexAttributeSpec {
@@ -4498,7 +4798,7 @@ mod tests {
                     buffer: data_arena,
                     offset: 64,
                     stride: 16,
-                    per_instance: false,
+                    instance_step_rate: 0,
                 }],
                 vec![256 * 1024],
                 vec![VertexAttributeSpec {
@@ -5389,7 +5689,7 @@ mod tests {
         };
         plan.begin_render_pass_with_desc(rp, true).unwrap();
         plan.set_vertex_buffers(
-            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
+            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, instance_step_rate: 0 }],
             vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: native_metal_schema::VertexFormat::Float4, dst_regid: 0 }],
         ).unwrap();
         plan.set_shader_ubo(0, 0, ubo, 0, 256).unwrap();
@@ -6183,7 +6483,7 @@ mod tests {
                     buffer: vbo,
                     offset: 0,
                     stride: 16,
-                    per_instance: false,
+                    instance_step_rate: 0,
                 }],
                 vec![VertexAttributeSpec {
                     buffer_index: 0,

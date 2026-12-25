@@ -16,7 +16,7 @@ use crate::abi::{
     NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
-    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply,
+    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiMetadata, NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply,
     NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitAccessLegacy,
     NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
     NativeAdrenoAbiSurfaceGenQuery,
@@ -79,6 +79,44 @@ pub trait XnuAdrenoTransport: Send {
 
     /// Unmaps a previously mapped shared status page.
     fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
+
+    /// A handle that sends SUBMIT-family records without `&mut self`, so the caller can
+    /// release its device lock for the call. `None` (default): submissions stay locked.
+    fn submit_tunnel(&self) -> Option<SubmitTunnel> {
+        None
+    }
+}
+
+/// How an unlocked submission reaches the kernel.
+#[derive(Debug, Clone, Copy)]
+pub enum SubmitTunnel {
+    /// `IOConnectCallStructMethod` on the tunnel selector (`iokit::call_tunnel_raw`); the kernel
+    /// serialises the connection with its own per-connection lock.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    IoKit { connect: u32, selector: u32 },
+    /// Host mock: the records are sent to the mock when the caller holds the device lock again
+    /// (`finish` step), so the mock's checks (every IB and manifest BO still allocated) see the
+    /// state after the unlocked window.
+    Deferred,
+}
+
+impl SubmitTunnel {
+    /// True when `call` reaches the kernel now; false when the records must be sent under the lock.
+    pub const fn is_direct(&self) -> bool {
+        !matches!(self, SubmitTunnel::Deferred)
+    }
+
+    /// Sends one record (`IoKit` only; `Deferred` never calls this).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(unused_variables))]
+    pub fn call(&self, abi_method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
+        match *self {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            SubmitTunnel::IoKit { connect, selector } => {
+                iokit::call_tunnel_raw(connect, selector, abi_method, input, output)
+            }
+            SubmitTunnel::Deferred => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
+        }
+    }
 }
 
 // ============================================================================
@@ -206,8 +244,6 @@ pub mod iokit {
         Ok(out_len)
     }
 
-    /// Unmaps a previously mapped BO CPU view directly on a `Tunnel`-mode IOKit connection
-    /// without holding `DeviceInner`'s mutex (paired with unlocked `BO_CPU_UNMAP` / `BO_FREE`).
     /// Maps a BO CPU view (`IOConnectMapMemory64`) directly on a `Tunnel`-mode IOKit connection
     /// without requiring mutable access to the owning transport or holding `DeviceInner`.
     pub fn map_cpu_view_raw(
@@ -235,6 +271,8 @@ pub mod iokit {
         Ok((addr as *mut u8, size as usize))
     }
 
+    /// Unmaps a previously mapped BO CPU view directly on a `Tunnel`-mode IOKit connection
+    /// without holding `DeviceInner`'s mutex (paired with unlocked `BO_CPU_UNMAP` / `BO_FREE`).
     pub fn unmap_cpu_view_raw(
         connect: IoConnect,
         token: u32,
@@ -568,6 +606,12 @@ pub mod iokit {
             }
         }
 
+        /// Tunnel mode only (the 0xC0DE mailbox page is single-request state).
+        fn submit_tunnel(&self) -> Option<super::SubmitTunnel> {
+            self.wait_fence_handle()
+                .map(|(connect, selector)| super::SubmitTunnel::IoKit { connect, selector })
+        }
+
         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
             let mut addr: MachVmAddress = 0;
             let mut size: MachVmSize = 0;
@@ -691,6 +735,7 @@ pub struct MockXnuTransport {
     /// `BO_MAP` with `kIOReturnBadArgument` (`-536_870_206`) if another live imported BO covers
     /// overlapping host addresses with different `permissions & WRITE` (RO coherent vs RW non-coherent).
     pub enforce_import_alias_class: bool,
+    pub last_metadata: Option<NativeAdrenoAbiMetadata>,
     pub last_mapped_permissions: Option<u32>,
     pub last_mapped_writeback: Option<u32>,
     pub last_mapped_shareability: Option<u32>,
@@ -719,6 +764,8 @@ pub struct MockXnuTransport {
     pub manifest_flex_submit_calls: u64,
     /// Bytes of the last accepted Method 21 record.
     pub last_flex_wire_bytes: usize,
+    /// `reserved` word of the last accepted Submit (method 5 plain or scoped, 19, 21).
+    pub last_submit_reserved: u32,
     /// Refuse Method 21 with `kIOReturnUnsupported` although `params_flags` advertises it.
     pub reject_manifest_flex: bool,
     pub last_manifest_flags: u32,
@@ -726,6 +773,18 @@ pub struct MockXnuTransport {
     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
     pub status_page_box: Box<NativeAdrenoSharedStatus>,
     pub auto_retire_status_page: bool,
+    /// GetDeviceInfo answer; None = the A740 reference answer.
+    pub device_info_override: Option<NativeAdrenoAbiDeviceInfo>,
+    /// Offer `SubmitTunnel::Deferred` (unlocked submissions in host tests).
+    pub offer_submit_tunnel: bool,
+    /// Answer method 22 (the display hold) like a kernel with `iceagx_dhold=1`; off = `kIOReturnUnsupported`.
+    pub display_hold_offered: bool,
+    /// Open tickets (ticket -> the last fence at TAKE), the next ticket, and the sync fallbacks counted.
+    dh_open: BTreeMap<u64, u64>,
+    dh_next: u64,
+    dh_sync: u64,
+    /// Tickets open now.
+    pub display_hold_open: usize,
 }
 
 impl Default for MockXnuTransport {
@@ -749,6 +808,7 @@ impl Default for MockXnuTransport {
             fail_method: None,
             fail_map_cpu_view: false,
             enforce_import_alias_class: false,
+            last_metadata: None,
             last_mapped_permissions: None,
             last_mapped_writeback: None,
             last_mapped_shareability: None,
@@ -773,17 +833,46 @@ impl Default for MockXnuTransport {
             manifest_flex_attempts: 0,
             manifest_flex_submit_calls: 0,
             last_flex_wire_bytes: 0,
+            last_submit_reserved: 0,
             reject_manifest_flex: false,
             last_manifest_flags: 0,
             last_manifest_accesses: Vec::new(),
             last_submitted_buffers: Vec::new(),
             status_page_box: sp,
             auto_retire_status_page: true,
+            device_info_override: None,
+            offer_submit_tunnel: true,
+            display_hold_offered: false,
+            dh_open: BTreeMap::new(),
+            dh_next: 1,
+            dh_sync: 0,
+            display_hold_open: 0,
         }
     }
 }
 
 impl MockXnuTransport {
+    /// The answers of the kernel (AGXAccelerator): GetDeviceInfo = chip 0x44050a31,
+    /// GMEM 18 MiB, UBWC 6, ClientIova; Query flags HostImport | OwnedCoherent only (no status page,
+    /// no manifest submit, no Method 21).
+    #[must_use]
+    pub fn adreno840() -> Self {
+        Self {
+            params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+            device_info_override: Some(crate::chip::a840_device_info_stub()),
+            ..Self::default()
+        }
+    }
+
+    /// Host-mock device selection by name (`a840` = [`Self::adreno840`]); anything else = default.
+    #[must_use]
+    pub fn for_mock_device(name: Option<&str>) -> Self {
+        match name {
+            Some("a840") | Some("0x44050a31") => Self::adreno840(),
+            _ => Self::default(),
+        }
+    }
+
     pub fn live_bo_count(&self) -> usize {
         self.bos.len()
     }
@@ -818,6 +907,10 @@ impl MockXnuTransport {
 }
 
 impl XnuAdrenoTransport for MockXnuTransport {
+    fn submit_tunnel(&self) -> Option<SubmitTunnel> {
+        self.offer_submit_tunnel.then_some(SubmitTunnel::Deferred)
+    }
+
     fn call_tunnel(
         &mut self,
         abi_method: u32,
@@ -844,7 +937,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::GET_DEVICE_INFO => {
-                let info = NativeAdrenoAbiDeviceInfo {
+                let mut info = NativeAdrenoAbiDeviceInfo {
                     chip_id: ADRENO740_CHIP_ID,
                     gmem_bytes: ADRENO740_GMEM_BYTES,
                     gmem_base: ADRENO740_GMEM_BASE,
@@ -858,6 +951,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     flags: device_flags::CLIENT_IOVA | device_flags::CACHED_COHERENT,
                     reserved: 0,
                 };
+                if let Some(mut o) = self.device_info_override {
+                    if let Some(v) = self.va_size_override {
+                        o.va_size = v;
+                    }
+                    info = o;
+                }
                 let b = as_bytes(&info);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())
@@ -915,24 +1014,6 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 let b = as_bytes(&rep);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())
-            }
-            #[cfg(test)]
-            method::SET_METADATA => {
-                use crate::abi::{NativeAdrenoAbiMetadata, NATIVE_ADRENO_ABI_METADATA_BYTES};
-                if input.len() != size_of::<NativeAdrenoAbiMetadata>() {
-                    return Err(XnuAdrenoError::AbiMismatch("bad metadata size"));
-                }
-                let mut req = NativeAdrenoAbiMetadata {
-                    handle: 0, bytes: 0, reserved: 0, text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES],
-                };
-                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
-                if req.bytes != 4 || &req.text[..4] != b"DPUQ" {
-                    return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
-                }
-                if !self.bos.get(&req.handle).is_some_and(|b| b.imported_ptr.is_some()) {
-                    return Err(XnuAdrenoError::InvalidBoHandle);
-                }
-                Ok(0)
             }
             method::BO_MAP => {
                 let mut req = NativeAdrenoAbiBoMap::default();
@@ -1069,6 +1150,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     if input.len() == size_of::<NativeAdrenoAbiSubmit>() {
                         let mut req = NativeAdrenoAbiSubmit::default();
                         crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                        self.last_submit_reserved = req.reserved;
                         if req.buffer_count == 0
                             || req.buffer_count as usize > crate::abi::NATIVE_ADRENO_ABI_MAX_BUFFERS
                         {
@@ -1097,6 +1179,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     } else if input.len() == size_of::<crate::abi::NativeAdrenoAbiSubmitScoped>() {
                         let mut req = crate::abi::NativeAdrenoAbiSubmitScoped::default();
                         crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                        self.last_submit_reserved = req.reserved;
                         let scoped = (req.reserved & crate::abi::NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS) != 0;
                         let import_count = if scoped {
                             (req.reserved & crate::abi::NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK) as usize
@@ -1163,11 +1246,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
                 if req.base.buffer_count == 0
                     || req.base.buffer_count as usize > crate::abi::NATIVE_ADRENO_ABI_MAX_BUFFERS
-                    || req.base.reserved != 0
+                    || (req.base.reserved & !crate::abi::NATIVE_ADRENO_SUBMIT_WS_MARK) != 0
                     || (req.manifest_flags & !manifest_flags::KNOWN_MASK) != 0
                 {
                     return Err(XnuAdrenoError::InvalidArgument("invalid SUBMIT_MANIFEST header"));
                 }
+                self.last_submit_reserved = req.base.reserved;
                 let has_cpu_tags = (req.manifest_flags & manifest_flags::HAS_CPU_TAGS) != 0;
                 let max_entries = if has_cpu_tags {
                     NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
@@ -1289,7 +1373,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     || n_ib > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS
                     || n_acc > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES
                     || n_ib + n_acc > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES
-                    || hdr.reserved != 0
+                    || (hdr.reserved & !crate::abi::NATIVE_ADRENO_SUBMIT_WS_MARK) != 0
                     || (hdr.manifest_flags & !manifest_flags::KNOWN_MASK) != 0
                     || input.len() != hdr_len + 24 * (n_ib + n_acc)
                 {
@@ -1337,6 +1421,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 self.last_submitted_buffers = sub_bufs;
                 self.manifest_flex_submit_calls += 1;
                 self.last_flex_wire_bytes = input.len();
+                self.last_submit_reserved = hdr.reserved;
                 self.last_manifest_flags = hdr.manifest_flags;
                 self.last_manifest_accesses = parsed_accesses;
                 self.submitted_ib_count += n_ib;
@@ -1403,6 +1488,23 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())
             }
+            method::SET_METADATA => {
+                let mut req = NativeAdrenoAbiMetadata::default();
+                if input.len() != size_of::<NativeAdrenoAbiMetadata>() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad SET_METADATA size"));
+                }
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if req.reserved != 0 || req.bytes as usize > req.text.len() {
+                    return Err(XnuAdrenoError::InvalidArgument("invalid SET_METADATA"));
+                }
+                // The scanout marks are for imported surfaces only, a surface's name for any live buffer.
+                let scanout_mark = req.bytes == 4 && &req.text[..4] == b"DPUQ";
+                if !self.bos.get(&req.handle).is_some_and(|b| !scanout_mark || b.imported_ptr.is_some()) {
+                    return Err(XnuAdrenoError::InvalidBoHandle);
+                }
+                self.last_metadata = Some(req);
+                Ok(0)
+            }
             method::SET_PRIORITY => {
                 let fg = u32::from_le_bytes(input[0..4].try_into().unwrap());
                 let bg = u32::from_le_bytes(input[4..8].try_into().unwrap());
@@ -1411,6 +1513,63 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 }
                 self.last_priority = Some((fg, bg));
                 Ok(0)
+            }
+            method::DISPLAY_HOLD => {
+                // The kernel's contract (). Refusals use kIOReturn values.
+                const BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
+                const NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+                const NO_RESOURCES: i32 = 0xe000_02bd_u32 as i32;
+                if !self.display_hold_offered {
+                    return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
+                }
+                let refuse = |status: i32| XnuAdrenoError::IoKitError { method: abi_method, status };
+                if input.len() != 16 || output.len() < 8 {
+                    return Err(refuse(BAD_ARGUMENT));
+                }
+                let ticket = u64::from_le_bytes(input[0..8].try_into().unwrap());
+                let op = u32::from_le_bytes(input[8..12].try_into().unwrap());
+                let reserved = u32::from_le_bytes(input[12..16].try_into().unwrap());
+                if reserved != 0 || op > 3 {
+                    return Err(refuse(BAD_ARGUMENT));
+                }
+                let last_fence = self.next_fence - 1;
+                let value = match op {
+                    0 => {
+                        if ticket != 0 {
+                            return Err(refuse(BAD_ARGUMENT));
+                        }
+                        if self.dh_open.len() >= 16 {
+                            return Err(refuse(NO_RESOURCES));
+                        }
+                        let t = self.dh_next;
+                        self.dh_next += 1;
+                        self.dh_open.insert(t, last_fence);
+                        t
+                    }
+                    1 | 2 => {
+                        if ticket == 0 {
+                            return Err(refuse(BAD_ARGUMENT));
+                        }
+                        let Some(at_take) = self.dh_open.remove(&ticket) else {
+                            return Err(refuse(NOT_FOUND));
+                        };
+                        if op == 1 && last_fence > at_take {
+                            last_fence
+                        } else {
+                            0
+                        }
+                    }
+                    _ => {
+                        if ticket != 0 {
+                            return Err(refuse(BAD_ARGUMENT));
+                        }
+                        self.dh_sync += 1;
+                        self.dh_sync
+                    }
+                };
+                self.display_hold_open = self.dh_open.len();
+                output[..8].copy_from_slice(&value.to_le_bytes());
+                Ok(8)
             }
             x if x == NATIVE_ADRENO_HANDOFF_BASE + NGP_METHOD_MODE => {
                 let mode = NgpMode {

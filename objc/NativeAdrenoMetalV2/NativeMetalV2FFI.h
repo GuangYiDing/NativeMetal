@@ -34,6 +34,11 @@ typedef struct NmV2DeviceInfo {
     uint64_t va_size;
     uint64_t max_bo_bytes;
     uint64_t address_space_generation;
+    /* Append-only: kernel AGXAbiParams.flags (backend-xnu-adreno abi.rs params_flags).
+     * Bit 512 (NM_ABI_FLAG_KERNEL_FULL_EPILOGUE) = the kernel ring epilogue performs the
+     * UCHE CACHE_CLEAN + CCU invalidate at every submit end (FAST_SUBMIT_END trim). */
+    uint32_t abi_flags;
+    uint32_t reserved_abi_flags;
 } NmV2DeviceInfo;
 
 typedef struct NmV2ResourceInfo {
@@ -85,25 +90,107 @@ typedef struct NmV2TelemetrySnapshot {
     uint64_t gmem_fused_pass_count;
     uint32_t active_resources;
     uint32_t inflight_batches;
+    /* NMNATIVE (append-only): RO status-page fast-path hits from the backend. */
+    uint64_t status_page_poll_hits;
+    uint64_t status_page_wait_hits;
+    /* Empty-batch elision (append-only): empty CB commits that reused
+       last_submitted_fence without a SUBMIT ioctl. */
+    uint64_t elided_empty;
+    /* (append-only): log-only per-pass-class GPU time buckets
+       (n/sum_us/max_us of submit->retire observation time, cumulative). */
+    uint64_t gpu_class_sysmem_scissored_n;
+    uint64_t gpu_class_sysmem_scissored_sum_us;
+    uint64_t gpu_class_sysmem_scissored_max_us;
+    uint64_t gpu_class_sysmem_fb_fetch_n;
+    uint64_t gpu_class_sysmem_fb_fetch_sum_us;
+    uint64_t gpu_class_sysmem_fb_fetch_max_us;
+    uint64_t gpu_class_blur_vfx_n;
+    uint64_t gpu_class_blur_vfx_sum_us;
+    uint64_t gpu_class_blur_vfx_max_us;
+    uint64_t gpu_class_copy_blit_n;
+    uint64_t gpu_class_copy_blit_sum_us;
+    uint64_t gpu_class_copy_blit_max_us;
+    uint64_t gpu_class_clear_only_n;
+    uint64_t gpu_class_clear_only_sum_us;
+    uint64_t gpu_class_clear_only_max_us;
+    uint64_t gpu_class_other_n;
+    uint64_t gpu_class_other_sum_us;
+    uint64_t gpu_class_other_max_us;
 } NmV2TelemetrySnapshot;
 
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
 void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
+/* Kernel GPU timestamp. query_timestamp reads method 7
+ * (GetTimestamp: GMU always-on counter, raw ticks at the fixed 19.2 MHz XO rate) and
+ * returns NM_V2_ERR_BACKEND while the kernel reports NotReady (GPU/API down). The
+ * frequency is a hardware constant, so it never changes over a device's lifetime; the
+ * ObjC fallback (kernel unavailable) scales the CPU clock into the same tick units
+ * via nm_v2_cpu_ns_to_gpu_ticks, keeping the reported frequency consistent. GMU ticks
+ * and CP_ALWAYS_ON_COUNTER (WriteTimestamp) entries share the rate but not a known
+ * phase: never subtract across the two domains. */
+#define NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ 19200000ULL
+int32_t nm_v2_device_query_timestamp(NmV2Device *dev, uint64_t *out_ticks);
+uint64_t nm_v2_device_timestamp_frequency(NmV2Device *dev);
+uint64_t nm_v2_gpu_ticks_to_ns(uint64_t ticks);
+uint64_t nm_v2_cpu_ns_to_gpu_ticks(uint64_t cpu_ns);
+/* NM_A840_BORDER: the gen8 TPL1 border-colour table (NM_V2_ERR_UNSUPPORTED when
+ * there is none: not gen8 or NM_A840_BORDER=0). Entries are 128 bytes: slots 0..5 builtin. */
+int32_t nm_v2_device_border_table(NmV2Device *dev, NmV2ResourceInfo *out_res);
 int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
 int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
+/* Path counters (lock-free read). Writes up to cap values, returns the count or < 0:
+ * [0] nm-lockfree-prep on, [1] lock-free prepares, [2] snapshot-miss fallbacks,
+ * [3] pins dropped without a submit, [4] of those, not covering the prepared leases,
+ * [5] nm-unlocked-submit on, [6] submissions sent without the device lock, [7] of those, pinned
+ * at submit (nm-lockfree-prep off), [8] submissions kept locked (no submit tunnel). */
+int32_t nm_v2_device_get_w6_stats(NmV2Device *dev, uint64_t *out, uint32_t cap);
+/* (nm-commit-wait), process wide, set by the front end before it makes its device; only reported by
+ * nm_v2_get_t1_stats. A batch whose plan still has a render pass open is never committed (NM_V2_ERR_PLAN) and keeps its plan. */
+void nm_v2_set_commit_wait(uint32_t on);
+/* T1 path counters (lifetime, process wide): [0] nm_v2_set_commit_wait on, [1] commits refused with a render pass open. */
+int32_t nm_v2_get_t1_stats(uint64_t *out, uint32_t cap);
 int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
 int32_t nm_v2_resource_wait_idle(NmV2Device *, uint64_t, uint32_t, uint16_t, uint16_t, uint64_t);
 uint32_t nm_v2_batch_import_roots(NmV2Device *, const NmV2CommandBatch *, uint64_t *, uint32_t);
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+/* Mark this device's submissions as the compositor's (Submit reserved bit 30); sent only to a
+ * kernel that advertises NM_ABI_FLAG_WS_MARK (params flag 1024), otherwise accepted and ignored. on = 0 clears. */
+int32_t nm_v2_device_set_ws_mark(NmV2Device *dev, uint32_t on);
+/* Display hold: one call of the kernel's method 22 (op 0 take, 1 end, 2 abandon, 3 note sync). OK: *out_value is the
+ * reply (a take's ticket, an end's bound fence). Refused: NM_V2_ERR_BACKEND with *out_status = the kernel's IOReturn
+ * (0xe00002c7 kIOReturnUnsupported when the kernel offers no hold; 0 when the failure has none). */
+int32_t nm_v2_device_display_hold(NmV2Device *dev, uint32_t op, uint64_t ticket, uint64_t *out_value, int32_t *out_status);
 int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+/* Bytes of the idle IB BOs the back end holds for reuse (what nm_v2_device_purge_pools gives back). */
+int32_t nm_v2_device_pooled_ib_bytes(NmV2Device *dev, uint64_t *out_bytes);
 int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
 int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);
 uint32_t nm_v2_device_status_flags(NmV2Device *dev);
 int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
 int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
+
+/* The kernel's GPU status, asked outside a fence wait. A failed restart is reported once
+ * (NM_V2_ERR_FAULT, NM_V2_DEVICE_STATE_LOST) after the reset the fence wait runs; a restart that worked only moves
+ * `suspends`. The nm_v2_host_mock_* functions exist in host-mock builds of the FFI only. */
+enum {
+    NM_V2_DEVICE_STATE_OK        = 0,
+    NM_V2_DEVICE_STATE_LOST      = 1,
+    NM_V2_DEVICE_STATE_NO_ANSWER = 2,
+};
+typedef struct NmV2DeviceStatus {
+    uint64_t faults;
+    uint64_t suspends;
+    uint64_t address_space_generation;
+    uint32_t inflight_batches;
+    uint32_t state;
+} NmV2DeviceStatus;
+int32_t nm_v2_device_poll_status(NmV2Device *dev, NmV2DeviceStatus *out_status);
+int32_t nm_v2_host_mock_set_status(NmV2Device *dev, uint64_t faults, uint64_t suspends);
+/* While `hold` is set, submitted work does not finish and nm_v2_wait_fence does not return (up to its timeout). */
+void nm_v2_host_mock_hold_fences(int32_t hold);
 
 int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
@@ -140,6 +227,12 @@ int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev,
                                                uint16_t pixel_format, uint32_t width,
                                                uint32_t height, uint32_t stride_bytes,
                                                NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_create_ds_mip_view(NmV2Device *dev,
+                                          uint64_t parent_id, uint32_t parent_gen,
+                                          uint16_t parent_kind, uint16_t parent_flags,
+                                          uint16_t view_kind, uint32_t mip_levels,
+                                          uint32_t first_level, uint32_t level_count,
+                                          uint32_t plane, NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_alloc_in_heap(NmV2Device *dev,
                                      uint64_t heap_id, uint32_t heap_gen,
                                      uint16_t heap_kind, uint16_t heap_flags,
@@ -164,6 +257,10 @@ int32_t nm_v2_resource_destroy(NmV2Device *dev, uint64_t token_id, uint32_t toke
 int32_t nm_v2_resource_destroy_ex(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
                                   uint16_t token_kind, uint16_t token_flags,
                                   uint32_t *out_status);
+/* Tells the kernel which IOSurface an imported buffer is; the buffer must start at the first page of the surface. */
+int32_t nm_v2_resource_name_iosurface(NmV2Device *dev, uint64_t token_id,
+                                      uint32_t token_generation, uint16_t token_kind,
+                                      uint16_t token_flags, uint32_t surface_id);
 int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address,
                                    uint64_t comp_id, uint32_t comp_gen,
                                    uint16_t comp_kind, uint16_t comp_flags,
@@ -401,14 +498,14 @@ typedef struct NmV2VertexBindingDesc {
     uint16_t token_flags;
     uint64_t offset;
     uint32_t stride;
-    uint32_t per_instance;
+    uint32_t instance_step_rate; /* instances per element; 0: one element per vertex */
 } NmV2VertexBindingDesc;
 
 typedef struct NmV2VertexAttrDesc {
     uint32_t buffer_index;
     uint32_t offset;
     uint32_t vertex_format;
-    uint32_t dst_regid;
+    uint32_t dst_regid; /* as in NmVertexAttributeDesc */
 } NmV2VertexAttrDesc;
 
 typedef struct NmV2ViewportScissorEntry {
@@ -438,6 +535,11 @@ int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t col
                                            const NmV2RenderAttachmentDesc *resolve_desc);
 int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action);
 int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+/* Bytes from one layer to the next of the color targets of the open layered pass and of their resolve targets (linear
+ * targets; 0: rows * row bytes). */
+int32_t nm_v2_batch_set_render_layer_strides(NmV2CommandBatch *batch, const uint32_t color_8[8], const uint32_t resolve_8[8]);
+/* Sample positions of the open pass: one byte per sample from the low end up, in 1/16 pixel, x in bits 0..3, y in 4..7. */
+int32_t nm_v2_batch_set_render_sample_positions(NmV2CommandBatch *batch, uint64_t packed);
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
 int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
 int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
@@ -636,6 +738,7 @@ int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint1
 int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
                                          uint32_t mip_levels, uint32_t array_layers,
                                          NmV2LinearMipLayout *out_layout);
+/* is_write: 0 read, 1 read and write, 2 read and perhaps written: right for the CPU's caches, but nobody waits for it. */
 int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
 int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent);
@@ -682,9 +785,15 @@ int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_
 int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                  uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                  uint64_t value);
+/* The next commit of `batch` writes the GPU's always-on counter (u64, 19.2 MHz) at `va` when the work before it is done and at
+ * `va` + 8 when its own is. `va` is 8-byte aligned, mapped and outlives the commit. Gen8 only; elsewhere nothing is written. */
+int32_t nm_v2_batch_set_times_va(NmV2CommandBatch *batch, uint64_t va);
 /* Write the GPU CP_ALWAYS_ON_COUNTER (64-bit, 19.2 MHz) to dst + dst_offset (8-byte aligned). */
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                     uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
+/* One gen8 perf-counter sample (88-byte entry) into dst + dst_offset. */
+int32_t nm_v2_batch_sample_perf_counters(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                         uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                uint64_t value, uint32_t gpu_poll);
@@ -741,7 +850,7 @@ typedef struct NmV2RenderPipelineExt2 {
     uint32_t clip_dist_47_loc;
     uint32_t ext2_flags;
     uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t masked_samples;   // bit n: the pipeline never writes sample n
 } NmV2RenderPipelineExt2;
 
 typedef struct NmV2VisibilityPassDesc {
@@ -772,6 +881,14 @@ int32_t nm_v2_batch_begin_render_pass_mrt_full(
     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
     const NmV2RenderAttachmentDesc *separate_stencil,
+    uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+/* mrt_full plus depth/stencil MSAA resolve targets (nullable). */
+int32_t nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
+    NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+    const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+    const NmV2RenderAttachmentDesc *separate_stencil,
+    const NmV2RenderAttachmentDesc *ds_resolve,
+    const NmV2RenderAttachmentDesc *stencil_resolve,
     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
 int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
@@ -805,6 +922,14 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
                                         uint32_t width, uint32_t height,
                                         uint16_t pixel_format, uint32_t sample_count,
                                         uint32_t stride_bytes);
+
+/* mip-aware UBWC flag-plane re-init for mipmapped UBWC surfaces. */
+int32_t nm_v2_resource_reset_ubwc_flags_mip(NmV2Device *dev,
+                                            uint64_t token_id, uint32_t token_gen,
+                                            uint16_t token_kind, uint16_t token_flags,
+                                            uint32_t width, uint32_t height,
+                                            uint16_t pixel_format, uint32_t sample_count,
+                                            uint32_t stride_bytes, uint32_t mip_levels);
 
 /* nm04a: Single-lock batched draw-state + draw FFI call. */
 #define NM_V2_DRAW_BUNDLE_BIND_PIPELINE    (1u << 0)
@@ -1164,6 +1289,8 @@ int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache
 /* Phase 3 Layer 8A: Depth Bias / Depth Clip Mode + Buffer <-> Texture Blit Copies. */
 int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags);
+/* NM_BUFFER_TEXTURE_COPY_*_ASPECT for the next copy between a buffer and a Depth24Stencil8 texture, which takes them. */
+int32_t nm_v2_batch_set_next_copy_flags(NmV2CommandBatch *batch, uint32_t flags);
 int32_t nm_v2_batch_blit_copy_buffer_to_texture(NmV2CommandBatch *batch,
                                                 uint64_t src_id, uint32_t src_gen,
                                                 uint16_t src_kind, uint16_t src_flags,

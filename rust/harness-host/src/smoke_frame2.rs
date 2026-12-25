@@ -222,7 +222,11 @@ struct NmA740TextureDescParams {
     tex_type: u32,
     chroma_midpoint_x: u32,
     chroma_midpoint_y: u32,
+    ubwc_flag_va: u64,
+    ubwc_flag_pitch: u32,
+    ubwc_flag_array_pitch: u32,
 }
+const _: [(); 80] = [(); std::mem::size_of::<NmA740TextureDescParams>()];
 
 #[repr(C)]
 struct NmA740SamplerDescParams {
@@ -241,7 +245,12 @@ struct NmA740SamplerDescParams {
     lod_min_clamp: f32,
     lod_max_clamp: f32,
     lod_bias: f32,
+    border_custom: u32,
+    border_index: u32,
+    border_rgba: [f32; 4],
+    reduction_mode: u32,
 }
+const _: [(); 88] = [(); std::mem::size_of::<NmA740SamplerDescParams>()];
 
 unsafe extern "C" {
     fn nm_a740_pack_buffer_descriptor(gpu_va: u64, size_bytes: u64, out_dwords: *mut u32) -> i32;
@@ -562,6 +571,9 @@ fn pack_f2_bindless_table(
         tex_type: 1, // NM_A740_TEX_2D
         chroma_midpoint_x: 0,
         chroma_midpoint_y: 0,
+        ubwc_flag_va: 0,
+        ubwc_flag_pitch: 0,
+        ubwc_flag_array_pitch: 0,
     };
     let mut tex_dw = [0u32; 16];
     let rc = unsafe { nm_a740_pack_texture_descriptor(&tex_params, tex_dw.as_mut_ptr()) };
@@ -587,6 +599,10 @@ fn pack_f2_bindless_table(
         lod_min_clamp: 0.0,
         lod_max_clamp: 0.0,
         lod_bias: 0.0,
+        border_custom: 0,
+        border_index: 0,
+        border_rgba: [0.0; 4],
+        reduction_mode: 0,
     };
     let mut samp_dw = [0u32; 16];
     let rc = unsafe { nm_a740_pack_sampler_descriptor(&samp_params, samp_dw.as_mut_ptr()) };
@@ -1321,7 +1337,7 @@ pub fn build_frame2_batch(
             buffer: bos.vtx_tok,
             offset: vtx_offset,
             stride: 40,
-            per_instance: false,
+            instance_step_rate: 0,
         }],
         vec![
             VertexAttributeSpec {
@@ -1469,7 +1485,7 @@ pub fn build_frame2_batch(
                 buffer: bos.vtx_tok,
                 offset: 17 * 40,
                 stride: 40,
-                per_instance: false,
+                instance_step_rate: 0,
             }],
             vec![
                 VertexAttributeSpec {

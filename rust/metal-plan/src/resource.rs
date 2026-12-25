@@ -722,6 +722,8 @@ pub struct ResourceRegistry {
     owned_resident_bytes: u64,
     pending_ubwc_flag_inits: crate::FxHashSet<u64>,
     heap_subresources: FxHashMap<u64, Vec<u64>>,
+    /// The device's chip, for the UBWC layout rules of its generation (0 = the A7XX rules).
+    chip_id: u32,
 }
 
 impl ResourceRegistry {
@@ -740,7 +742,13 @@ impl ResourceRegistry {
             owned_resident_bytes: 0,
             pending_ubwc_flag_inits: crate::FxHashSet::default(),
             heap_subresources: FxHashMap::default(),
+            chip_id: 0,
         }
+    }
+
+    /// Names the chip whose UBWC layouts the registered images have.
+    pub fn set_chip_id(&mut self, chip_id: u32) {
+        self.chip_id = chip_id;
     }
 
     #[inline]
@@ -976,6 +984,30 @@ impl ResourceRegistry {
         !self.pending_ubwc_flag_inits.is_empty()
     }
 
+    /// Flag bytes of an Adreno 8xx image with more than one level or sample, `None` for every other image. Such images
+    /// come from heaps there, and their flag plane is larger than the one of a single level.
+    fn gen8_multi_flag_bytes(&self, res: &ManagedResource) -> Option<u64> {
+        if !native_metal_schema::is_gen8_adreno_chip(self.chip_id) {
+            return None;
+        }
+        let desc = &res.descriptor;
+        let size = if res.logical_size_bytes > 0 && res.logical_size_bytes <= desc.gpu_addr.size_bytes {
+            res.logical_size_bytes
+        } else {
+            desc.gpu_addr.size_bytes
+        };
+        let (samples, mips, u) = crate::layout::find_ubwc_layout_for_chip(
+            self.chip_id,
+            desc.width,
+            desc.height,
+            desc.pixel_format,
+            desc.stride_bytes,
+            size,
+        )?;
+        ((samples > 1 || mips > 1) && u.total_bo_bytes == size && desc.gpu_addr.va != 0)
+            .then_some(u.flag_total_bytes)
+    }
+
     pub fn ubwc_flag_init_target(&self, token_id: u64) -> Option<UbwcFlagInitTarget> {
         if self.pending_ubwc_flag_inits.is_empty() {
             return None;
@@ -1004,16 +1036,17 @@ impl ResourceRegistry {
                 return None;
             }
             (meta.flag_va, fb, false)
+        } else if let Some(flag_bytes) = self.gen8_multi_flag_bytes(res) {
+            // A clear writes one level and one sample layout only: fill the flag slices of all levels.
+            (desc.gpu_addr.va, flag_bytes, false)
         } else {
             let mut matched: Option<(u32, crate::layout::Ubwc4Layout)> = None;
             for s in [1u32, 2u32, 4u32] {
-                if let Some(u) = crate::layout::compute_ubwc4_layout(
+                if let Some(u) = crate::layout::compute_ubwc_single_level(
                     desc.width,
                     desc.height,
                     desc.pixel_format,
                     s,
-                    1,
-                    1,
                 ) {
                     if desc.stride_bytes == u.pixel_pitch {
                         matched = Some((s, u));
@@ -1208,17 +1241,7 @@ impl ResourceRegistry {
             if (vis.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
                 return Err(ResourceError::RangeOutOfBounds);
             }
-            let Some(ubwc) = crate::layout::compute_ubwc4_layout(
-                width,
-                height,
-                pixel_format,
-                1,
-                1,
-                1,
-            ) else {
-                return Err(ResourceError::RangeOutOfBounds);
-            };
-            if ubwc.pixel_pitch != stride_bytes || size_bytes < ubwc.total_bo_bytes {
+            if !crate::layout::heap_ubwc_fits(self.chip_id, width, height, pixel_format, stride_bytes, size_bytes) {
                 return Err(ResourceError::RangeOutOfBounds);
             }
             vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
@@ -1301,6 +1324,10 @@ impl ResourceRegistry {
         self.resources
             .get(&token.id)
             .filter(|r| r.descriptor.token == token)
+    }
+
+    pub fn get_any_by_id(&self, token_id: u64) -> Option<&ManagedResource> {
+        self.resources.get(&token_id)
     }
 
     fn fence_domain_key(f: &NmFenceToken) -> u64 {
@@ -1515,6 +1542,8 @@ impl ResourceRegistry {
                         ro_write_err = true;
                     } else if let Some(next_leases) = res.active_leases.checked_add(1) {
                         res.active_leases = next_leases;
+                        // The CPU's cache is kept as for a write also where the GPU only may write.
+                        let writes = crate::sync::ACCESS_WRITE | crate::sync::ACCESS_MAY_WRITE;
                         let desc = res.descriptor;
                         let idx = resources.len() as u32;
                         resources.push(desc);
@@ -1536,7 +1565,7 @@ impl ResourceRegistry {
                                 m.explicit_ubwc.insert(token.id, ubwc);
                             }
                             if res.parent_token.is_some()
-                                && (access & crate::sync::ACCESS_WRITE) != 0
+                                && (access & writes) != 0
                                 && res.root_token != token
                             {
                                 m.written_view_roots.push((token.id, res.root_token));
@@ -1549,7 +1578,7 @@ impl ResourceRegistry {
                             != 0
                             || desc.visibility.coherency_mode
                                 == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
-                        if needs_clean || (access & crate::sync::ACCESS_WRITE) != 0 {
+                        if needs_clean || (access & writes) != 0 {
                             pending_cache_prep.push((desc, access));
                         }
                         if let Some(parent) = res.parent_token {

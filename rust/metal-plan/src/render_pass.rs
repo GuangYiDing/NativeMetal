@@ -333,7 +333,8 @@ pub struct VertexBufferBindingSpec {
     pub buffer: NmResourceToken,
     pub offset: u64,
     pub stride: u32,
-    pub per_instance: bool,
+    /// Instances per element; 0 for one element per vertex.
+    pub instance_step_rate: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,6 +342,7 @@ pub struct VertexAttributeSpec {
     pub buffer_index: u32,
     pub offset: u32,
     pub format: VertexFormat,
+    /// Register (bits 0..8), component mask (8..12), floating-point input (12).
     pub dst_regid: u32,
 }
 

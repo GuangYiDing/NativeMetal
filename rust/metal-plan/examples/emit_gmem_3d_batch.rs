@@ -100,6 +100,12 @@ fn main() {
         0,
         batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
     );
+    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
+    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    {
+        plan.set_chip_id(c);
+    }
 
     let pso = RenderPipelineState {
         vs_shader: vs,
@@ -179,7 +185,7 @@ fn main() {
     )
     .unwrap();
     plan.set_vertex_buffers(
-        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
+        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, instance_step_rate: 0 }],
         vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float4, dst_regid: 0 }],
     )
     .unwrap();

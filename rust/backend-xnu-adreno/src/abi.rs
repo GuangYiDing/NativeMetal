@@ -16,6 +16,11 @@ pub const NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES: usize = 168;
 pub const NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES: usize = 4080;
 pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS: u32 = 0x8000_0000;
 pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK: u32 = 0x0000_FFFF;
+/// WindowServer-submission mark. Bit 30 of the Submit record's `reserved` word (method 5 plain and
+/// scoped, method 19 base, method 21 header). Bit 31 is the scoped-import flag, bits 15:0 the scoped import count, bits
+/// 29:16 stay zero. Sent only when the kernel advertises `params_flags::NM_ABI_FLAG_WS_MARK`, so a kernel that does
+/// not know the bit never sees it.
+pub const NATIVE_ADRENO_SUBMIT_WS_MARK: u32 = 0x4000_0000;
 pub const NATIVE_ADRENO_ABI_METADATA_BYTES: usize = 64;
 pub const NATIVE_ADRENO_NOTE_WORDS: usize = 30;
 
@@ -47,6 +52,20 @@ pub mod method {
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+    /// The display hold (kernel boot word `iceagx_dhold=1`; Unsupported without it).
+    pub const DISPLAY_HOLD: u32 = 22;
+}
+
+/// `method::DISPLAY_HOLD` operations (the kernel's contract).
+pub mod display_hold {
+    /// ticket in = 0, value out = the new ticket (non-zero, increasing)
+    pub const TAKE: u32 = 0;
+    /// ticket in = an open ticket, value out = the fence it was bound to (this connection's last submission since TAKE; 0 = none)
+    pub const END: u32 = 1;
+    /// ticket in = an open ticket, value out = 0 (released, no fence)
+    pub const ABANDON: u32 = 2;
+    /// ticket in = 0, value out = the count of sync fallbacks so far (counter only)
+    pub const NOTE_SYNC: u32 = 3;
 }
 
 pub mod params_flags {
@@ -65,8 +84,24 @@ pub mod params_flags {
     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
+    /// Kernel ring epilogue performs the UCHE `CACHE_CLEAN` and the CCU invalidates at every
+    /// submit end (the full form, `submit_ex`; the plain form has no such
+    /// epilogue), so the PM4 emitter may trim its final-segment close to the dirty CCU/blit
+    /// cleans plus the CP_MEM_WRITE / CP_REG_TO_MEM / LRZ drains (FAST_SUBMIT_END, adapted
+    /// from upstream 8a563a8 (A7xx) to A840). Bit 9 (512) is the first free bit after
+    /// `IMPORT_UNCACHED_PROBE`; a kernel that does not set it keeps NM's full final close.
+    pub const NM_ABI_FLAG_KERNEL_FULL_EPILOGUE: u32 = 512;
+    /// The kernel accepts `NATIVE_ADRENO_SUBMIT_WS_MARK` in a Submit's `reserved` word and logs the
+    /// GPU clock at each marked submit (kernel word `icegpu_wsmark`, built in on). Bit 10 (1024) is the first free bit
+    /// after `NM_ABI_FLAG_KERNEL_FULL_EPILOGUE` (512); 4 (`MEMORY_PRESSURE`) is the only other gap and is the kernel's.
+    /// A kernel without the word never sets it, so NM never sends the mark to a kernel that would refuse it.
+    pub const NM_ABI_FLAG_WS_MARK: u32 = 1024;
+    /// IOSurfaceLock waits until the GPU has finished what a manifest of any client wrote into the surface (OPD2515's kernel). The
+    /// front end then does not wait for its own writes (nm_surface_sync.h). A bit of its own, far from upstream's.
+    pub const SURFACE_LOCK_WAITS: u32 = 1 << 24;
     /// 2-bit DPU UBWC 4.0 direct-scanout mode (0=unset/off, 1=apps, 2=all) advertised via
     /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
+    /// Only the Adreno 7xx kernel has it: on Adreno 8xx bit 10 is `NM_ABI_FLAG_WS_MARK`.
     pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
     pub const DPU_UBWC_MODE_MASK: u32 = 3;
 }
@@ -350,6 +385,22 @@ pub struct NativeAdrenoAbiMetadata {
     pub text: [u8; NATIVE_ADRENO_ABI_METADATA_BYTES],
 }
 
+impl Default for NativeAdrenoAbiMetadata {
+    fn default() -> Self {
+        Self { handle: 0, bytes: 0, reserved: 0, text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES] }
+    }
+}
+
+impl NativeAdrenoAbiMetadata {
+    /// Tells the kernel that the memory of an imported buffer is that of an IOSurface: "IOSurfID" and its id.
+    pub fn iosurface(handle: u64, surface_id: u32) -> Self {
+        let mut m = Self { handle, bytes: 12, ..Self::default() };
+        m.text[..8].copy_from_slice(b"IOSurfID");
+        m.text[8..12].copy_from_slice(&surface_id.to_le_bytes());
+        m
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeAdrenoAbiSubmitReply {
@@ -396,6 +447,22 @@ pub struct NativeAdrenoAbiBoCpuUnmap {
 pub struct NativeAdrenoAbiPriority {
     pub foreground: u32,
     pub background: u32,
+}
+
+/// The input of `method::DISPLAY_HOLD` (16 bytes, `reserved` must be 0).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiDisplayHold {
+    pub ticket: u64,
+    pub op: u32,
+    pub reserved: u32,
+}
+
+/// The output of `method::DISPLAY_HOLD` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiU64Reply {
+    pub value: u64,
 }
 
 #[repr(C)]
@@ -532,6 +599,8 @@ const _: () = {
     assert!(size_of::<NativeAdrenoAbiTimestamp>() == 8);
     assert!(size_of::<NativeAdrenoAbiStatus>() == 16);
     assert!(size_of::<NativeAdrenoAbiPriority>() == 8);
+    assert!(size_of::<NativeAdrenoAbiDisplayHold>() == 16);
+    assert!(size_of::<NativeAdrenoAbiU64Reply>() == 8);
     assert!(size_of::<NativeAdrenoAbiNote>() == 128);
     assert!(size_of::<NgpWait>() == 8);
     assert!(size_of::<NgpSwap>() == 48);
@@ -577,6 +646,8 @@ unsafe impl AbiWirePod for NativeAdrenoAbiMetadata {}
 unsafe impl AbiWirePod for NativeAdrenoAbiTimestamp {}
 unsafe impl AbiWirePod for NativeAdrenoAbiStatus {}
 unsafe impl AbiWirePod for NativeAdrenoAbiPriority {}
+unsafe impl AbiWirePod for NativeAdrenoAbiDisplayHold {}
+unsafe impl AbiWirePod for NativeAdrenoAbiU64Reply {}
 unsafe impl AbiWirePod for NativeAdrenoAbiNote {}
 unsafe impl AbiWirePod for NgpWait {}
 unsafe impl AbiWirePod for NgpSwap {}

@@ -40,6 +40,18 @@ impl Default for LinuxMsmConfig {
     }
 }
 
+impl LinuxMsmConfig {
+    /// Expect exactly `chip_id`; only chips the planner supports (A740, A750, A840 0x44050a31).
+    #[must_use]
+    pub const fn for_chip(chip_id: u32) -> Option<Self> {
+        if native_metal_schema::is_supported_adreno_chip(chip_id) {
+            Some(Self { expected_chip_id: chip_id, backend_kind: BackendKind::LinuxMsm })
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsmHwParams {
     pub chip_id: u32,
@@ -624,7 +636,7 @@ impl GpuBackendPrimitives for LinuxMsmBackend {
                     unsafe {
                         core::ptr::write_bytes(
                             ptr,
-                            metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                            metal_plan::ubwc_uncompressed_byte_for_chip(self.hw.chip_id),
                             flag_len,
                         );
                     }
@@ -913,7 +925,7 @@ pub fn probe_drm_msm_json(dev_path: &str) -> Result<String, String> {
         let uche_trap = get_opt(MSM_PARAM_UCHE_TRAP_BASE);
 
         let chip_ok = chip_id
-            .map(|v| v == u64::from(ADRENO740_CHIP_ID))
+            .map(|v| v <= u64::from(u32::MAX) && native_metal_schema::is_supported_adreno_chip(v as u32))
             .unwrap_or(false);
         let fmt_u64 = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
         let fmt_hex32 = |v: Option<u64>| {

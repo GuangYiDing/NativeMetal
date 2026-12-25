@@ -16,6 +16,9 @@ use crate::resource::{AliasDomain, RegistryView, ResourceRegistry};
 pub const ACCESS_READ: u32 = 1 << 0;
 pub const ACCESS_WRITE: u32 = 1 << 1;
 pub const ACCESS_EXEC: u32 = 1 << 2;
+/// A shader may write it without an encoder that says so (an IOSurface of a residency set). It counts as a write where the
+/// caches of the CPU are kept right, and not where something waits for the last writer.
+pub const ACCESS_MAY_WRITE: u32 = 1 << 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheOwner {
@@ -118,7 +121,8 @@ impl CacheOwnershipTracker {
             & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
             != 0
             || desc.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32;
-        if !needs_clean && (gpu_access & ACCESS_WRITE) == 0 {
+        let writes = (gpu_access & (ACCESS_WRITE | ACCESS_MAY_WRITE)) != 0;
+        if !needs_clean && !writes {
             return CacheAction::None;
         }
         let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
@@ -149,7 +153,7 @@ impl CacheOwnershipTracker {
             CacheAction::None
         };
 
-        if (gpu_access & ACCESS_WRITE) != 0 {
+        if writes {
             if owner != CacheOwner::GpuDirty {
                 if let Some(ref f) = self.gpu_dirty_filter {
                     f.insert(desc.token.id);

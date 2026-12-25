@@ -96,6 +96,12 @@ fn main() {
         .unwrap();
 
     let mut plan = CommandPlan::new(301, BackendKind::XnuAdreno, 0, 1);
+    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
+    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    {
+        plan.set_chip_id(c);
+    }
     let _pid = plan.begin_render_pass_with_desc(RenderPassDescriptor {
         color_attachments: vec![RenderPassAttachment {
             texture: color,
@@ -166,7 +172,7 @@ fn main() {
         0,
     ).unwrap();
     plan.set_vertex_buffers(
-        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: false }],
+        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, instance_step_rate: 0 }],
         vec![
             VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float3, dst_regid: 0 },
             VertexAttributeSpec { buffer_index: 0, offset: 12, format: VertexFormat::Float4, dst_regid: 4 },
