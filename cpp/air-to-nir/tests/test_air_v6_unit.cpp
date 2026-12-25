@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
@@ -900,9 +901,10 @@ bool test_b2_p0_2_cs_dp_no_wgid(struct ir3_compiler *ir3) {
     // reqd_workgroup_size == 0 -> variable local_size -> forces IR3_DP_CS(local_group_size_x) WITHOUT workgroup_id!
     ep.inputs = {
         make_buf_arg(0, 0, 1),
-        make_sys_arg(1, AirArgKind::ThreadsPerThreadgroup),
-        make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup),
+        make_sys_arg(1, AirArgKind::DispatchThreadsPerThreadgroup),
+        make_sys_arg(2, AirArgKind::ThreadIndexInSimdgroup),
     };
+    // threads_per_threadgroup and thread_index_in_threadgroup depend on which group it is, at the edge of a grid.
     LoweringOptions opts;
     LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
     if (res.status != NM_AIR_OK || res.reflection.cs_wgid_constid != 0xFCu) {
@@ -4257,7 +4259,7 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
 // R3 audit unit test: BF16 ConstDataSeq -> fpext fails closed (even with unused sibling),
 // and single dynamic [[threadgroup(0)]] parameter keeps shared_size_bytes == 0 (no fake 4096 B).
 bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
-    // (a) Unused BF16 sibling compiles clean, while BF16 ConstDataSeq -> fpext entrypoint fails closed.
+    // (a) Unused BF16 sibling, and a BF16 ConstDataSeq -> fpext entrypoint. test_air_exec checks the values.
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -4289,9 +4291,9 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
         AirInst oret{}; oret.kind = InstKind::Ret; oret.type_id = tv;
         mb.emit(ok_f, 0, oret, false);
 
-        // BF16 ConstDataSeq -> fpext -> extractelement -> store (must FAIL CLOSED!)
-        const uint32_t bad_t = mb.t_fn(tv, {tp_out, ti32});
-        const uint32_t bad_f = mb.add_func("bf16_constvec_fpext_cs", bad_t, false);
+        // BF16 ConstDataSeq -> fpext -> extractelement -> store
+        const uint32_t ext_t = mb.t_fn(tv, {tp_out, ti32});
+        const uint32_t ext_f = mb.add_func("bf16_constvec_fpext_cs", ext_t, false);
         AirConstant cbf{};
         cbf.type_id = tv2bf16;
         cbf.kind = ValueKind::ConstDataSeq;
@@ -4301,18 +4303,18 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
         const uint32_t cbf_vid = static_cast<uint32_t>(mb.mod.values.size());
         mb.mod.values.push_back(AirValueRef{ValueKind::ConstDataSeq, tv2bf16, cbf_idx});
         const uint32_t c_zero = mb.add_const_int(ti32, 0);
-        mb.begin_func_body(bad_f, 1);
-        const auto &b_args = mb.mod.functions[bad_f].arg_value_ids;
-        AirInst ext{}; ext.kind = InstKind::Cast; ext.type_id = tv2f32; ext.opcode = 7; /* FPExt */ ext.operands = {cbf_vid};
-        const uint32_t ev = mb.emit(bad_f, 0, ext);
+        mb.begin_func_body(ext_f, 1);
+        const auto &b_args = mb.mod.functions[ext_f].arg_value_ids;
+        AirInst ext{}; ext.kind = InstKind::Cast; ext.type_id = tv2f32; ext.opcode = 8; /* FPExt */ ext.operands = {cbf_vid};
+        const uint32_t ev = mb.emit(ext_f, 0, ext);
         AirInst ee{}; ee.kind = InstKind::ExtractElement; ee.type_id = tf32; ee.operands = {ev, c_zero};
-        const uint32_t s0 = mb.emit(bad_f, 0, ee);
+        const uint32_t s0 = mb.emit(ext_f, 0, ee);
         AirInst bgep{}; bgep.kind = InstKind::Gep; bgep.type_id = tp_out; bgep.aux_type_id = tf32; bgep.operands = {b_args[0], b_args[1]};
-        const uint32_t bp = mb.emit(bad_f, 0, bgep);
+        const uint32_t bp = mb.emit(ext_f, 0, bgep);
         AirInst bst{}; bst.kind = InstKind::Store; bst.type_id = tv; bst.operands = {bp, s0}; bst.alignment = 4;
-        mb.emit(bad_f, 0, bst, false);
+        mb.emit(ext_f, 0, bst, false);
         AirInst bret{}; bret.kind = InstKind::Ret; bret.type_id = tv;
-        mb.emit(bad_f, 0, bret, false);
+        mb.emit(ext_f, 0, bret, false);
 
         AirEntryPointMeta ep_ok{};
         ep_ok.stage = AirStage::Compute;
@@ -4329,7 +4331,7 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
         }
 
         AirEntryPointMeta ep_bad = ep_ok;
-        ep_bad.func_val_id = mb.mod.functions[bad_f].value_id;
+        ep_bad.func_val_id = mb.mod.functions[ext_f].value_id;
         ep_bad.func_name = "bf16_constvec_fpext_cs";
         // With NM_AIR_ENABLE_BF16=0 kill-switch, BF16 ConstDataSeq -> fpext must fail closed.
         setenv("NM_AIR_ENABLE_BF16", "0", 1);
@@ -4347,8 +4349,8 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
                          rok_bf16.status, rok_bf16.error_detail.c_str());
             return false;
         }
-        // Contract-7 BF16 intrinsic guard: non-BF16-aware intrinsic on bfloat operand/result
-        // must fail closed with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of FP16 misinterpretation.
+        // Contract-7 BF16 intrinsic guard: functions of bfloats are those of floats, rounded (test_air_exec);
+        // one that is not known for floats either must fail closed with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of FP16 misinterpretation.
         {
             ModBuilder mb_intr;
             const uint32_t tv2 = mb_intr.t_void();
@@ -4357,7 +4359,7 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
             { AirType t{}; t.kind = TypeKind::BFloat16; t.bit_width = 16; mb_intr.mod.types.push_back(t); }
             const uint32_t tp_bf = mb_intr.t_ptr(tbf_2, 1);
             const uint32_t sin_t = mb_intr.t_fn(tbf_2, {tbf_2});
-            const uint32_t sin_f = mb_intr.add_func("air.sin.bf16", sin_t, true);
+            const uint32_t sin_f = mb_intr.add_func("air.unknown_function.bf16", sin_t, true);
             const uint32_t k_t = mb_intr.t_fn(tv2, {tp_bf, ti32_2});
             const uint32_t k_f = mb_intr.add_func("bf16_unsup_sin_cs", k_t, false);
             mb_intr.begin_func_body(k_f, 1);
@@ -4445,12 +4447,12 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         const uint32_t tv4f = mb.t_vec(tf32, 4);
         const uint32_t fn_t = mb.t_fn(tv4f, {ti32});
         const uint32_t fn_id = mb.add_func("r5_primid_fs", fn_t, false);
-        mb.begin_func_body(fn_id, 1);
-        const uint32_t pid_val = mb.mod.functions[fn_id].arg_value_ids[0];
-        AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {pid_val};
-        const uint32_t f_pid = mb.emit(fn_id, 0, cvt);
         const uint32_t c0 = mb.add_const_int(ti32, 0);
         const uint32_t cz4 = mb.add_const_null(tv4f);
+        mb.begin_func_body(fn_id, 1);
+        const uint32_t pid_val = mb.mod.functions[fn_id].arg_value_ids[0];
+        AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 5; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {pid_val};
+        const uint32_t f_pid = mb.emit(fn_id, 0, cvt);
         AirInst ie{}; ie.kind = InstKind::InsertElement; ie.type_id = tv4f; ie.operands = {cz4, f_pid, c0};
         const uint32_t out_v = mb.emit(fn_id, 0, ie);
         AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_v};
@@ -4495,7 +4497,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         const uint32_t c0 = mb.add_const_int(ti32, 0);
         mb.begin_func_body(fn_id, 1);
         const auto &args = mb.mod.functions[fn_id].arg_value_ids;
-        AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 4; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {args[1]};
+        AirInst cvt{}; cvt.kind = InstKind::Cast; cvt.opcode = 5; /* UIToFP */ cvt.type_id = tf32; cvt.operands = {args[1]};
         const uint32_t f_pid = mb.emit(fn_id, 0, cvt);
         AirInst ee{}; ee.kind = InstKind::ExtractElement; ee.type_id = tf32; ee.operands = {args[0], c0};
         const uint32_t c_x = mb.emit(fn_id, 0, ee);
@@ -4536,8 +4538,8 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
                     res.reflection.fs_primid_loc);
     }
 
-    // Part B: Unsupported Adreno FP atomic (air.atomic.global.add.f.f32) must fail closed
-    // with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
+    // Part B: an atomic addition of floats (LLVM's atomicrmw), which Adreno does not have, becomes a loop instead of triggering
+    // ir3_a6xx.c UNREACHABLE("boo"). test_air_exec runs one.
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -4566,12 +4568,12 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
 
         LoweringOptions opts{};
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
-        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
-            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+        if (res.status != NM_AIR_OK) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
             return false;
         }
-        std::printf("[PASS] r5_fp_atomic_cs: Adreno FP atomic fails closed (%s)\n", res.error_detail.c_str());
+        std::printf("[PASS] r5_fp_atomic_cs: FP atomic compiles\n");
     }
 
     // Part C: air_cache.cpp pack pread (allow_mmap=0) HIT, MISS, and post-open truncate CORRUPT.
@@ -5953,7 +5955,7 @@ static bool test_sha256_two_part_parity() {
 }
 
 static bool test_fc_cache_and_v12_cache_key_guards() {
-    if (NM_AIR_CABI_VERSION != 6u || NM_AIR_CACHE_FORMAT_VERSION != 12u ||
+    if (NM_AIR_CABI_VERSION != 7u || NM_AIR_CACHE_FORMAT_VERSION != 13u ||
         NM_AIR_MAX_UBO_DIV_SPECS != 8u) {
         std::fprintf(stderr, "[FAIL] unexpected ABI/cache versions: cabi=%u cache=%u max_ubo=%u\n",
                      NM_AIR_CABI_VERSION, NM_AIR_CACHE_FORMAT_VERSION, NM_AIR_MAX_UBO_DIV_SPECS);
@@ -6070,10 +6072,8 @@ static bool test_fc_cache_and_v12_cache_key_guards() {
         ? nm_air_cache_load(dir, NM_AIR_CHIP_ADRENO_740, &ka, &loaded)
         : st_store;
     // Cleanup temp cache file & directory
-    {
-        std::string cmd = std::string("rm -rf '") + dir + "'";
-        (void)std::system(cmd.c_str());
-    }
+    std::error_code gone;
+    std::filesystem::remove_all(dir, gone);
     if (st_store != NM_AIR_CACHE_STORED || st_load != NM_AIR_CACHE_HIT) {
         std::fprintf(stderr, "[FAIL] v12 cache roundtrip failed: store=%d load=%d\n", st_store, st_load);
         return false;
