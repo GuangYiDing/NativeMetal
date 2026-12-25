@@ -423,13 +423,22 @@ public:
         ThreadRtPolicy callerPolicy{};
         if (adoptRtPolicy_ &&
             offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
-            thread_local uint8_t sPolicyProbes = 0;
-            thread_local ThreadRtPolicy sCachedPolicy{};
-            if (sCachedPolicy.kind == ThreadRtPolicy::kNone && sPolicyProbes < 4) {
-                sCachedPolicy = currentThreadRtPolicy();
-                ++sPolicyProbes;
+            // Off switch of the per-thread cache: NM_A840_RT_POLICY_CACHE=0.
+            static const bool sUsePolicyCache = []() {
+                const char *e = getenv("NM_A840_RT_POLICY_CACHE");
+                return !(e && e[0] == '0');
+            }();
+            if (sUsePolicyCache) {
+                thread_local uint8_t sPolicyProbes = 0;
+                thread_local ThreadRtPolicy sCachedPolicy{};
+                if (sCachedPolicy.kind == ThreadRtPolicy::kNone && sPolicyProbes < 4) {
+                    sCachedPolicy = currentThreadRtPolicy();
+                    ++sPolicyProbes;
+                }
+                callerPolicy = sCachedPolicy;
+            } else {
+                callerPolicy = currentThreadRtPolicy();
             }
-            callerPolicy = sCachedPolicy;
         }
         NMV2_LOCK_RAW(lock_) {
             if (stopping_) return;
@@ -4919,6 +4928,90 @@ static bool nm_v2_par_compile_on(void) {
         return nm_v2_boot_word_present("nm-par=1");
     }();
     return on;
+}
+static bool nm_v2_fbf_gmem_on(void) {
+    static const bool on = []() {
+        const char *e = getenv("NM_A840_FBF_GMEM");
+        const char *f = getenv("NATIVE_METAL_FORCE_SYSMEM");
+        return e != nullptr && e[0] == '1' && !(f != nullptr && f[0] == '1');
+    }();
+    return on;
+}
+// On the Adreno 840 every render-encoder memory barrier is a full drain. Upstream's OPT-NM1
+// sends a fragment -> fragment render-target barrier (RenderBox's in-encoder coverage read-back, -textureBarrier) as a
+// framebuffer-fetch-only barrier: the pass may stay in GMEM, where only WFI + UCHE invalidate run (a shader that
+// samples the attachment as a texture reads memory the tile has not written), and in sysmem the depth CCU is neither
+// cleaned nor invalidated. With the drain it is a general barrier like the others: the pass is downgraded to sysmem
+// ("gmem downgraded: mid-pass barrier") and the barrier cleans the colour and depth CCU and the blit cache, cleans
+// UCHE, waits for the writes and for idle, then invalidates the CCU and UCHE (emit_a740_barrier). Method: the render
+// barrier policy of lenzhang/UniXNU-xiaomipad8pro tooling/metal/turnip-a830/frontend 0002 (MIT; "all": every barrier
+// kept in panel-sized IOSurface passes, natively all sysmem). Built in and on; off for one process with
+// NATIVE_METAL_DISABLE_RB_DRAIN=1, off for every process with the boot word nm-rb-drain=0 (upstream's behaviour).
+static bool nm_v2_rb_drain_enabled(void) {
+    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
+    return enabled;
+}
+// The event signals of a split segment (-encodeSignalEvent: in the middle of a
+// command buffer) go to the queue's completion executor (-_dispatchCompletion:), as upstream NativeMetal 6a24ac4
+// (Jelly10086, "route mid-CB async event signals through _dispatchCompletion for FIFO ordering", MIT) does. Before,
+// they went to the serial _completionQueue while command-buffer completions, handlers and presents went to
+// -_dispatchCompletion:, which in WindowServer (nm_v2_use_realtime_executors) is the realtime executor: two
+// executors, so a mid-CB signal and an earlier command buffer's completion work were not FIFO. Every chip.
+// Built in and on; off for one process with NATIVE_METAL_DISABLE_SIGNAL_FIFO=1, for every process with the boot
+// word nm-signal-fifo=0 (upstream f884d7e's dispatch_async). Counted and logged at the nmv2-pass-emit cadence as
+//   nmv2-signal-fifo on=<0|1> routed=<n> direct=<n> rt=<0|1>
+// (routed: sent through -_dispatchCompletion:, direct: to _completionQueue with the switch off, rt=1 once a routed
+// signal went to the realtime executor).
+static bool nm_v2_signal_fifo_enabled(void) {
+    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SIGNAL_FIFO", "nm-signal-fifo=0");
+    return enabled;
+}
+// Mid-CB signal blocks sent through -_dispatchCompletion: (on) or straight to _completionQueue (off), per process.
+static std::atomic<uint64_t> g_nmv2SignalFifoRouted{0ULL};
+static std::atomic<uint64_t> g_nmv2SignalFifoDirect{0ULL};
+static std::atomic<uint32_t> g_nmv2SignalFifoRt{0u};
+// nm_v2_batch_barrier's flush_cache for a render-encoder barrier: 2 (framebuffer-fetch only) for a fragment ->
+// fragment render-target barrier unless drained, else 1 (a general barrier: clean, wait, invalidate).
+static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool drain) {
+    return (fbFetchOnly && !drain) ? 2u : 1u;
+}
+// Counters (per process, A840 only): render-encoder barriers, and of them the fragment -> fragment
+// render-target ones (drained when on, framebuffer-fetch only when off).
+static std::atomic<uint64_t> g_nmv2RbBarriers{0ULL};
+static std::atomic<uint64_t> g_nmv2RbRtBarriers{0ULL};
+// GPU buffer writes are sealed before later render passes, the next segment's submit-time
+// UBO copies wait for the segment before it, and residency-set leases are applied at commit to every segment of the
+// command buffer. Method: Allenwdk_NativeMetal 7f6c569 by allenwdk (MIT, a NativeMetal fork), "Defer residency-set
+// leases to command-buffer commit and seal GPU buffer writes (blit, compute, graphics bindless, and useResource)
+// before subsequent render passes". Every chip (command-buffer bookkeeping, not chip code). Built in and on; off for
+// one process with NATIVE_METAL_DISABLE_SEAL_WRITES=1, off for every process with the boot word nm-seal-writes=0
+// (upstream's behaviour: leases applied when declared, no seal, no wait).
+static bool nm_v2_seal_writes_enabled(void) {
+    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SEAL_WRITES", "nm-seal-writes=0");
+    return enabled;
+}
+// Whether a segment's submit waits for its fence because the segment after it (or the command buffer's tail)
+// copies UBO slices on the CPU at submit time (they may read what this segment's GPU work writes).
+static inline bool nm_v2_seal_wait_before_next(bool on, bool nextHasDeferredUbo) {
+    return on && nextHasDeferredUbo;
+}
+// Counters (per process): render passes that sealed the GPU buffer writes before them, segment waits for the
+// next segment's UBO copies, residency sets applied at commit. Logged at the 1st, 8th, 64th, 512th, then every 1024th
+// event of a process as
+//   nmv2-seal-writes seals=<n> ubo_waits=<n> rs_commit=<n>
+static std::atomic<uint64_t> g_nmv2SealPasses{0ULL};
+static std::atomic<uint64_t> g_nmv2SealUboWaits{0ULL};
+static std::atomic<uint64_t> g_nmv2SealRsCommit{0ULL};
+static void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
+    counter.fetch_add(1ULL, std::memory_order_relaxed);
+    static std::atomic<uint64_t> sEvents{0ULL};
+    const uint64_t e = sEvents.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    if (e == 1ULL || e == 8ULL || e == 64ULL || e == 512ULL || (e & 1023ULL) == 0ULL) {
+        os_log(nm_v2_os_log(), "nmv2-seal-writes seals=%llu ubo_waits=%llu rs_commit=%llu",
+               (unsigned long long)g_nmv2SealPasses.load(std::memory_order_relaxed),
+               (unsigned long long)g_nmv2SealUboWaits.load(std::memory_order_relaxed),
+               (unsigned long long)g_nmv2SealRsCommit.load(std::memory_order_relaxed));
+    }
 }
 static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
 static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
@@ -9987,12 +10080,54 @@ nmv2_ios_root_unlocked:
     });
     static std::atomic<uint32_t> sPassEmitLogSubmits{0u};
     auto logPassEmitPeriodic = [self]() {
+        // The Adreno 840 framebuffer-fetch drain (the method of lenzhang/
+        // UniXNU-xiaomipad8pro's Turnip patch 0007, MIT; see emitter.cpp a840_fb_fetch_drain_mode). Once per process
+        // at the 1st, 8th, 64th, 512th, then every 1024th event, an event being a drained draw in mode 2 and a sysmem
+        // draw whose pipeline reads its attachments otherwise (so mode 0 says what it leaves undrained):
+        //   nmv2-fbfetch-drain mode=<0|1|2> draws=<drained draws> passes=<sysmem reading passes> fetch_draws=<n> spm=<0|1>
+        if (nm_chip_is_gen8(self->_devInfo.chip_id) != 0) {
+            NmPm4A840FbFetchDrainStats fd{};
+            nm_pm4_a8xx_get_a840_fb_fetch_drain(&fd);
+            const uint64_t ev = (fd.mode == 2u) ? fd.drained_draws : fd.fetch_draws;
+            static std::atomic<uint64_t> sFbdLastEvent{0ULL};
+            uint64_t prev = sFbdLastEvent.load(std::memory_order_relaxed);
+            if (ev < prev) {
+                sFbdLastEvent.store(ev, std::memory_order_relaxed);
+            } else if (ev > prev && sFbdLastEvent.compare_exchange_strong(prev, ev, std::memory_order_relaxed)) {
+                auto crossed = [prev, ev](uint64_t mark) -> bool { return prev < mark && ev >= mark; };
+                if (crossed(1ULL) || crossed(8ULL) || crossed(64ULL) || crossed(512ULL) || (ev >> 10) > (prev >> 10)) {
+                    os_log(nm_v2_os_log(), "nmv2-fbfetch-drain mode=%u draws=%llu passes=%llu fetch_draws=%llu spm=%u",
+                           fd.mode, (unsigned long long)fd.drained_draws, (unsigned long long)fd.passes,
+                           (unsigned long long)fd.fetch_draws, fd.spm_overlap);
+                }
+            }
+        }
         const uint32_t n = sPassEmitLogSubmits.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (n == 16u || n == 64u || (n & 255u) == 0u) {
             NmPm4PassEmitStats ps{};
             NmPm4FbGuardStats fb{};
-            nm_pm4_a740_get_pass_emit_stats(&ps);
-            nm_pm4_a740_get_fb_guard_stats(&fb);
+            // M3b: the counters live in the emitter instance that served this chip (gen8 -> A8XX).
+            const bool statsGen8 = nm_chip_is_gen8(self->_devInfo.chip_id) != 0;
+            if (statsGen8) {
+                nm_pm4_a8xx_get_pass_emit_stats(&ps);
+                nm_pm4_a8xx_get_fb_guard_stats(&fb);
+            } else {
+                nm_pm4_a740_get_pass_emit_stats(&ps);
+                nm_pm4_a740_get_fb_guard_stats(&fb);
+            }
+            const uint64_t msaaGmem = statsGen8 ? nm_pm4_a8xx_get_msaa_gmem_emitted() : nm_pm4_a740_get_msaa_gmem_emitted();
+            const uint64_t a840Small = statsGen8 ? nm_pm4_a8xx_get_a840_small_sysmem() : 0ULL;
+            const uint64_t a840Fsync = statsGen8 ? nm_pm4_a8xx_get_a840_fast_sync_barriers() : 0ULL;
+            const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
+            const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
+            const uint64_t a840Lrz = statsGen8 ? nm_pm4_a8xx_get_a840_lrz_passes() : 0ULL;
+            NmPm4A840FbFetchDrainStats a840Fbd{};
+            if (statsGen8) nm_pm4_a8xx_get_a840_fb_fetch_drain(&a840Fbd);
+            const uint64_t boTrimN = self->_diagBoTrimEvents.load(std::memory_order_relaxed);
+            const uint64_t boTrimB = self->_diagBoTrimBytes.load(std::memory_order_relaxed);
+            const uint64_t poolRi = self->_diagPoolReinitN.load(std::memory_order_relaxed);
+            const uint64_t poolRiB = self->_diagPoolReinitBytes.load(std::memory_order_relaxed);
+            const uint64_t poolStale = self->_diagPoolStaleN.load(std::memory_order_relaxed);
             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
@@ -13938,6 +14073,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
+    NSMutableArray<NMV2ResidencySet *> *_residencySets;
     NSMutableArray<NMV2CmdSegment *> *_segments;
     NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
     std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
@@ -14116,6 +14252,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)_t1EncoderEnded:(BOOL)parallel;
 - (void)_t1WaitForOpenEncoders;
 - (void)_ucCollectSurface:(IOSurfaceRef)surf;  // nm-usecount: the source of a CPU copy at the submission
+- (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets;
+- (void)_useResidencySetNow:(NMV2ResidencySet *)rs;
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
                   deviceState:(NMV2DeviceState *)capturedState
@@ -25354,6 +25492,21 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
 @end
 
+// (UniXNU/NativeMetal PR #74 ade6b0b, NMV2Event / NMV2SharedEvent _signalFromGpuOrCpu, BSD-2-Clause-Patent;
+// method only): the event's backing word (_eventRes) is written by the GPU (encodeSignalEvent: emits CP_MEM_WRITE of
+// the value) through a write-combined mapping. The completion path then called _signalFromGpuOrCpu, which also copied
+// the value into that word from the CPU and marked the token CPU-written. A completion that runs late for an older value
+// could so put an older value over a newer one the GPU had just written, and any CP_WAIT_REG_MEM poll of the word then
+// waits for a value that never comes back (upstream's v402 PADBTGPU fence=61131 stall). With this switch on, the CPU
+// never writes the backing word after creation: host and cross-queue waiters already wait on _signaledValue + _cond,
+// and every GPU wait we emit either polls nothing (gpuPoll 0) or polls a value its own command buffer's
+// earlier CP_MEM_WRITE put there. Chip-neutral; the A840 single ring keeps signal and wait in order.
+// Built in (1); off (the old CPU copy): boot word nm-event-fix=0 or NATIVE_METAL_DISABLE_EVENT_FIX=1.
+static bool nm_v2_event_fix_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_EVENT_FIX", "nm-event-fix=0");
+    return on;
+}
+
 @implementation NMV2Event
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalEvent"; }
 - (instancetype)init {
@@ -25404,6 +25557,16 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
         // delayed completion callback for an older value can clobber a newer in-flight
         // GPU signal backward and deadlock `CP_WAIT_REG_MEM(POLL_MEMORY)` (v402 PADBTGPU
         // fence=61131). Host and cross-queue waiters synchronize via `_signaledValue` + `_cond`.
+        // nm-event-fix=0 restores the copy.
+        if (_eventRes.cpu_ptr && !nm_v2_event_fix_on()) {
+            memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+            if (dev && _eventRes.token_id != 0) {
+                nm_v2_resource_mark_cpu_written(dev, _eventRes.token_id,
+                                                _eventRes.token_generation,
+                                                _eventRes.token_kind, _eventRes.token_flags);
+            }
+        }
     }
     [_cond broadcast];
     [_cond unlock];
@@ -25560,7 +25723,16 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     [_cond lock];
     if (newValue > _signaledValue) {
         _signaledValue = newValue;
-        // Keep `_eventRes` exclusively GPU-written after initialization; see `NMV2Event`.
+        // Keep `_eventRes` exclusively GPU-written after initialization; see `NMV2Event` (nm-event-fix=0: old copy).
+        if (_eventRes.cpu_ptr && !nm_v2_event_fix_on()) {
+            memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+            if (dev && _eventRes.token_id != 0) {
+                nm_v2_resource_mark_cpu_written(dev, _eventRes.token_id,
+                                                _eventRes.token_generation,
+                                                _eventRes.token_kind, _eventRes.token_flags);
+            }
+        }
     }
     firedVal = _signaledValue;
     if (_listeners.count > 0) {
@@ -26033,9 +26205,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     NMV2_LOCK(self) {
         if (_residencySets.count > 0) queueSets = [_residencySets copy];
     }
-    for (NMV2ResidencySet *rs in queueSets) {
-        [cb useResidencySet:rs];
-    }
+    [cb _applyResidencySetsBeforeCommit:queueSets];
     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
     // (and outside `_queueCond` to maintain strict lock hierarchy!).
     [cb _registerCommittedShadowWritesIfNeeded];
@@ -26711,9 +26881,37 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     (void)group; (void)dashboard; (void)values; (void)indices; (void)count;
 }
 - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
+// Upstream's R14-3 latch, unchanged: a buffer of a residency set may be written by the GPU, so a Managed NoCopy root's
+// `_everGpuWritten` is set (under its didModify fast lock) and -didModifyRange: no longer takes the fast path.
+static void nm_v2_residency_latch_buffer(NMV2Buffer *b) {
+    if (!b || b->_res.token_id == 0 || !b->_noCopyRoot ||
+        b->_noCopyRoot->_everGpuWritten.load(std::memory_order_acquire)) return;
+    NMV2BackendBox *bb = b->_backendBox ? b->_backendBox : b->_noCopyRoot->_backendBox;
+    if (bb) os_unfair_lock_lock(&bb->_didModifyFastLock);
+    b->_noCopyRoot->_everGpuWritten.store(true, std::memory_order_release);
+    if (bb) os_unfair_lock_unlock(&bb->_didModifyFastLock);
+}
+static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs) {
+    for (id<MTLAllocation> a in allocs) {
+        if ([a isKindOfClass:[NMV2Buffer class]]) nm_v2_residency_latch_buffer((NMV2Buffer *)a);
+    }
+}
 - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
     if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
     NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
+    if (!nm_v2_seal_writes_enabled()) {
+        [self _useResidencySetNow:rs];
+        return;
+    }
+    nm_v2_residency_latch_gpu_written([rs _snapshotAllocations]);
+    NMV2_LOCK(self) {
+        if (!_residencySets) _residencySets = [[NSMutableArray alloc] init];
+        if ([_residencySets indexOfObjectIdenticalTo:rs] == NSNotFound) [_residencySets addObject:rs];
+    }
+}
+// The set's allocations as leases of the open batch and of every sealed segment (upstream's -useResidencySet: body).
+- (void)_useResidencySetNow:(NMV2ResidencySet *)rs {
+    if (!rs || ![rs isKindOfClass:[NMV2ResidencySet class]]) return;
     NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
     if (allocs.count == 0) return;
     if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
@@ -28736,11 +28934,19 @@ static bool nm_v2_gpu_times_on(void) {
                     // strictly when `segFence` retires on GPU!
                     const BOOL nextSegIsCpuBlit =
                         (segIdx + 1u < segs.count && segs[segIdx + 1u]->_kind == kNMV2SegCpuBlit);
+                    // From Allenwdk_NativeMetal 7f6c569, MIT: the next segment's (or the tail's)
+                    // submit-time UBO copies read on the CPU what this segment's GPU work may write: wait for it.
+                    const BOOL nextHasDeferredUbo = nm_v2_seal_wait_before_next(
+                        nm_v2_seal_writes_enabled(),
+                        (segIdx + 1u < segs.count)
+                            ? (segs[segIdx + 1u]->_deferredUboCopies.count > 0)
+                            : (tailDeferredUboCopies.count > 0));
+                    if (nextHasDeferredUbo && segFence != 0) nm_v2_seal_note(g_nmv2SealUboWaits);
                     const BOOL canAsyncSegSignals =
-                        !segResHeld && (segLeaseId == 0ULL) && !nextSegIsCpuBlit &&
+                        !segResHeld && (segLeaseId == 0ULL) && !nextSegIsCpuBlit && !nextHasDeferredUbo &&
                         (st->_completionQueue != nil);
                     const BOOL needSyncSegWait =
-                        segResHeld || (segLeaseId != 0ULL) || nextSegIsCpuBlit ||
+                        segResHeld || (segLeaseId != 0ULL) || nextSegIsCpuBlit || nextHasDeferredUbo ||
                         (seg->_signals.count > 0 && !canAsyncSegSignals);
                     BOOL segRetired = YES;
                     int32_t segWaitRc = NM_V2_OK;
@@ -28803,7 +29009,7 @@ static bool nm_v2_gpu_times_on(void) {
                             NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
                             const uint64_t waitSegFence = segFence;
                             NMV2BackendBox *sigBox = st->_backendBox;
-                            [st _dispatchCompletion:^{
+                            dispatch_block_t sigBlock = ^{
                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
                                 if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
                                     for (NMV2PendingEventOp *sig in asyncSigs) {
@@ -28812,7 +29018,16 @@ static bool nm_v2_gpu_times_on(void) {
                                         }
                                     }
                                 }
-                            }];
+                            };
+                            // (upstream 6a24ac4): FIFO with the command buffers' completions.
+                            if (nm_v2_signal_fifo_enabled()) {
+                                g_nmv2SignalFifoRouted.fetch_add(1ULL, std::memory_order_relaxed);
+                                if (st->_rtCompletionExecutor) g_nmv2SignalFifoRt.store(1u, std::memory_order_relaxed);
+                                [st _dispatchCompletion:sigBlock];
+                            } else {
+                                g_nmv2SignalFifoDirect.fetch_add(1ULL, std::memory_order_relaxed);
+                                dispatch_async(st->_completionQueue, sigBlock);
+                            }
                         } else {
                             for (NMV2PendingEventOp *sig in seg->_signals) {
                                 if (sig->_event) {
@@ -30195,6 +30410,7 @@ static bool nm_v2_gpu_times_on(void) {
     }
     [self _emitPendingGpuRotPresents];
     [self _runCommitTimeUboCopies];
+    [self _applyResidencySetsBeforeCommit:nil];
     [self _registerCommittedShadowWritesIfNeeded];
     BOOL shouldRun = NO;
     NMV2_LOCK(self) {
@@ -32083,6 +32299,17 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         hasVisDesc = YES;
     }
 
+    // From Allenwdk_NativeMetal 7f6c569, MIT: seal prior GPU buffer writes (blit / compute / bindless /
+    // useResource) into an earlier segment before starting a render pass, so a UBO inside the pass that reads such a
+    // buffer takes the submit-time staging (`NMV2DeferredUboCopy`, after that segment retired) instead of failing
+    // with `NM_EMIT_ERR_INVALID_ALIGNMENT` ("written in THIS SAME batch" below). Off: nm-seal-writes=0.
+    if (_hasGpuCommands && _curBatchHasGpuBufferWrite && nm_v2_seal_writes_enabled()) {
+        if (![self _sealCurrentBatchSegment]) {
+            return nil;
+        }
+        nm_v2_seal_note(g_nmv2SealPasses);
+    }
+
     // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
     // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
     // conflicting prior batch segment (including direct writes encoded before a shadow existed!).
@@ -32457,6 +32684,7 @@ static inline BOOL nm_v2_gpu_copies_bytes(uint64_t offsetsAndLengths) {
         return;
     }
     _cmdBuf->_hasGpuCommands = YES;
+    _cmdBuf->_curBatchHasGpuBufferWrite = YES;
 }
 static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
     if (outUnsupported) *outUnsupported = NO;
@@ -32734,6 +32962,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
         return;
     }
     _cmdBuf->_hasGpuCommands = YES;
+    _cmdBuf->_curBatchHasGpuBufferWrite = YES;
 }
 // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
 // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
@@ -34852,6 +35081,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
             }
         }
         _cmdBuf->_hasGpuCommands = YES;
+        _cmdBuf->_curBatchHasGpuBufferWrite = YES;
         return;
     }
 
@@ -35818,6 +36048,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
                 nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
                                          b->_res.token_kind, b->_res.token_flags, isWrite);
+                if (isWrite != 0u) {
+                    _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+                }
             }
         } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
             NMV2Texture *t = (NMV2Texture *)entry->_resource;
@@ -35954,6 +36187,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
                                  b->_res.token_kind, b->_res.token_flags, isWrite);
+        if (isWrite != 0u) {
+            _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+        }
     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
         NMV2Texture *t = (NMV2Texture *)resource;
         const int32_t rc = nm_v2_batch_use_resource(
@@ -37270,6 +37506,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             _cmdBuf->_diagMaxCsRegs = _pipeline->_fullRegs;
         }
     }
+    // A dispatch that writes a bound buffer (the bindings this dispatch packed or reused).
+    const uint32_t sealBound = (_cachedCsBoundCount < kNMV2MaxComputeBufferSlots) ? _cachedCsBoundCount
+                                                                                  : (uint32_t)kNMV2MaxComputeBufferSlots;
+    for (uint32_t bi = 0; bi < sealBound; ++bi) {
+        if (_cachedCsBoundIsWrite[bi] != 0u && _cachedCsBoundKinds[bi] == NM_RES_BUFFER) {
+            _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+            break;
+        }
+    }
     _cmdBuf->_hasGpuCommands = YES;
 }
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
@@ -37647,11 +37892,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             (before == MTLRenderStageFragment);
         nm_v2_note_sync_diag(g_nm_diag_render_mb);
         if (![self _flushPendingIndexedDraws]) return;
+        // On the Adreno 840 every render-encoder barrier is a full drain (see
+        // nm_v2_rb_drain_enabled). Counted, and logged at the 1st, 8th, 64th, 512th, then every 1024th barrier as
+        //   nmv2-rb-drain on=<0|1> barriers=<render-encoder barriers> rt=<of them fragment -> fragment RT barriers>
+        bool drain = false;
+        if (nm_chip_is_a8xx_gen2(nm_v2_desc_chip())) {
+            drain = nm_v2_rb_drain_enabled();
+            const uint64_t nb = g_nmv2RbBarriers.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+            const uint64_t nrt = fbFetchOnly ? (g_nmv2RbRtBarriers.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL)
+                                             : g_nmv2RbRtBarriers.load(std::memory_order_relaxed);
+            if (nb == 1ULL || nb == 8ULL || nb == 64ULL || nb == 512ULL || (nb & 1023ULL) == 0ULL) {
+                os_log(nm_v2_os_log(), "nmv2-rb-drain on=%u barriers=%llu rt=%llu", drain ? 1u : 0u,
+                       (unsigned long long)nb, (unsigned long long)nrt);
+            }
+        }
         int32_t rc = NM_V2_OK;
-        if (fbFetchOnly) {
-            rc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
-        } else if ((scope & kNMV2BarrierScopeRenderTargets) == 0 &&
-                   (scope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) != 0) {
+        if (!fbFetchOnly && !drain && (scope & kNMV2BarrierScopeRenderTargets) == 0 &&
+            (scope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) != 0) {
             uint32_t src = 0u;
             if (after & MTLRenderStageVertex) src |= NM_V2_STAGE_VERTEX;
             if (after & MTLRenderStageFragment) src |= NM_V2_STAGE_FRAGMENT;
@@ -37663,7 +37920,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             const uint32_t hints = ((scope & MTLBarrierScopeTextures) != 0) ? (1u | 2u | 128u) : 4u;
             rc = nm_v2_batch_barrier_scoped(_cmdBuf->_batch, 1u, 1u, src, dst, hints);
         } else {
-            rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
+            // nm-fbf-gmem: an fb-fetch-only barrier is not drained when the planner may keep the pass in GMEM.
+            const bool drainThis = drain && !(fbFetchOnly && nm_v2_fbf_gmem_on());
+            rc = nm_v2_batch_barrier(_cmdBuf->_batch, nm_v2_render_barrier_flush_arg(fbFetchOnly, drainThis), 1u);
         }
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"render memoryBarrier failed"];
@@ -39013,6 +39272,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
                             nm_v2_append_buffer_subrange_access(_slots->scratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
                         }
+                        if (chosenBuf && slotIsWrite != 0u) {
+                            _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+                        }
                         pushRef(chosenResVal, slotIsWrite);
                     }
                 }
@@ -39660,7 +39922,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
     }
     BOOL emittedFbBarrier = NO;
-    if ((_pipeline->_fsFbFetchMask & _fbDirtyMask) != 0u && _hasDrawnInPass) {
+    if (devSt && nm_chip_is_gen8(devSt->_devInfo.chip_id)) {
+        // gen8: before every such draw, the first of a pass excepted (nm_v2_a840_fb_skip_first_enabled). The tile bounds
+        // above are gen7's.
+        if (_pipeline->_fsFbFetchMask != 0u &&
+            (!nm_v2_a840_fb_skip_first_enabled(devSt->_devInfo.chip_id) || _hasDrawnInPass)) {
+            bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+            emittedFbBarrier = YES;
+        }
+    } else if ((_pipeline->_fsFbFetchMask & _fbDirtyMask) != 0u && _hasDrawnInPass) {
         BOOL needFbBarrier = _fbDirtyFullRt || curDrawFullRt;
         if (!needFbBarrier) {
             for (uint32_t di = 0u; di < _fbDirtyRectCount; ++di) {
