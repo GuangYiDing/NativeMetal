@@ -468,6 +468,9 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
     }
 }
 
+// The longest array of resources: Metal has 128 texture slots.
+static constexpr uint32_t kMaxResourceArray = 128u;
+
 static bool collect_ptr_active_bases(const PointerRef &p,
                                      std::vector<PointerRef> &out,
                                      size_t max_bases = 64u,
@@ -522,6 +525,7 @@ public:
         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
                                             "%s", entry_.func_name.c_str());
         b_.shader->info.internal = false;
+        if (stage == MESA_SHADER_FRAGMENT) b_.shader->info.fs.early_fragment_tests = entry_.early_fragment_tests;
         b_.shader->info.use_legacy_math_rules = false;
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
@@ -693,6 +697,8 @@ public:
             meta_.bindings.push_back(vb);
         }
 
+        // Whatever else a function works out, it gives an invariant position the same bits as the others with the same expression.
+        if (has_invariant_position_) nir_propagate_invariant(b_.shader, false);
         // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
         if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
         if (mip_write_tex_index_ >= 0) {
@@ -721,6 +727,7 @@ private:
     uint32_t written_argbufs_; // As bits by [[buffer(n)]]
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
+    bool has_invariant_position_ = false;
     uint32_t imageblock_stride_ = 0;
     int32_t mip_write_tex_index_ = -1;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
@@ -754,6 +761,8 @@ private:
     std::unordered_set<const AirModule *> initialized_mods_;
     std::unordered_set<uint64_t> recorded_bindings_;
     bool module_has_device_writes_ = true;
+    // Loads of `device` buffers may move and use the texture cache: only then does gen8 differ from the code tested on it.
+    bool no_device_writes() const { return tuned_passes_ && !module_has_device_writes_; }
     uint32_t cfg_ro_direct_dev_mask_ = 0u; // Direct Metal [[buffer(k)]] as=1 params proven CFG-unreachable from any device write
     bool has_pre_an_ = false;
     struct PromotedArgbufDynInfo {
@@ -2315,7 +2324,7 @@ private:
         out_wrapped_struct = false;
         if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
         const AirType &t = cur_mod_->types[tid];
-        if (t.kind == TypeKind::Array && t.count > 0 && t.count <= 64u &&
+        if (t.kind == TypeKind::Array && t.count > 0 && t.count <= kMaxResourceArray &&
             t.elem_type < cur_mod_->types.size() && cur_mod_->types[t.elem_type].kind == TypeKind::Pointer) {
             out_count = static_cast<uint32_t>(t.count);
             out_elem_tid = t.elem_type;
@@ -2325,7 +2334,7 @@ private:
             const uint32_t ftid = t.fields[0];
             if (ftid < cur_mod_->types.size()) {
                 const AirType &ft = cur_mod_->types[ftid];
-                if (ft.kind == TypeKind::Array && ft.count > 0 && ft.count <= 64u &&
+                if (ft.kind == TypeKind::Array && ft.count > 0 && ft.count <= kMaxResourceArray &&
                     ft.elem_type < cur_mod_->types.size() && cur_mod_->types[ft.elem_type].kind == TypeKind::Pointer) {
                     out_count = static_cast<uint32_t>(ft.count);
                     out_elem_tid = ft.elem_type;
@@ -2352,7 +2361,7 @@ private:
     }
 
     PointerRef resolve_resource_array_ptr_load(const PointerRef &arr_ptr, nir_def *off, uint32_t pointee_tid) {
-        const uint32_t count = std::min<uint32_t>(std::max(1u, arr_ptr.array_length), 64u);
+        const uint32_t count = std::min<uint32_t>(std::max(1u, arr_ptr.array_length), kMaxResourceArray);
         uint64_t bo = 0;
         if (eval_const_u64(off, bo)) {
             const uint32_t ei = static_cast<uint32_t>(bo / 8u);
@@ -2396,11 +2405,11 @@ private:
             }
             return;
         }
-        if (t.kind == TypeKind::Array && t.count > 0 && t.count <= 64u) {
+        if (t.kind == TypeKind::Array && t.count > 0 && t.count <= kMaxResourceArray) {
             const uint32_t esz = cur_mod_->type_size_bytes(t.elem_type);
             const uint32_t eal = cur_mod_->type_align_bytes(t.elem_type);
             const uint32_t stride = (eal > 1u) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
-            for (uint64_t ei = 0; ei < t.count && out.size() < 64u; ++ei) {
+            for (uint64_t ei = 0; ei < t.count && out.size() < 256u; ++ei) {
                 collect_type_ptr_offsets(t.elem_type, base_off + ei * stride, out, depth + 1u);
             }
         }
@@ -3701,7 +3710,7 @@ private:
                     handled = true;
                     const uint32_t count = std::min<uint32_t>(
                         std::max(1u, arg.array_length > 1u ? arg.array_length : (p_arr_cnt > 0u ? p_arr_cnt : 1u)),
-                        64u);
+                        kMaxResourceArray);
                     AirArgMeta base_arg = arg;
                     base_arg.array_length = 1u;
                     const uint32_t leaf_tid = pt_is_res_arr ? p_elem_tid : (pt_is_ptr ? ptid : tid);
@@ -5474,7 +5483,7 @@ private:
             return true;
         }
         if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Array &&
-            cur_mod_->types[res_tid].count <= 64u) {
+            cur_mod_->types[res_tid].count <= kMaxResourceArray) {
             out.is_agg = true;
             const AirType &at = cur_mod_->types[res_tid];
             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
@@ -5735,7 +5744,7 @@ private:
                 if (ptr.is_promoted_lsu_ssbo) {
                     idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_COHERENT);
                 } else if (ptr.is_promoted_tp_argbuf || ptr.address_space == 2u ||
-                           !module_has_device_writes_ || is_cfg_ro_direct) {
+                           no_device_writes() || is_cfg_ro_direct) {
                     idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
                 }
                 idx.align_mul = std::max(4u, align);
@@ -5877,7 +5886,7 @@ private:
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
             const enum gl_access_qualifier gacc = ptr.is_constant_space
                 ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
-                : (!(ptr.access & NM_AIR_ACCESS_WRITE)
+                : (tuned_passes_ && !(ptr.access & NM_AIR_ACCESS_WRITE)
                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
                        : static_cast<enum gl_access_qualifier>(0));
             nir_def *v = nullptr;
@@ -5986,7 +5995,7 @@ private:
             const bool can_reorder_tp =
                 !ptr.is_promoted_lsu_ssbo &&
                 ((ptr.address_space == 2u) || ptr.is_promoted_tp_argbuf ||
-                 !module_has_device_writes_ || is_cfg_ro_direct);
+                 no_device_writes() || is_cfg_ro_direct);
             if (ptr.is_promoted_lsu_ssbo) {
                 // TP-saturated Fragment shader promoted SSBO: omit ACCESS_CAN_REORDER and tag
                 // ACCESS_COHERENT so Mesa ir3 routes through LSU `ldib.b.untyped.1d.*` (hardware
@@ -6332,7 +6341,7 @@ private:
             if (target_offs.empty() && glsl_type_is_array(ptr.local_var->type)) {
                 const uint32_t total_bytes = glsl_get_length(ptr.local_var->type) * 4u;
                 const uint32_t ptr_stride = 8u;
-                if (total_bytes >= ptr_stride && total_bytes / ptr_stride <= 64u) {
+                if (total_bytes >= ptr_stride && total_bytes / ptr_stride <= kMaxResourceArray) {
                     for (uint32_t so = 0; so + ptr_stride <= total_bytes; so += ptr_stride) {
                         target_offs.push_back(so);
                     }
@@ -8568,6 +8577,14 @@ private:
             return true;
         }
 
+        // rasterization_rate_map_decoder: (position, the map's data, layer). supportsRasterizationRateMapWithLayerCount: is NO,
+        // so nothing is ever drawn at another rate and a position on the screen is the position in the picture.
+        if ((name == "air.map_screen_to_physical_coordinates.v2f32.p2i8.i32" ||
+             name == "air.map_physical_to_screen_coordinates.v2f32.p2i8.i32") && !args.empty() && args[0].ssa) {
+            out.ssa = args[0].ssa;
+            return true;
+        }
+
         // Render-target raster sample count query (MSL get_num_samples() -> air.get_num_samples{.i32,.i16})
         if (name == "air.get_num_samples.i32" || name == "air.get_num_samples.i16" ||
             name == "air.get_num_samples") {
@@ -10143,6 +10160,12 @@ private:
                 if (om.kind == AirOutputKind::Position) {
                     idx.base = position_first ? 0 : static_cast<int>(next_vout++);
                     idx.io_semantics.location = VARYING_SLOT_POS;
+                    if (om.invariant) { // nir_propagate_invariant() follows variables
+                        nir_variable *position = nir_local_variable_create(b_.impl, glsl_vector_type(GLSL_TYPE_FLOAT, nc), "invariant position");
+                        position->data.invariant = has_invariant_position_ = true;
+                        nir_store_var(&b_, position, v, wrmask);
+                        v = nir_load_var(&b_, position);
+                    }
                 } else {
                     idx.base = static_cast<int>(next_vout++);
                     if (om.kind == AirOutputKind::PointSize) {
@@ -10828,7 +10851,7 @@ private:
                 const uint32_t nwords = (total_b + 3u) / 4u;
                 res.ptr.local_var = create_temp_var(glsl_array_type(glsl_uint_type(), nwords, 0), "alloca_raw");
                 res.ptr.local_elem_stride = 4;
-                if (alloc_count <= 64u) {
+                if (alloc_count <= kMaxResourceArray) {
                     std::vector<uint64_t> poffs;
                     for (uint32_t ai = 0; ai < alloc_count && poffs.size() < 256u; ++ai) {
                         collect_type_ptr_offsets(atid, static_cast<uint64_t>(ai) * elem_stride, poffs);
@@ -12532,7 +12555,7 @@ private:
                                     const uint64_t dkey = pre_alloca_key(dp);
                                     for (const auto &sp : src_bases) {
                                         if (sp.kind == PtrKind::Texture || sp.kind == PtrKind::Sampler || sp.is_resource_array_ptr) {
-                                            const uint32_t cnt = std::min<uint32_t>(std::max(1u, sp.array_length), 64u);
+                                            const uint32_t cnt = std::min<uint32_t>(std::max(1u, sp.array_length), kMaxResourceArray);
                                             for (uint64_t off = 0; off + 8u <= nbytes; off += 8u) {
                                                 PrePtrSummary esum;
                                                 if (sp.is_resource_array_ptr) {
@@ -12913,7 +12936,7 @@ private:
                             if (base_p.is_resource_array_ptr &&
                                 (base_p.kind == PtrKind::Texture || base_p.kind == PtrKind::Sampler ||
                                  base_p.kind == PtrKind::DeviceBuffer || base_p.kind == PtrKind::ConstantBuffer)) {
-                                const uint32_t cnt = std::min<uint32_t>(std::max(1u, base_p.array_length), 64u);
+                                const uint32_t cnt = std::min<uint32_t>(std::max(1u, base_p.array_length), kMaxResourceArray);
                                 const bool exact_arr_off = is_const_off && (an.ptr_templates.count(root_vid) != 0u &&
                                     an.ptr_templates[root_vid].is_resource_array_ptr);
                                 if (exact_arr_off) {
@@ -13380,7 +13403,7 @@ private:
                     }
                     if (dyn_offs.empty() && glsl_type_is_array(lvar->type)) {
                         const uint32_t total_bytes = glsl_get_length(lvar->type) * 4u;
-                        if (total_bytes >= 8u && total_bytes / 8u <= 64u) {
+                        if (total_bytes >= 8u && total_bytes / 8u <= kMaxResourceArray) {
                             for (uint32_t so = 0; so + 8u <= total_bytes; so += 8u) dyn_offs.push_back(so);
                         }
                     }

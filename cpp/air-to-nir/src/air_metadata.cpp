@@ -395,6 +395,8 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
         ++i;
         if (key == "air.position") {
             out.kind = AirOutputKind::Position;
+        } else if (key == "air.invariant") {
+            out.invariant = true;
         } else if (key == "air.vertex_output") {
             out.kind = AirOutputKind::VertexOutput;
             std::string tag;
