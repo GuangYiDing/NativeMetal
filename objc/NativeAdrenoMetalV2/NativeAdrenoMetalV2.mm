@@ -14106,6 +14106,7 @@ static inline uint32_t nm_v2_map_render_fence_stages(MTLRenderStages stages) {
 
 #include "NMV2BinaryArchive.h"
 #include "NMV2IOCommandQueue.h"
+
 static inline bool nm_v2_log_fast_sync_objc() {
     static const bool sLog = []() {
         const char *e = getenv("NATIVE_METAL_LOG_FAST_SYNC");
@@ -44161,6 +44162,15 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
 }
 
+// A `new...` method of the superclass.
+template <typename... Args>
+static id nm_v2_device_superclass_new(id device, SEL sel, Args... args) {
+    Class superCls = nm_v2_device_superclass();
+    if (!superCls || ![superCls instancesRespondToSelector:sel]) return nil;
+    struct objc_super sup = { device, superCls };
+    return CFBridgingRelease(((void *(*)(struct objc_super *, SEL, Args...))objc_msgSendSuper)(&sup, sel, args...));
+}
+
 // What the device says about argument buffers: 2 = tier 2, 1 = tier 1, 0 = tier 1 with supportsArgumentBuffers NO and no
 // samplers. Shaders read them the same way in every case (nm_v2_argbuf_lowering). It is 2 but for WindowServer on gen8, which
 // keeps 0. On gen8 NATIVE_METAL_ARGBUF_TIER=0|1|2 sets it for one process, the boot word nm-argbuf-tier=0|1 for all.
@@ -53033,6 +53043,30 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
     }
     return nil;
+}
+
+// Fast resource loading (NMV2IOCommandQueue.h).
+- (id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)descriptor error:(NSError **)error {
+    if (nm_v2_io_queue_on()) return nm_v2_new_io_queue((id<MTLDevice>)self, descriptor, error);
+    return nm_v2_device_superclass_new(self, @selector(newIOCommandQueueWithDescriptor:error:), descriptor, error);
+}
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error {
+    if (nm_v2_io_queue_on()) return nm_v2_new_io_file(url, error);
+    return nm_v2_device_superclass_new(self, @selector(newIOFileHandleWithURL:error:), url, error);
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url error:(NSError **)error {
+    return [self newIOFileHandleWithURL:url error:error];
+}
+- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url
+                            compressionMethod:(MTLIOCompressionMethod)method
+                                        error:(NSError **)error {
+    if (nm_v2_io_queue_on()) return nm_v2_new_compressed_io_file(error);
+    return nm_v2_device_superclass_new(self, @selector(newIOFileHandleWithURL:compressionMethod:error:), url, method, error);
+}
+- (id<MTLIOFileHandle>)newIOHandleWithURL:(NSURL *)url
+                        compressionMethod:(MTLIOCompressionMethod)method
+                                    error:(NSError **)error {
+    return [self newIOFileHandleWithURL:url compressionMethod:method error:error];
 }
 
 // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /
