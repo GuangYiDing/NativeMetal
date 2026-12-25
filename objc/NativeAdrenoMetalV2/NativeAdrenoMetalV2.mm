@@ -1060,6 +1060,15 @@ static inline BOOL nm_v2_is_depth_ubwc_format(uint16_t fmt) {
     return NO;
 }
 
+// Colour formats that name blue first. In memory that is a component swap; a tiled surface has none, there the hardware
+// keeps red first for every format.
+static inline BOOL nm_v2_is_blue_first_format(uint16_t fmt) {
+    return fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB || fmt == NM_FMT_BGR10A2_UNORM;
+}
+static inline BOOL nm_v2_is_red_first_format(uint16_t fmt) {
+    return fmt == NM_FMT_RGBA8_UNORM || fmt == NM_FMT_RGBA8_UNORM_SRGB || fmt == NM_FMT_RGB10A2_UNORM;
+}
+
 static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_R8_UINT:
@@ -1195,6 +1204,15 @@ static inline uint32_t nm_v2_map_blend_factor(MTLBlendFactor f) {
     }
 }
 
+// The target has no alpha, but what it is stored in has: the destination's alpha counts as 1. (The alpha that is written
+// is never seen.)
+static void nm_v2_blend_with_opaque_target(NmV2RenderPipelineMrtState &ms) {
+    for (uint8_t *f : {&ms.src_rgb_factor, &ms.dst_rgb_factor}) {
+        if (*f == NM_BLEND_DST_ALPHA) *f = NM_BLEND_ONE;
+        else if (*f == NM_BLEND_ONE_MINUS_DST_ALPHA || *f == NM_BLEND_SRC_ALPHA_SATURATED) *f = NM_BLEND_ZERO;
+    }
+}
+
 static inline uint32_t nm_v2_map_blend_op(MTLBlendOperation op) {
     switch (op) {
         case MTLBlendOperationSubtract:        return NM_BLEND_OP_SUBTRACT;
@@ -1202,6 +1220,20 @@ static inline uint32_t nm_v2_map_blend_op(MTLBlendOperation op) {
         case MTLBlendOperationMin:             return NM_BLEND_OP_MIN;
         case MTLBlendOperationMax:             return NM_BLEND_OP_MAX;
         default:                               return NM_BLEND_OP_ADD;
+    }
+}
+
+static inline bool nm_v2_vertex_format_is_integer(uint32_t fmt) {
+    switch (fmt) {
+        case NM_VTX_FMT_UCHAR: case NM_VTX_FMT_UCHAR2: case NM_VTX_FMT_UCHAR3: case NM_VTX_FMT_UCHAR4:
+        case NM_VTX_FMT_CHAR: case NM_VTX_FMT_CHAR2: case NM_VTX_FMT_CHAR3: case NM_VTX_FMT_CHAR4:
+        case NM_VTX_FMT_USHORT: case NM_VTX_FMT_USHORT2: case NM_VTX_FMT_USHORT3: case NM_VTX_FMT_USHORT4:
+        case NM_VTX_FMT_SHORT: case NM_VTX_FMT_SHORT2: case NM_VTX_FMT_SHORT3: case NM_VTX_FMT_SHORT4:
+        case NM_VTX_FMT_UINT: case NM_VTX_FMT_UINT2: case NM_VTX_FMT_UINT3: case NM_VTX_FMT_UINT4:
+        case NM_VTX_FMT_INT: case NM_VTX_FMT_INT2: case NM_VTX_FMT_INT3: case NM_VTX_FMT_INT4:
+            return true;
+        default:
+            return false;
     }
 }
 
@@ -17896,6 +17928,21 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         }
         return;
     }
+    std::unique_ptr<uint8_t, decltype(&free)> half(nullptr, &free);
+    if (__builtin_expect(nm_v2_xr10_stored_half(self), 0)) {
+        if (!pixelBytes || region.size.width == 0 || region.size.height == 0 || region.size.depth == 0) return;
+        half.reset(nm_v2_xr10_new_region(self, region));
+        if (!half || !nm_xr10_region((uint64_t)_desc.pixelFormat, true, region.size.width, region.size.height, region.size.depth,
+                                     (uint8_t *)pixelBytes, bytesPerRow, bytesPerImage, half.get())) {
+            nm_v2_oslog_err("replaceRegion: wide-colour upload refused %lux%lux%lu bytesPerRow=%lu bytesPerImage=%lu",
+                            (unsigned long)region.size.width, (unsigned long)region.size.height,
+                            (unsigned long)region.size.depth, (unsigned long)bytesPerRow, (unsigned long)bytesPerImage);
+            return;
+        }
+        pixelBytes = half.get();
+        bytesPerRow = region.size.width * 8u;
+        bytesPerImage = bytesPerRow * region.size.height;
+    }
     // UBWC 4.0 uploads stage through the GPU blit below, exactly like TILED_6_3
     // (the block's own guards still refuse Private/Memoryless/purged cases, so a
     // Private UBWC texture keeps the old no-op). Switch off keeps the old early refusal and
@@ -18240,6 +18287,31 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
+    if (__builtin_expect(!nm_v2_xr10_stored_half(self), 1)) {
+        [self _getStoredBytes:pixelBytes bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage
+                   fromRegion:region mipmapLevel:level slice:slice];
+        return;
+    }
+    if (!pixelBytes || region.size.width == 0 || region.size.height == 0 || region.size.depth == 0) return;
+    std::unique_ptr<uint8_t, decltype(&free)> half(nm_v2_xr10_new_region(self, region), &free);
+    if (half) {
+        [self _getStoredBytes:half.get() bytesPerRow:region.size.width * 8u
+                bytesPerImage:region.size.width * 8u * region.size.height
+                   fromRegion:region mipmapLevel:level slice:slice];
+    }
+    if (!half || !nm_xr10_region((uint64_t)_desc.pixelFormat, false, region.size.width, region.size.height, region.size.depth,
+                                 (uint8_t *)pixelBytes, bytesPerRow, bytesPerImage, half.get())) {
+        nm_v2_oslog_err("getBytes: wide-colour readback refused %lux%lux%lu bytesPerRow=%lu bytesPerImage=%lu",
+                        (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.size.depth,
+                        (unsigned long)bytesPerRow, (unsigned long)bytesPerImage);
+    }
+}
+- (void)_getStoredBytes:(void *)pixelBytes
+            bytesPerRow:(NSUInteger)bytesPerRow
+          bytesPerImage:(NSUInteger)bytesPerImage
+             fromRegion:(MTLRegion)region
+            mipmapLevel:(NSUInteger)level
+                  slice:(NSUInteger)slice {
     if (_desc && _desc.sampleCount > 1) {
         // An MSAA texture cannot be read back directly (resolve first). Refuse loudly
         // instead of leaving the caller buffer untouched with no signal.
@@ -18646,13 +18718,19 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
     const bool xr10View = _xr10FP16 && parentFmt == NM_FMT_RGBA16_FLOAT &&
         pixelFormat == _desc.pixelFormat && nm_v2_xr10::usesFP16(pixelFormat);
-    const uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
+    uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
-        : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
-                          : (isPvrtcView
-                             ? (uint16_t)(nm_v2_pvrtc_is_srgb(pixelFormat) ? NM_FMT_RGBA8_UNORM_SRGB : NM_FMT_RGBA8_UNORM)
-                             : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat)));
-    if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) {
+        : (isX24Stencil8View ? (uint16_t)NM_FMT_X24S8_UINT
+           : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
+                             : (isPvrtcView
+                                ? (uint16_t)(nm_v2_pvrtc_is_srgb(pixelFormat) ? NM_FMT_RGBA8_UNORM_SRGB : NM_FMT_RGBA8_UNORM)
+                                : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat))));
+    if (nm_v2_xr10_half_on(nm_v2_device_chip_id(_device))) {
+        const NmXr10View xr = nm_xr10_view((uint64_t)pixelFormat, (uint64_t)_desc.pixelFormat, parentFmt == NM_FMT_RGBA16_FLOAT);
+        if (xr != NM_XR10_VIEW_NOT_OURS) viewFmt = (xr == NM_XR10_VIEW_AS_PARENT) ? parentFmt : (uint16_t)NM_FMT_NONE;
+    }
+    if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE ||
+        !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), viewFmt)) {
         NM_V2_XR10_EVENT(_device, 4, pixelFormat, _desc.width, _desc.height, _bytesPerRow, parentFmt);
         nm_v2_oslog_err("newTextureView:%lu -> nil (unmapped_fmt view=%u parent=%u parentMtl=%lu)",
                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt,
@@ -31450,6 +31528,14 @@ static const NMV2PassSlotLayout &nm_v2_pass_slot_layout(void) {
     return sLayout;
 }
 
+static inline bool nm_v2_format_has_depth(uint16_t fmt) {
+    return fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+           fmt == NM_FMT_DEPTH24_STENCIL8;
+}
+static inline bool nm_v2_format_has_stencil(uint16_t fmt) {
+    return fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || fmt == NM_FMT_DEPTH24_STENCIL8;
+}
+
 static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     if (__builtin_expect(!tex->_descPodValid && tex->_desc != nil, 0)) {
         MTLTextureDescriptor *d = tex->_desc;
@@ -33804,6 +33890,15 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture on mismatched MSAA or depth/stencil texture is unsupported");
+            }
+            return;
+        }
+        // nm-xr10-apps: between half-float and the 10-bit codes of an imported surface the blit engine would convert, but by
+        // its own scale, code / 1023.
+        if (__builtin_expect(s->_nmPixelFormat != d->_nmPixelFormat && (nm_v2_xr10_stored_half(s) || nm_v2_xr10_stored_half(d)), 0)) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toTexture: a wide-colour (XR10) texture is stored as half-float");
             }
             return;
         }
@@ -39305,10 +39400,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             pipeDesc = _pipeline->_descTemplate;
             pipeDesc.cull_mode = _cullMode;
             pipeDesc.front_facing_cw = _frontFacingCw;
+            if (mrt0Stored != NM_FMT_NONE) pipeDesc.mrt0_format = mrt0Stored;
             const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
             const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
             bnd.pipe_desc = &pipeDesc;
-            bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+            bnd.mrt_ext = !madeForTarget ? &xr10Ext : (_pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr);
             bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
             bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
             bnd.vs_pvt_id = vsPvt.token_id;
@@ -39334,7 +39430,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.binning_vfd_dst_regid = nullptr;
             bnd.binning_vs_id = 0ULL;
             bnd.binning_sds_bo_id = 0ULL;
-            if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+            if (madeForTarget && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
                 const BOOL hasBinningOverride =
                     (sdsDevSt != nil &&
                      _pipeline->_binningSdsSlab && _pipeline->_binningSdsVa != 0ULL &&
@@ -42476,8 +42572,25 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (BOOL)supportsTextureSwizzle { return YES; }
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsBGR10A2 { return YES; }
-- (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
-- (BOOL)supportsExtendedYUVFormats { return YES; }
+// BGR10_XR{,_sRGB} are mapped on gen8 (NM_A840_XR10, Mesa fd6_format_table.c:211), but
+// BGRA10_XR{,_sRGB} have no Turnip fd6 hw format (64-bit 10-bit), so the extended-XR10 answer
+// stays the superclass answer on gen8 rather than claiming both. A window that asks for wide colour gets it all the same,
+// as half-float (nm_v2_install_layer_formats).
+- (BOOL)supportsExtendedXR10Formats {
+    return nm_v2_device_is_gen8(self) ? nm_v2_device_superclass_bool(self, _cmd) : NM_V2_ADVERTISE_EXTENDED_XR10;
+}
+// NM_A840_YUV: the biplanar path is live on every chip (IOSurface fourccs
+// '420v'/'420f' -> NM_FMT_YCBCR_420V/420F, 'x420'/'xf20' -> NM_FMT_YCBCR_P010 with R16/RG16
+// plane views; newTextureWithDescriptor:iosurface:plane:). On gen8 with the switch on the
+// extended answer follows exactly that mapped set (the 10-bit formats ride the P010 planes);
+// =0 (and A7XX) keep the answers at 24f03b2. Owned (non-IOSurface) multi-plane allocation
+// stays unsupported and fail-closed, as at HEAD.
+- (BOOL)supportsExtendedYUVFormats {
+    if (!nm_v2_device_is_gen8(self)) return YES;
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (nm_v2_a840_yuv_enabled(st ? st->_devInfo.chip_id : 0u)) return YES;
+    return nm_v2_device_superclass_bool(self, _cmd);
+}
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
 - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
 - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
@@ -44249,13 +44362,25 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     }
     const uint64_t rawSlice = (uint64_t)bpr * (uint64_t)alignedRows;
     const uint64_t bpi = (layers > 1) ? ((rawSlice + 4095ULL) & ~4095ULL) : rawSlice;
-    return [self newLinearTextureWithDescriptor:desc offset:0 bytesPerRow:bpr bytesPerImage:(NSUInteger)bpi];
+    return [self _newLinearTextureWithDescriptor:desc storedAs:fmt offset:0 bytesPerRow:bpr
+                                   bytesPerImage:(NSUInteger)bpi];
 }
 
+// Asked for by a program, which gives the row length: the picture is stored in the format it names, wide colour as 10-bit codes.
 - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                           offset:(NSUInteger)offset
                                      bytesPerRow:(NSUInteger)bytesPerRow
                                    bytesPerImage:(NSUInteger)bytesPerImage {
+    return [self _newLinearTextureWithDescriptor:desc storedAs:nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat)
+                                          offset:offset bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
+}
+
+// `fmt` is the format the picture is stored in; the row length has to be one of that format.
+- (id<MTLTexture>)_newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                         storedAs:(uint16_t)fmt
+                                           offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)bytesPerRow
+                                    bytesPerImage:(NSUInteger)bytesPerImage {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
     // Phase 3 Layer 5: allow 1x/2x/4x MSAA (8x on gen8 per NM_A840_MSAA8); Contract 7 rejects
@@ -44263,8 +44388,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     const uint32_t chipId = nm_v2_state_chip_id(st);
     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    if (fmt == NM_FMT_NONE || (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
+    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(chipId, fmt) ||
+        !nm_v2_a840_sample_count_allowed(chipId, fmt, reqSampleCount) ||
+        (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
         return nil;
     }
@@ -49312,6 +49438,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         mrtExt.mrts[i].alpha_blend_op = NM_BLEND_OP_ADD;
     }
     uint32_t mrtCount = 0u;
+    uint32_t xr10Mask = 0u;
     for (NSUInteger i = 0; i < 8; ++i) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
@@ -49346,6 +49473,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ms.src_alpha_factor = (uint8_t)nm_v2_map_blend_factor(ca.sourceAlphaBlendFactor);
         ms.dst_alpha_factor = (uint8_t)nm_v2_map_blend_factor(ca.destinationAlphaBlendFactor);
         ms.alpha_blend_op = (uint8_t)nm_v2_map_blend_op(ca.alphaBlendOperation);
+        if (__builtin_expect(xr10, 0)) {
+            xr10Mask |= 1u << i;
+            if (!nm_xr10_alpha((uint64_t)ca.pixelFormat)) nm_v2_blend_with_opaque_target(ms);
+        }
         uint32_t regid = fsFn->_fsMrtRegid[i];
         if (i == 0 && regid == 0xFCu && fsFn->_psOutputRegid != 0xFCu) {
             regid = fsFn->_psOutputRegid;
@@ -49921,6 +50052,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_fsPvtMemBO = fsPvtBO;
     pso->_descTemplate = tpl;
     pso->_mrtExt = mrtExt;
+    pso->_xr10Mask = xr10Mask;
     // #237.2: ALWAYS pass mrtExt (including mrt_count == 0 for depth-only PSOs) so pm4-a740
     // explicitly zeroes all 8 MRTs and never leaks stale MRT0..7 state across PSO switches!
     pso->_hasMrtExt = YES;
@@ -51230,7 +51362,84 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
-@implementation NativeAdrenoMetalDevice
+// Wrap a fully initialized NMV2DeviceState in a fresh `NMV2MetalDevice` instance.
+static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+    Class cls = nm_v2_metal_device_class();
+    if (!cls || !state) {
+        return nil;
+    }
+    id deviceObj = [[cls alloc] init];
+    if (!deviceObj) {
+        return nil;
+    }
+    state->_device = deviceObj;
+    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    nm_v2_fill_base_limits(deviceObj);
+    return deviceObj;
+}
+
+// nm-xr10-apps: a window that asks for wide colour. QuartzCore gives a CAMetalLayer an XR10 format only on a device that
+// answers supportsExtendedXR10Formats and raises an exception otherwise, which ends the program. The layer gets half-float
+// instead, the format of extended-range windows on every Mac; its pictures are then ordinary half-float surfaces.
+//
+// The setter also gives a layer whose program has set no colour space the default one of the format: extended sRGB for an XR10
+// format, extended linear sRGB for half-float. The program's values are the coded ones; taken as linear light they are far too
+// bright (0.50 is shown as 0.74). So such a layer gets extended sRGB, as the setter would do it: as a default, which the
+// next change of the format replaces.
+static const void *nm_v2_extended_srgb(void) {
+    // One for the process. The bundle does not link CoreGraphics; QuartzCore, which has CAMetalLayer, does.
+    static const void *const space = []() -> const void * {
+        const auto create = (const void *(*)(CFStringRef))dlsym(RTLD_DEFAULT, "CGColorSpaceCreateWithName");
+        const auto name = (const CFStringRef *)dlsym(RTLD_DEFAULT, "kCGColorSpaceExtendedSRGB");
+        return create && name ? create(*name) : nullptr;
+    }();
+    return space;
+}
+static void (*gNMV2LayerSetPixelFormat)(id, SEL, NSUInteger) = nullptr;
+static void nm_v2_layer_set_pixel_format(id layer, SEL sel, NSUInteger asked) {
+    if (__builtin_expect(!nm_xr10_is((uint64_t)asked), 1)) {
+        gNMV2LayerSetPixelFormat(layer, sel, asked);
+        return;
+    }
+    gNMV2LayerSetPixelFormat(layer, sel, (NSUInteger)kNmMtlRGBA16Float);
+    const BOOL ownSpace = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("nonDefaultColorspace"));
+    const void *const space = ownSpace ? nullptr : nm_v2_extended_srgb();
+    if (space)
+        ((void (*)(id, SEL, const void *, BOOL))objc_msgSend)(layer, sel_registerName("setColorspace:nonDefault:"), space, NO);
+    // A picture without alpha covers what is behind it; half-float has an alpha the program does not know of.
+    if (!nm_xr10_alpha((uint64_t)asked))
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setOpaque:"), YES);
+    static std::atomic<bool> sFirst{false};
+    if (!sFirst.exchange(true, std::memory_order_relaxed)) {
+        os_log(nm_v2_os_log(),
+               "nmv2-xr10 first wide-colour window of this process: asked for format %lu, gets half-float, has a colour space of its own: %u",
+               (unsigned long)asked, ownSpace ? 1u : 0u);
+    }
+}
+static BOOL nm_v2_install_layer_formats(Class layer) {
+    if (!layer) return NO;   // a program without windows
+    static std::atomic<bool> sDone{false};
+    static const struct { const char *name, *types; } kUsed[] = {
+        {"setPixelFormat:", "v24@0:8Q16"},
+        {"nonDefaultColorspace", "B16@0:8"},
+        {"setColorspace:nonDefault:", "v28@0:8^{CGColorSpace=}16B24"},
+    };
+    for (const auto &used : kUsed) {
+        Method method = class_getInstanceMethod(layer, sel_registerName(used.name));
+        const char *types = method ? method_getTypeEncoding(method) : nullptr;
+        if (types && strcmp(types, used.types) == 0) continue;
+        nm_v2_oslog_err("nmv2-xr10 wide-colour windows stay as they are: -%s is %s", used.name, types ? types : "missing");
+        return NO;
+    }
+    if (sDone.exchange(true)) return YES;
+    Method m = class_getInstanceMethod(layer, sel_registerName(kUsed[0].name));
+    gNMV2LayerSetPixelFormat = (void (*)(id, SEL, NSUInteger))method_getImplementation(m);
+    method_setImplementation(m, (IMP)nm_v2_layer_set_pixel_format);
+    return YES;
+}
+
+@implementation NM_V2_DEVICE_CLASS
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
 #if TARGET_OS_OSX
@@ -51257,19 +51466,8 @@ static Class nm_v2_metal_device_class(void) {
     if (!state) {
         return nil;
     }
-    Class cls = nm_v2_metal_device_class();
-    if (!cls) {
-        return nil;
-    }
-    id deviceObj = [[cls alloc] init];
-    if (!deviceObj) {
-        return nil;
-    }
-    state->_device = deviceObj;
-    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    nm_v2_fill_base_limits(deviceObj);
-    return (NativeAdrenoMetalDevice *)deviceObj;
+    if (nm_v2_xr10_half_on(state->_devInfo.chip_id)) (void)nm_v2_install_layer_formats(objc_getClass("CAMetalLayer"));
+    return (NM_V2_DEVICE_CLASS *)nm_v2_make_metal_device(state);
 }
 @end
 
@@ -51280,6 +51478,10 @@ extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t r
     NMV2DeviceState *state = nm_v2_state(device);
     if (state) state->_registryID = registryID;
 }
+
+
+// nm-xr10-apps: what a device does to QuartzCore's CAMetalLayer, done to a class of the test.
+extern "C" BOOL nm_v2_host_test_install_layer_formats(Class layer) { return nm_v2_install_layer_formats(layer); }
 
 extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId) {
     NMV2DeviceState *state = nm_v2_state(device);
