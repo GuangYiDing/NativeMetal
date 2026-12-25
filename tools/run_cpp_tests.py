@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from run_a8xx_tests import run_a8xx_tests
+
 
 def _find_cffdump() -> Path | None:
     for env_key in ("NM_CFFDUMP", "CFFDUMP"):
@@ -710,6 +712,7 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     run_pm4_a740_tests(repo_root)
+    run_a8xx_tests(repo_root)
     run_compiler_shim_tests(repo_root)
     return 0
 

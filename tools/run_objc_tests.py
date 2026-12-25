@@ -4,7 +4,7 @@
 
 The test binary links:
   * `native-metal-v2-ffi` built with `--features host-mock` (Rust `MockXnuTransport`, NOP-IB submits),
-  * the pm4-a740 sources,
+  * the pm4-a740 and pm4-a8xx sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
@@ -35,6 +35,18 @@ PM4_SOURCES = (
     "src/gmem_a740.cpp",
     "src/ubwc_a740.cpp",
     "src/descriptors_a740.cpp",
+)
+
+# The A8XX command emitter and descriptors, which the front end uses for gen8 chips.
+GEN8_SOURCES = (
+    "cpp/pm4-a8xx/src/ib_writer_a8xx.cpp",
+    "cpp/pm4-a8xx/src/emitter_a8xx.cpp",
+    "cpp/pm4-a8xx/src/sysmem_3d_a8xx.cpp",
+    "cpp/pm4-a8xx/src/gmem_a8xx.cpp",
+    "cpp/pm4-a8xx/src/ubwc_a8xx.cpp",
+    "cpp/pm4-a8xx/src/texture_words_a8xx.cpp",
+    "cpp/pm4-a8xx/src/descriptors_a8xx.cpp",
+    "cpp/pm4-a830/src/descriptors_a830.cpp",
 )
 
 AIR_SOURCES = (
@@ -122,6 +134,8 @@ def main() -> int:
             f"-I{repo_root / 'schema/include'}",
             f"-I{pm4_dir / 'include'}",
             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
+            f"-I{repo_root / 'cpp/pm4-a8xx/include'}",
+            f"-I{repo_root / 'cpp/pm4-a830/include'}",
             f"-I{objc_dir}",
             *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
         ]
@@ -131,6 +145,10 @@ def main() -> int:
         for src_rel in PM4_SOURCES:
             obj = td_path / (Path(src_rel).stem + ".o")
             run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
+            objs.append(str(obj))
+        for src_rel in GEN8_SOURCES:
+            obj = td_path / (Path(src_rel).stem + ".o")
+            run(clang + ["-c", str(repo_root / src_rel), "-o", str(obj)])
             objs.append(str(obj))
         for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm"):
             obj = td_path / (src.stem + ".o")
@@ -193,7 +211,13 @@ def main() -> int:
                 str(bin_path),
             ]
         )
-        run([str(bin_path)])
+        failed = []
+        for chip in ("a740",):
+            print(f"== mock device {chip}", flush=True)
+            if subprocess.run([str(bin_path)], env={**os.environ, "NM_V2_MOCK_DEVICE": chip}).returncode != 0:
+                failed.append(chip)
+        if failed:
+            raise SystemExit(f"FAIL: runtime tests on the mock device {', '.join(failed)}")
     return 0
 
 
