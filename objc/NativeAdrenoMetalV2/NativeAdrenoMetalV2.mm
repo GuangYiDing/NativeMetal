@@ -145,9 +145,11 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -474,7 +476,10 @@ private:
         : name_(name ? name : "nmv2-realtime-executor"),
           adoptRtPolicy_(adoptRtPolicy),
           qos_(qos),
-          fixedImportance_(fixedImportance) {}
+          fixedImportance_(fixedImportance) {
+        // Only the submit executor of a render server (adopting executor) follows the reference thread.
+        adoptSched_ = adoptRtPolicy && encodeSchedOn() && name_.find("rt-submit") != std::string::npos;
+    }
 
     bool start() {
         pthread_attr_t attr;
@@ -535,6 +540,7 @@ private:
                 attemptedKind = toApply.kind;
                 if (applyToCurrentThread(toApply)) adoptedKind_.store(toApply.kind, std::memory_order_release);
             }
+            if (adoptSched_) adoptSchedRef();
             @autoreleasepool {
                 task();
                 task = nil;
@@ -542,10 +548,31 @@ private:
         }
     }
 
+    // Apply the reference thread's POSIX policy and priority once its sequence number moved (this thread only).
+    void adoptSchedRef() {
+        const uint32_t seq = gEncodeSchedRef.seq.load(std::memory_order_acquire);
+        if (seq == schedSeq_) return;
+        schedSeq_ = seq;
+        if (adoptedKind_.load(std::memory_order_acquire) == ThreadRtPolicy::kTimeConstraint) return;
+        const int policy = gEncodeSchedRef.policy.load(std::memory_order_relaxed);
+        if (policy < 0) return;
+        sched_param param{};
+        param.sched_priority = gEncodeSchedRef.priority.load(std::memory_order_relaxed);
+        const int rc = pthread_setschedparam(pthread_self(), policy, &param);
+        int effective = -1;
+        int effectivePolicy = 0;
+        sched_param got{};
+        if (rc == 0 && pthread_getschedparam(pthread_self(), &effectivePolicy, &got) == 0) effective = got.sched_priority;
+        (rc == 0 ? gEncodeSchedRef.adopted : gEncodeSchedRef.refused).fetch_add(1u, std::memory_order_relaxed);
+        nm_v2_encode_sched_log("adopt", name_.c_str(), policy, param.sched_priority, rc, effective);
+    }
+
     std::string name_;
     bool adoptRtPolicy_{true};
     qos_class_t qos_{QOS_CLASS_USER_INTERACTIVE};
-    int32_t fixedImportance_{-1};
+    int32_t fixedImportance_{-1};  // >= 0 -> fixed priority base 31 + this (max 32)
+    bool adoptSched_{false};       // follow gEncodeSchedRef (rt-submit executor, switch on)
+    uint32_t schedSeq_{0};         // last gEncodeSchedRef.seq applied (executor thread only)
     pthread_t thread_{};
     NMV2Lock lock_{};
     std::deque<dispatch_block_t> tasks_;
@@ -1890,6 +1917,56 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
 }
 
+static bool nm_v2_encode_sched_on(void) { return nm_v2_rt_sync::encodeSchedOn(); }
+static std::atomic<uint32_t> g_nmv2_wb_qprio_forwards{0};
+// per-queue priority forwarding (AdrenoMetal b51b7f8, MIT; method only, written fresh): the Metal queues of a
+// process share one hardware priority, so the device is given the most urgent request of every live queue, counting
+// each queue's defaults, and a queue that lowers its request or is destroyed releases its share. The order of
+// urgency is the Metal one (5, 4, 0, 1, 2, then 3); 3 is not a foreground priority. Without the switch the last
+// setter wins, as before. Host-tested by the markers below.
+// BEGIN nm-queue-prio-agg
+struct NMV2QueuePrioAgg {
+    struct Request {
+        uint32_t fg = 2u;
+        uint32_t bg = 3u;
+    };
+    static bool valid(uint32_t p, bool background) { return p < 6u && (background || p != 3u); }
+    void add(Request r) {
+        ++counts_[0][r.fg];
+        ++counts_[1][r.bg];
+    }
+    void remove(Request r) {
+        if (counts_[0][r.fg]) --counts_[0][r.fg];
+        if (counts_[1][r.bg]) --counts_[1][r.bg];
+    }
+    Request aggregate() const {
+        static const uint32_t order[] = {5u, 4u, 0u, 1u, 2u, 3u};
+        Request out;
+        for (uint32_t p : order)
+            if (counts_[0][p]) {
+                out.fg = p;
+                break;
+            }
+        for (uint32_t p : order)
+            if (counts_[1][p]) {
+                out.bg = p;
+                break;
+            }
+        return out;
+    }
+    uint32_t queues() const {
+        uint32_t n = 0;
+        for (uint32_t p = 0; p < 6u; ++p) n += counts_[0][p];
+        return n;
+    }
+
+private:
+    uint32_t counts_[2][6]{};
+};
+// END nm-queue-prio-agg
+static NMV2QueuePrioAgg gNMV2QueuePrioAgg;
+static std::mutex gNMV2QueuePrioLock;
+
 // Display hold, process side. With nm-displayhold=1 the render server's display thread (WindowServer main thread)
 // takes a ticket from the kernel before a commitAndWaitUntilSubmitted, commits through the submit queue and returns before
 // the driver has the frame's work, so Core Animation's next frame overlaps the runtime's work of this one. The kernel's
@@ -2023,6 +2100,15 @@ static inline void nm_v2_t1_null_tex_desc(uint32_t out[16]) {
 static inline void nm_v2_t1_null_smp_desc(uint32_t out[16]) {
     const NmA740SamplerDescParams p{};
     (void)nm_chip_pack_sampler_descriptor(nm_v2_desc_chip(), &p, out);
+}
+
+static void nm_v2_note_present_skip(const char *where, uint32_t n) {
+    static std::atomic<uint32_t> sSkipped{0u};
+    const uint32_t before = sSkipped.fetch_add(n, std::memory_order_relaxed);
+    const uint32_t total = before + n;
+    if (total <= 8u || (before / 64u) != (total / 64u)) {
+        os_log(nm_v2_os_log(), "nmv2-present-skip %{public}s: n=%u total=%u", where, (unsigned)n, (unsigned)total);
+    }
 }
 
 // Log each distinct (code, message) error once per process, so a refusal is visible even when the
@@ -4841,6 +4927,28 @@ static bool nm_v2_name_iosurfaces_on(void) {
     return on && nm_chip_is_gen8(nm_v2_desc_chip());   // the gen7 kernels have not been tested with the names
 }
 
+// Around questions for the addresses of a surface. A surface is mapped into the process as long as it is referenced, so
+// the lock is only the way out for one that shows no address without it.
+struct NMV2IoSurfaceAddressScope {
+    explicit NMV2IoSurfaceAddressScope(IOSurfaceRef surface) : _surface(surface) {
+        if (nm_v2_name_iosurfaces_on() && IOSurfaceGetBaseAddress(surface)) return;
+        rc = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+        _locked = (rc == kIOReturnSuccess);
+    }
+    ~NMV2IoSurfaceAddressScope() { end(); }
+    void end() {
+        if (_locked) IOSurfaceUnlock(_surface, kIOSurfaceLockReadOnly, nullptr);
+        _locked = false;
+    }
+    NMV2IoSurfaceAddressScope(const NMV2IoSurfaceAddressScope &) = delete;
+    NMV2IoSurfaceAddressScope &operator=(const NMV2IoSurfaceAddressScope &) = delete;
+
+    IOReturn rc = kIOReturnSuccess;
+
+private:
+    IOSurfaceRef _surface;
+    bool _locked = false;
+};
 // (word on only): render pipelines whose binning pass runs ir3's stripped binning VS, those that keep
 // the full VS there (the stripped variant failed the producer's rule), and binning compiles that failed.
 static std::atomic<uint64_t> g_nm_v2_binvs_strip_used{0};
@@ -10071,6 +10179,28 @@ nmv2_ios_root_unlocked:
 - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                             outFence:(uint64_t *)outFence {
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
+    // The CPU time of a commit, from here to the return of the commit call (import seeds,
+    // the plan, the PM4 emit and the kernel submit; not the GPU's work), per process: commits, mean, longest, and
+    // how many took 2 ms or more and 8 ms or more. Logged with the nmv2-pass-emit cadence as
+    //   nmv2-commit-time on=1 commits=<n> mean_us=<us> max_us=<us> over2ms=<n> over8ms=<n>
+    // NATIVE_METAL_DISABLE_COMMIT_TIME=1 (one process) or the boot word nm-commit-time=0 (every process) turn the
+    // two clock reads off; the line then says on=0 once with zeros.
+    static const bool sCommitTimeOn = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_COMMIT_TIME", "nm-commit-time=0");
+    static std::atomic<uint64_t> sCommitTimeN{0ULL}, sCommitTimeSumNs{0ULL}, sCommitTimeMaxNs{0ULL};
+    static std::atomic<uint64_t> sCommitTimeOver2{0ULL}, sCommitTimeOver8{0ULL};
+    const uint64_t commitT0Ns = sCommitTimeOn ? nm_v2_uptime_ns() : 0ULL;
+    auto recordCommitTime = [commitT0Ns]() {
+        if (!sCommitTimeOn) return;
+        const uint64_t t1 = nm_v2_uptime_ns();
+        const uint64_t dt = (t1 > commitT0Ns) ? (t1 - commitT0Ns) : 0ULL;
+        sCommitTimeN.fetch_add(1ULL, std::memory_order_relaxed);
+        sCommitTimeSumNs.fetch_add(dt, std::memory_order_relaxed);
+        uint64_t cur = sCommitTimeMaxNs.load(std::memory_order_relaxed);
+        while (dt > cur && !sCommitTimeMaxNs.compare_exchange_weak(cur, dt, std::memory_order_relaxed)) {
+        }
+        if (dt >= 2000000ULL) sCommitTimeOver2.fetch_add(1ULL, std::memory_order_relaxed);
+        if (dt >= 8000000ULL) sCommitTimeOver8.fetch_add(1ULL, std::memory_order_relaxed);
+    };
     _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
     static dispatch_once_t cpuTagOnce;
     static BOOL cpuTagDisabled = NO;
@@ -10182,6 +10312,7 @@ nmv2_ios_root_unlocked:
     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
         if (crc == NM_V2_OK) {
+            recordCommitTime();
             logPassEmitPeriodic();
             const uint64_t nowNs = nm_v2_uptime_ns();
             const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
@@ -10263,6 +10394,7 @@ nmv2_ios_root_unlocked:
         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
     }
     if (crc == NM_V2_OK) {
+        recordCommitTime();
         logPassEmitPeriodic();
         const uint64_t nowNs = nm_v2_uptime_ns();
         const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
@@ -13291,14 +13423,8 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
 - (uint64_t)labelTraceID;
 @end
 
-@interface NMV2Fence : NMV2Object <MTLFence> {
-@public
-    __weak id<MTLDevice> _device;
-    std::atomic<uint32_t> _lastSignalStages;
-}
-@property(copy, nullable) NSString *label;
-@end
-
+// Render-fence stage mapping for scoped MTLFence (upstream 8a563a8): a vertex-only
+// fence scopes to VERTEX; every other stage set scopes to the full render set.
 static inline uint32_t nm_v2_map_render_fence_stages(MTLRenderStages stages) {
     if (stages == MTLRenderStageVertex) {
         return NM_V2_STAGE_VERTEX;
@@ -13306,6 +13432,14 @@ static inline uint32_t nm_v2_map_render_fence_stages(MTLRenderStages stages) {
     return NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT |
            NM_V2_STAGE_COLOR_OUTPUT | NM_V2_STAGE_DEPTH_STENCIL;
 }
+
+@interface NMV2Fence : NMV2Object <MTLFence> {
+@public
+    __weak id<MTLDevice> _device;
+    std::atomic<uint32_t> _lastSignalStages;
+}
+@property(copy, nullable) NSString *label;
+@end
 
 #include "NMV2BinaryArchive.h"
 #include "NMV2IOCommandQueue.h"
@@ -13733,8 +13867,12 @@ struct NMV2ThreadPtrScope {
     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
     std::atomic<uint32_t> _pendingCpuBlitCount;          // Live CBs on this queue holding >= 1 kNMV2SegCpuBlit segment
     NSUInteger _maxCommandBufferCount;
+    NSCondition *_placesCond;             // a leaf lock; nil: the count is not enforced (nm_v2_cb_limit_on)
+    NSUInteger _placesTaken;              // command buffers made and neither completed nor dropped
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
+    NMV2QueuePrioAgg::Request _prioReq;   // what this queue has counted in gNMV2QueuePrioAgg
+    BOOL _prioRegistered;
     pid_t _responsiblePid;
     int _backgroundTrackingPID;
     BOOL _isOpenGLQueue;
@@ -13761,6 +13899,8 @@ struct NMV2ThreadPtrScope {
 - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
 - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
 - (NSUInteger)getBackgroundGPUPriority;
+- (void)_forwardPriority;                         // the queue's priority to the device (aggregated with the switch)
+- (void)_prioSyncUnregister:(BOOL)unregister;
 - (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPriority;
 - (void)setResponsibleProcess:(pid_t)pid;
 - (void)setCompletionQueue:(dispatch_queue_t)queue;
@@ -13768,6 +13908,7 @@ struct NMV2ThreadPtrScope {
 - (void)setSubmissionQueue:(dispatch_queue_t)queue;
 - (dispatch_queue_t)commitQueue;
 - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
+- (BOOL)_nmWsWaitForPendingSubmitsUntilNs:(uint64_t)deadlineNs;
 - (BOOL)_isOnSubmitQueue;
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
 - (void)_drainSubmitWorker;
@@ -14246,6 +14387,10 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (NMV2TransientBO *)_allocDescArenaSliceBytes:(size_t)poolBytes
                                      outOffset:(uint64_t *)outOffset;
 - (void)_executeCommitOnSubmitQueue;
+- (void)_markScheduledOnSubmit;
+- (BOOL)_displayHoldTake;                        // YES with a ticket
+- (void)_displayHoldPace;
+- (void)_displayHoldRelease:(BOOL)submitted;     // end (submitted) or abandon an open ticket
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers;
 - (void)_runCommitTimeUboCopies;
 - (void)_t1EncoderBegan:(BOOL)parallel;
@@ -14968,6 +15113,7 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex, BOOL *ou
     __unsafe_unretained NMV2Texture *base = tex;
     while (base->_parentTexture) base = base->_parentTexture;
     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
+    if (everySurface) return YES;
     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
@@ -25875,6 +26021,7 @@ static bool nm_v2_cb_limit_on(void) {
 - (void)dealloc {
     if (_rtSubmitExecutor) _rtSubmitExecutor->stop();
     if (_rtCallbackExecutor) _rtCallbackExecutor->stop();
+    [self _prioSyncUnregister:YES];   // (no-op without the switch)
 }
 static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (NMV2TransientBO *)_takeQueueOqScratchBo {
@@ -25929,6 +26076,25 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (BOOL)_isOnSubmitQueue {
     if (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self) return YES;
     return (_rtSubmitExecutor && _rtSubmitExecutor->isCurrentThread()) ? YES : NO;
+}
+// Wait until nothing of this queue is ready or running on the submit path (bounded by deadlineNs on
+// CLOCK_UPTIME_RAW). NO when the deadline passed first; YES at once on the submit thread itself.
+- (BOOL)_nmWsWaitForPendingSubmitsUntilNs:(uint64_t)deadlineNs {
+    if ([self _isOnSubmitQueue]) return YES;
+    BOOL drained = YES;
+    [_queueCond lock];
+    while (_submitExecuting || _readyToSubmit.count > 0) {
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (nowNs >= deadlineNs) {
+            drained = NO;
+            break;
+        }
+        _queueCondWaiters += 1u;
+        [_queueCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:(double)(deadlineNs - nowNs) * 1e-9]];
+        _queueCondWaiters -= 1u;
+    }
+    [_queueCond unlock];
+    return drained;
 }
 // Caller holds `_queueCond`.
 - (void)_scheduleSubmitDrainLocked {
@@ -26157,6 +26323,32 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (void)removeInternalResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
     [self removeResidencySets:residencySets count:count];
 }
+- (void)_prioSyncUnregister:(BOOL)unregister {
+    if (!nm_v2_encode_sched_on()) return;
+    NMV2DeviceState *st = nm_v2_state(_device);   // weak: nil when the device is gone, then only the count is released
+    NMV2QueuePrioAgg::Request effective;
+    uint32_t live = 0;
+    {
+        std::lock_guard<std::mutex> lk(gNMV2QueuePrioLock);
+        if (_prioRegistered) gNMV2QueuePrioAgg.remove(_prioReq);
+        _prioRegistered = NO;
+        if (!unregister) {
+            _prioReq.fg = (uint32_t)_gpuPriority;
+            _prioReq.bg = (uint32_t)_bgPriority;
+            gNMV2QueuePrioAgg.add(_prioReq);
+            _prioRegistered = YES;
+        }
+        effective = gNMV2QueuePrioAgg.aggregate();
+        live = gNMV2QueuePrioAgg.queues();
+        if (!st || !st->_dev) return;
+        (void)nm_v2_device_set_priority(st->_dev, effective.fg, effective.bg);
+    }
+    const uint32_t n = g_nmv2_wb_qprio_forwards.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n <= 8u || (n & 255u) == 0u) {
+        os_log(nm_v2_os_log(), "nmv2-wb-qprio forward #%u fg=%u bg=%u queues=%u%{public}s", n, effective.fg, effective.bg, live,
+               unregister ? " (queue released)" : "");
+    }
+}
 - (BOOL)setGPUPriority:(NSUInteger)priority {
     return [self setGPUPriority:priority offset:0];
 }
@@ -26164,10 +26356,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     (void)offset;
     if (priority == 3 || priority > 5) return NO;
     _gpuPriority = priority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
+    [self _forwardPriority];
     return YES;
 }
 - (NSUInteger)getGPUPriority { return _gpuPriority; }
@@ -26178,10 +26367,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     (void)offset;
     if (priority > 5) return NO;
     _bgPriority = priority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
+    [self _forwardPriority];
     return YES;
 }
 - (NSUInteger)getBackgroundGPUPriority { return _bgPriority; }
@@ -26189,10 +26375,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (priority == 3 || priority > 5 || bgPriority > 5) return NO;
     _gpuPriority = priority;
     _bgPriority = bgPriority;
-    NMV2DeviceState *st = nm_v2_state(_device);
-    if (st && st->_dev) {
-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
-    }
+    [self _forwardPriority];
     return YES;
 }
 - (pid_t)responsibleProcess { return _responsiblePid; }
@@ -26652,29 +26835,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 @end
 
-static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
-static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
-
-static void nm_v2_ws_register_queue(id queue) {
-    if (!queue || !nm_v2_is_window_server_proc()) return;
-    os_unfair_lock_lock(&gNmWsQueuesLock);
-    if (!gNmWsQueues) {
-        gNmWsQueues = [NSHashTable weakObjectsHashTable];
-    }
-    [gNmWsQueues addObject:(NMV2CommandQueue *)queue];
-    os_unfair_lock_unlock(&gNmWsQueuesLock);
-}
-
-static void nm_v2_ws_drain_pending_submits(void) {
-    NSArray<NMV2CommandQueue *> *queues = nil;
-    os_unfair_lock_lock(&gNmWsQueuesLock);
-    if (gNmWsQueues && gNmWsQueues.count > 0) {
-        queues = [gNmWsQueues allObjects];
-    }
-    os_unfair_lock_unlock(&gNmWsQueuesLock);
-    for (NMV2CommandQueue *q in queues) {
-        [q _waitForPendingSubmissions];
-    }
+// A residency set names what shaders reach, not what they write. The set of a CAMetalLayer has all its drawables, and with
+// each of them "written" by every submission, whoever waits for the last writer of a surface (IOSurfaceLock, the display)
+// would wait for the newest frame. The encoders record what they write themselves. Found by the OnePlus Pad 2 Pro port
+// (yzddmr6 972d7242, which drops the write; here it stays a possible one, for the CPU's caches).
+static bool nm_v2_residency_may_write_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RESIDENCY_MAY_WRITE", "nm-residency-may-write=0");
+    return on;
 }
 
 static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
@@ -26707,6 +26874,177 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
             }
         }
     }
+}
+
+// WindowServer commit offload (UniXNU/NativeMetal PR #75 3706d81e, BSD-2-Clause-Patent).
+// Inside CAWindowServerDisplay -beginExternalUpdate:usingSoftwareRenderer: .. -finishExternalUpdate:withFlags:
+// debugInfo:, a WindowServer main-thread command buffer is handed to the queue's real-time submit executor instead
+// of being prepared + submitted inline, so batch prepare, PM4 emit and the kernel submit run beside the main thread
+// while it encodes the next pass. The finish hook waits for every registered WindowServer queue's submit path to be
+// empty before CoreAnimation finishes the update, so the frame's work is submitted when the update ends.
+// Second core: no user-space pinning; the real-time submit thread is woken on an idle prime core by the kernel.
+// On gen7 the offload is the default (NM_V2_WS_INLINE_COMMIT=1 or NATIVE_METAL_WS_OFFLOAD=0 turns it off). On gen8 it is
+// default off (nm-ws-offload=1 or NATIVE_METAL_WS_OFFLOAD=1). The begin / finish hook itself is installed in every
+// WindowServer process, because nm-capskip (built in) and ca-free-wakeup need it, and only when the runtime finds
+static std::atomic<uint32_t> gNmWsDrainTimeouts{0};
+static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
+static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
+static os_unfair_lock gNmWsHookLock = OS_UNFAIR_LOCK_INIT;
+static int gNmWsInstallState = 0;  // 0 = not tried / class not loaded yet, 1 = done (hooked or refused); gNmWsHookLock
+static std::atomic<uint64_t> gNmWsUpdatesBegun{0};     // nm-capskip counters (nmv2-wscap)
+static std::atomic<uint64_t> gNmWsUpdatesFinished{0};
+static std::atomic<uint64_t> gNmWsCapLogLastNs{0};
+static constexpr uint64_t kNmWsDrainBoundNs = 100000000ULL;    // longest finish-hook wait per update
+
+static bool nm_v2_ws_offload_on(void) {
+    static const int forced = []() -> int {
+        if (!nm_v2_is_window_server_proc()) return 0;
+        const char *off = getenv("NM_V2_WS_INLINE_COMMIT");
+        if (off && off[0] != '\0' && off[0] != '0') return 0;
+        const char *e = getenv("NATIVE_METAL_WS_OFFLOAD");
+        return (e && (e[0] == '0' || e[0] == '1')) ? e[0] - '0' : -1;
+    }();
+    return forced >= 0 ? forced != 0 : !nm_chip_is_gen8(nm_v2_desc_chip());
+}
+
+static bool nm_v2_capskip_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSKIP", "nm-capskip=0");
+    return on;
+}
+// One cumulative line every 10 s in WindowServer, from the finish hook and from the two places that count a capture
+// wait (so captures on a still screen show up too):
+//   nmv2-wscap updates_begun=<n> updates_finished=<n> capwait_done=<n> capwait_skipped=<n> kept_thread=<n>
+//              kept_noupdate=<n> kept_stale=<n> kept_off=<n> wait_max_us=<n> wait_failed=<n> capskip=<0|1> hooked=<0|1>
+// capwait_done counts command buffers that waited for a capture write, capwait_skipped those that would have waited
+// and did not because every such write was inside a frame update. kept_* say why the waited buffers kept their wait
+// (another thread, no update open, an update 150 ms old or more, the rule off / not WindowServer); a buffer with
+// writes of two kinds counts in both. wait_max_us is the longest capture wait, wait_failed the waits that timed out
+// or failed.
+static void nm_v2_wscap_log_maybe(uint64_t nowNs) {
+    uint64_t last = gNmWsCapLogLastNs.load(std::memory_order_relaxed);
+    if (!nm_ws_capture_log_due(last, nowNs)) return;
+    if (!gNmWsCapLogLastNs.compare_exchange_strong(last, nowNs, std::memory_order_relaxed)) return;
+    os_log(nm_v2_os_log(),
+           "nmv2-wscap updates_begun=%llu updates_finished=%llu capwait_done=%llu capwait_skipped=%llu kept_thread=%llu "
+           "kept_noupdate=%llu kept_stale=%llu kept_off=%llu wait_max_us=%llu wait_failed=%llu capskip=%u hooked=%u",
+           (unsigned long long)gNmWsUpdatesBegun.load(std::memory_order_relaxed),
+           (unsigned long long)gNmWsUpdatesFinished.load(std::memory_order_relaxed),
+           (unsigned long long)gNmWsCapWaitsDone.load(std::memory_order_relaxed),
+           (unsigned long long)gNmWsCapWaitsSkipped.load(std::memory_order_relaxed),
+           (unsigned long long)gNmWsCapKeptOtherThread.load(std::memory_order_relaxed),
+           (unsigned long long)gNmWsCapKeptNoUpdate.load(std::memory_order_relaxed),
+           (unsigned long long)gNmWsCapKeptStale.load(std::memory_order_relaxed),
+           (unsigned long long)gNmWsCapKeptOff.load(std::memory_order_relaxed),
+           (unsigned long long)(gNmWsCapWaitMaxNs.load(std::memory_order_relaxed) / 1000ULL),
+           (unsigned long long)gNmWsCapWaitFailed.load(std::memory_order_relaxed), nm_v2_capskip_on() ? 1u : 0u,
+           gNmWsFinishHooked.load(std::memory_order_relaxed) ? 1u : 0u);
+}
+
+static void nm_v2_ws_drain_pending_submits(void) {
+    NSArray<NMV2CommandQueue *> *queues = nil;
+    os_unfair_lock_lock(&gNmWsQueuesLock);
+    if (gNmWsQueues.count > 0) queues = [gNmWsQueues allObjects];
+    os_unfair_lock_unlock(&gNmWsQueuesLock);
+    const uint64_t deadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + kNmWsDrainBoundNs;
+    for (NMV2CommandQueue *q in queues) {
+        if (![q _nmWsWaitForPendingSubmitsUntilNs:deadlineNs]) {
+            if (gNmWsDrainTimeouts.fetch_add(1u, std::memory_order_relaxed) == 0u) {
+                os_log(nm_v2_os_log(), "nmv2-ws-offload finish drain hit its %llu ms bound (first time)",
+                       (unsigned long long)(kNmWsDrainBoundNs / 1000000ULL));
+            }
+            break;
+        }
+    }
+}
+
+static bool nm_v2_ws_arg_scalar(Method m, unsigned idx) {
+    char t[16] = {0};
+    method_getArgumentType(m, idx, t, sizeof(t));
+    return t[0] != '\0' && strchr("fd{([", t[0]) == nullptr;
+}
+
+// Caller holds gNmWsHookLock.
+static void nm_v2_ws_install_update_hook_locked(void) {
+    if (gNmWsInstallState != 0) return;
+    Class display = objc_getClass("CAWindowServerDisplay");
+    if (!display) return;  // QuartzCore not loaded yet: the next WindowServer queue retries
+    gNmWsInstallState = 1;
+    static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
+    static SEL finishSel = sel_registerName("finishExternalUpdate:withFlags:debugInfo:");
+    Method begin = class_getInstanceMethod(display, beginSel);
+    Method finish = class_getInstanceMethod(display, finishSel);
+    char ret[16] = {0};
+    if (finish) method_getReturnType(finish, ret, sizeof(ret));
+    const bool beginOk = begin && method_getNumberOfArguments(begin) == 4;
+    const bool finishOk = beginOk && finish && method_getNumberOfArguments(finish) == 5 &&
+                          (ret[0] == 'B' || ret[0] == 'c') && nm_v2_ws_arg_scalar(finish, 2) &&
+                          nm_v2_ws_arg_scalar(finish, 3) && nm_v2_ws_arg_scalar(finish, 4);
+    if (!finishOk) {
+        os_log(nm_v2_os_log(), "nmv2-ws-offload skipped: CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo: "
+                               "absent or its ABI differs (begin=%d finish=%d ret=%s)",
+               begin ? 1 : 0, finish ? 1 : 0, ret);
+    }
+    if (!beginOk) return;
+    static auto beginOriginal =
+        reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+    method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
+        gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
+                                 std::memory_order_relaxed);
+        gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+        gNmWsInExternalUpdate.store(true, std::memory_order_release);
+        gNmWsUpdatesBegun.fetch_add(1u, std::memory_order_relaxed);
+        if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+            gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return beginOriginal(selfObj, beginSel, update, software);
+    }));
+    gNmWsBeginHooked.store(true, std::memory_order_release);
+    if (!finishOk) return;
+    static auto finishOriginal =
+        reinterpret_cast<BOOL (*)(id, SEL, void *, uint64_t, uint64_t)>(method_getImplementation(finish));
+    method_setImplementation(finish, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint64_t flags,
+                                                                       uint64_t debugInfo) {
+        const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
+        const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+        if (nm_v2_ws_offload_on()) nm_v2_ws_drain_pending_submits();
+        gNmWsInExternalUpdate.store(false, std::memory_order_release);
+        gNmWsUpdatesFinished.fetch_add(1u, std::memory_order_relaxed);
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (prof) {
+            gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
+            gNmCpuProf.wsFinishDrainNs.fetch_add(nowNs - t0, std::memory_order_relaxed);
+        }
+        nm_v2_wscap_log_maybe(nowNs);
+        return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+    }));
+    gNmWsFinishHooked.store(true, std::memory_order_release);
+    os_log(nm_v2_os_log(), "nmv2-wscap hook: CAWindowServerDisplay begin/finishExternalUpdate hooked (capskip=%u)",
+           nm_v2_capskip_on() ? 1u : 0u);
+}
+// true: WindowServer tells us when an update begins.
+static bool nm_v2_ws_install_update_hook(void) {
+    os_unfair_lock_lock(&gNmWsHookLock);
+    nm_v2_ws_install_update_hook_locked();
+    os_unfair_lock_unlock(&gNmWsHookLock);
+    return gNmWsBeginHooked.load(std::memory_order_acquire);
+}
+
+// Every WindowServer queue makes sure of the begin / finish hook (QuartzCore may not have been there when this library was
+// loaded); a queue whose buffers may be offloaded is also registered for the finish-hook drain.
+static void nm_v2_ws_register_queue(NMV2CommandQueue *q) {
+    if (!q || !nm_v2_is_window_server_proc()) return;
+    (void)nm_v2_ws_install_update_hook();
+    if (!nm_v2_ws_offload_on()) return;
+    static std::atomic<bool> sLogged{false};
+    if (!sLogged.exchange(true, std::memory_order_relaxed)) {
+        os_log(nm_v2_os_log(), "nmv2-ws-offload on (hooked=%u)", gNmWsFinishHooked.load(std::memory_order_relaxed) ? 1u : 0u);
+    }
+    os_unfair_lock_lock(&gNmWsQueuesLock);
+    if (!gNmWsQueues) gNmWsQueues = [NSHashTable weakObjectsHashTable];
+    [gNmWsQueues addObject:q];
+    os_unfair_lock_unlock(&gNmWsQueuesLock);
 }
 
 static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *, uint64_t, const char *, bool = false, bool * = nullptr);
@@ -27084,6 +27422,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
     if (!block) return;
+    [self _markScheduledOnSubmit];
     MTLCommandBufferHandler copied = [block copy];
     BOOL launchDrainer = NO;
     dispatch_queue_t cbQ = nil;
@@ -27131,6 +27470,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
 }
 - (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode param:(double)param {
     if (!drawable) return;
+    [self _markScheduledOnSubmit];
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return;
     }
@@ -28541,6 +28881,7 @@ static bool nm_v2_gpu_times_on(void) {
                                    waitCode:(int32_t)wrc
                                fenceRetired:(BOOL)fenceRetired
                                 deviceState:(NMV2DeviceState *)capturedState {
+    if (__builtin_expect(_holdTicket.load(std::memory_order_relaxed) != 0u, 0)) [self _displayHoldRelease:NO];
     if (shouldPresent && presents.count > 0) {
         static BOOL sForcePresentCpuSync = NO;
         static dispatch_once_t sPresentSyncOnce;
@@ -29378,6 +29719,11 @@ static bool nm_v2_gpu_times_on(void) {
         }
     }
 
+    // The frame's last kernel submission is made; end the display-hold ticket (abandon it when the command buffer
+    // failed). Idempotent: the completion path abandons a ticket that is still open.
+    if (__builtin_expect(_holdTicket.load(std::memory_order_relaxed) != 0u, 0)) {
+        [self _displayHoldRelease:(commitRc == NM_V2_OK && !hasExistingError)];
+    }
     // Fix one immutable callback queue per CB for both scheduled and completed phases so
     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
@@ -29444,10 +29790,18 @@ static bool nm_v2_gpu_times_on(void) {
         st && st->_presentQueue &&
         st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
         NSArray<NMV2PendingPresent *> *schedPresents = nil;
-        BOOL canSchedPresent = NO;
-        std::vector<uint32_t> candTokens;
-        NMV2_LOCK(self) {
-            if (_presentedDrawables.count > 0) {
+        // (UniXNU/NativeMetal PR #74 ade6b0b v244 _schedPresentLock / _inFlightScheduledTokens, BSD-2-Clause-Patent):
+        // a scheduled present leaves before the GPU has finished, so two of them for the same drawable, or more than 3 in
+        // flight (our CAMetalLayer maximumDrawableCount), can let the display latch a frame still being written or an old
+        // one. When this CB's drawables collide with the in-flight set (a token already there, or in-flight + new > 3) it
+        // takes the post-completion present path below instead; otherwise it registers its tokens (removed again when the
+        // CB completes, _deliverPresentsAndFinishCompletion). Built in (1); off (no guard): boot word nm-schedcap=0 or
+        // NATIVE_METAL_DISABLE_SCHEDCAP=1.
+        static const bool sSchedCap = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SCHEDCAP", "nm-schedcap=0");
+        BOOL schedGuardOk = YES;
+        if (sSchedCap) {
+            std::vector<uint32_t> candTokens;
+            NMV2_LOCK(self) {
                 for (NMV2PendingPresent *p in _presentedDrawables) {
                     uint32_t tok = 0u;
                     if (p->_texture) {
@@ -29458,29 +29812,40 @@ static bool nm_v2_gpu_times_on(void) {
                     candTokens.push_back(tok);
                 }
             }
-        }
-        if (!candTokens.empty()) {
-            std::lock_guard<std::mutex> lk(st->_schedPresentLock);
-            BOOL collision = (st->_inFlightScheduledTokens.size() + candTokens.size() > 3u);
-            if (!collision) {
+            if (!candTokens.empty()) {
+                static std::atomic<uint32_t> sSchedOk{0}, sSchedSame{0}, sSchedOver{0};
+                std::lock_guard<std::mutex> lk(st->_schedPresentLock);
+                BOOL sameDrawable = NO;
                 for (uint32_t tok : candTokens) {
-                    if (tok != 0u &&
-                        std::find(st->_inFlightScheduledTokens.begin(),
-                                  st->_inFlightScheduledTokens.end(), tok) !=
-                            st->_inFlightScheduledTokens.end()) {
-                        collision = YES;
+                    if (tok != 0u && std::find(st->_inFlightScheduledTokens.begin(), st->_inFlightScheduledTokens.end(), tok) !=
+                                         st->_inFlightScheduledTokens.end()) {
+                        sameDrawable = YES;
                         break;
                     }
                 }
-            }
-            if (!collision) {
-                for (uint32_t tok : candTokens) {
-                    st->_inFlightScheduledTokens.push_back(tok);
-                    _scheduledPresentTokens.push_back(tok);
+                const BOOL over = (st->_inFlightScheduledTokens.size() + candTokens.size() > 3u);
+                if (sameDrawable || over) {
+                    schedGuardOk = NO;
+                    const uint32_t nSame = sameDrawable ? sSchedSame.fetch_add(1u, std::memory_order_relaxed) + 1u
+                                                        : sSchedSame.load(std::memory_order_relaxed);
+                    const uint32_t nOver = (!sameDrawable && over) ? sSchedOver.fetch_add(1u, std::memory_order_relaxed) + 1u
+                                                                   : sSchedOver.load(std::memory_order_relaxed);
+                    const uint32_t nTot = nSame + nOver;
+                    if (nTot == 1u || (nTot & 63u) == 0u) {
+                        os_log(nm_v2_os_log(), "nmv2-schedcap collisions=%u same_drawable=%u over_cap=%u scheduled_ok=%u in_flight=%u",
+                               nTot, nSame, nOver, sSchedOk.load(std::memory_order_relaxed),
+                               (unsigned)st->_inFlightScheduledTokens.size());
+                    }
+                } else {
+                    for (uint32_t tok : candTokens) {
+                        st->_inFlightScheduledTokens.push_back(tok);
+                        _scheduledPresentTokens.push_back(tok);
+                    }
+                    sSchedOk.fetch_add(1u, std::memory_order_relaxed);
                 }
             }
         }
-        if (canSchedPresent) {
+        if (schedGuardOk) {
             NMV2_LOCK(self) {
                 if (_presentedDrawables.count > 0) {
                     schedPresents = [_presentedDrawables copy];
@@ -40666,6 +41031,8 @@ regularIndexed:
     if (_ended) return;
     NM_CPUPROF_SCOPE(kNmProfEndEnc);
     _ended = YES;
+    // Open until every path out of here has finished; the single-sample resolves below still record.
+    const NMV2T1EncoderEnd t1End{nm_v2_commit_wait_on() ? _cmdBuf : nil, NO};
     if (_pendingIndexedDrawCount > 0u) {
         (void)[self _flushPendingIndexedDraws];
     }
@@ -42748,12 +43115,11 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)iosurface {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !iosurface) return nil;
-    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-        return nil;
-    }
+    NMV2IoSurfaceAddressScope addresses(iosurface);
+    if (addresses.rc != kIOReturnSuccess) return nil;
     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
     const size_t allocSize = IOSurfaceGetAllocSize(iosurface);
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    addresses.end();
     if (!surfBase || allocSize == 0) return nil;
 
     const uint64_t pageSz = nm_v2_import_page_size();
@@ -42813,6 +43179,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     buf->_iosurface = iosurface;
     buf->_length = (NSUInteger)allocSize;
     buf->_options = MTLResourceStorageModeShared;
+    nm_v2_icb_buffer_made(buf);
     buf->_physRange = nm_v2_make_phys_range(
         surfId,
         (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL,
@@ -44025,11 +44392,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         (ycbcrFmt != NM_FMT_NONE) &&
         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
 
-    // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
-    // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
-    const IOReturn lockRc = IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr);
-    if (lockRc != kIOReturnSuccess) {
-        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)lockRc);
+    // Compute tight per-plane upper bounds (stopping before any higher plane!) before creating views or shadow
+    // copies (#179.4, #510).
+    NMV2IoSurfaceAddressScope addresses(iosurface);
+    if (addresses.rc != kIOReturnSuccess) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)addresses.rc);
         return nil;
     }
     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
@@ -44099,7 +44466,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
         }
     }
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    addresses.end();
 
     if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeWidth == 0 || planeHeight == 0) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
@@ -45064,7 +45431,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     const size_t planeCount = IOSurfaceGetPlaneCount(iosurface);
     if ((planeCount == 0 && plane != 0) || (planeCount > 0 && plane >= planeCount)) return nil;
-    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
+    NMV2IoSurfaceAddressScope addresses(iosurface);
+    if (addresses.rc != kIOReturnSuccess) return nil;
     void *surfBase = IOSurfaceGetBaseAddress(iosurface);
     void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
     const size_t bpr = (planeCount > 0) ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
@@ -45084,7 +45452,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             if (oRel < nextPlaneRel) nextPlaneRel = oRel;
         }
     }
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    addresses.end();
     if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) return nil;
 
     const uintptr_t surfAddr = (uintptr_t)surfBase;
@@ -51275,6 +51643,52 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
     }
     return base;
 }
+
+// The pool re-init counters, and a texture's own BO through the CPU (owned textures only).
+extern "C" void nm_v2_host_test_pool_reinit_stats(id<MTLDevice> device, uint64_t *outN, uint64_t *outUbwc,
+                                                  uint64_t *outBytes, uint64_t *outStale) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return;
+    if (outN) *outN = st->_diagPoolReinitN.load(std::memory_order_relaxed);
+    if (outUbwc) *outUbwc = st->_diagPoolReinitUbwc.load(std::memory_order_relaxed);
+    if (outBytes) *outBytes = st->_diagPoolReinitBytes.load(std::memory_order_relaxed);
+    if (outStale) *outStale = st->_diagPoolStaleN.load(std::memory_order_relaxed);
+}
+
+extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *outLen) {
+    if (outLen) *outLen = 0ULL;
+    if (![(id)tex isKindOfClass:[NMV2Texture class]]) return nullptr;
+    NMV2Texture *t = (NMV2Texture *)tex;
+    if (!t->_res.cpu_ptr || t->_ownedPoolAllocBytes == 0ULL) return nullptr;
+    const uint64_t len = (t->_res.size_bytes != 0ULL && t->_res.size_bytes < t->_ownedPoolAllocBytes)
+        ? t->_res.size_bytes
+        : t->_ownedPoolAllocBytes;
+    if (outLen) *outLen = len;
+    return t->_res.cpu_ptr;
+}
+
+// The render-encoder barrier counters (A840 only) and the drain switch as this process reads it.
+extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *outRt, BOOL *outOn) {
+    if (outBarriers) *outBarriers = g_nmv2RbBarriers.load(std::memory_order_relaxed);
+    if (outRt) *outRt = g_nmv2RbRtBarriers.load(std::memory_order_relaxed);
+    if (outOn) *outOn = nm_v2_rb_drain_enabled() ? YES : NO;
+}
+
+// The seal counters and the switch as this process reads it.
+extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *outUboWaits, uint64_t *outRsCommit,
+                                                  BOOL *outOn) {
+    if (outSeals) *outSeals = g_nmv2SealPasses.load(std::memory_order_relaxed);
+    if (outUboWaits) *outUboWaits = g_nmv2SealUboWaits.load(std::memory_order_relaxed);
+    if (outRsCommit) *outRsCommit = g_nmv2SealRsCommit.load(std::memory_order_relaxed);
+    if (outOn) *outOn = nm_v2_seal_writes_enabled() ? YES : NO;
+}
+// mid-CB signal routing counters and the switch.
+extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn) {
+    if (outRouted) *outRouted = g_nmv2SignalFifoRouted.load(std::memory_order_relaxed);
+    if (outDirect) *outDirect = g_nmv2SignalFifoDirect.load(std::memory_order_relaxed);
+    if (outOn) *outOn = nm_v2_signal_fifo_enabled() ? YES : NO;
+}
+// scheduled-present decision for a chip id, env override included.
 #endif
 
 #pragma clang diagnostic pop
