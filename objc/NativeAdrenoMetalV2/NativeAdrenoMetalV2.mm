@@ -160,6 +160,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -4468,6 +4469,13 @@ struct NMV2AirInFlightCompile {
     // memory-pressure trims of the idle BO pools, and the bytes they took out of the pools.
     std::atomic<uint64_t> _diagBoTrimEvents;
     std::atomic<uint64_t> _diagBoTrimBytes;
+    // Recycled texture BOs re-initialised (all, and the UBWC ones), their bytes; with the switch
+    // off, the recycled render targets handed out with their previous owner's contents and their bytes.
+    std::atomic<uint64_t> _diagPoolReinitN;
+    std::atomic<uint64_t> _diagPoolReinitUbwc;
+    std::atomic<uint64_t> _diagPoolReinitBytes;
+    std::atomic<uint64_t> _diagPoolStaleN;
+    std::atomic<uint64_t> _diagPoolStaleBytes;
     NSMutableArray<NMV2IoSurfaceRoot *> *_idleIoSurfaceLru;
     NSMutableArray<NMV2IoSurfaceRoot *> *_pendingDestroyIoSurfaceRoots;
     uint64_t _idleIoSurfaceBytes;
@@ -4653,6 +4661,7 @@ struct NMV2AirInFlightCompile {
 - (void)_respondToMemoryPressure;
 - (void)_notePoolTextureReuseBytes:(uint64_t)bytes ubwc:(BOOL)ubwc reinitialised:(BOOL)reinitialised;
 - (void)_reclaimGpuMemoryForAllocFailure;
+- (BOOL)_oomReliefForSite:(const char *)site;
 - (void)_trackVolatileResource:(id)res;
 - (void)_untrackVolatileResource:(id)res;
 - (void)_untrackVolatileResource:(id)res expectedGen:(uint64_t)expectedGen;
@@ -4959,23 +4968,54 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     const char *env = getenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
     return !(env && env[0] == '0');
 }
+// From UniXNU/NativeMetal PR #74 ade6b0b v348, BSD-2-Clause-Patent: a fullscreen CAMetalLayer app rotates three
+// drawables; at 3392x2400x4 B = 32.6 MB each that is 97.7 MiB, which the old 16 MiB idle cap of an app process could not
+// hold, so every frame paid BO_IMPORT + BO_MAP + a TLB invalidate + a cache clean. App processes now keep up to 128 MiB
+// of idle imports (per entry still <= 64 MiB), for 1.5 s, with 32 MiB evicting headroom; WindowServer is unchanged. Memory
+// pressure still empties the cache (existing sweep). Built in (1); off (the old 16 MiB / 750 ms / 16 MiB):
+// boot word nm-impcache=0 or NATIVE_METAL_DISABLE_IMPCACHE=1.
+static inline bool nm_v2_impcache_big(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_IMPCACHE", "nm-impcache=0");
+    return on;
+}
+// From yzddmr6 Pad2Pro SurfaceImportCache.h, MIT; method only: WindowServer looks an app's IOSurface up again every
+// frame and drops it again, so at release time the only reference left in the process is the import root's own (no
+// "external owner"), and the old rule destroyed the root at once and imported again next frame (BO_IMPORT + BO_MAP +
+// invalidates, the window-drag cost). An orphaned root is now kept idle like an owned one for up to 2 s (the idle TTL in
+// WindowServer becomes 2 s; the idle budget stays WindowServer's 160 MiB / 128 entries) and hits when the same surface
+// id, base and size come back. Our own retain keeps the IOSurface (and so its id) alive meanwhile, so no id can be
+// recycled under a cached root; a volatile surface is still never cached. WindowServer only. Built in (1); off: boot word
+// nm-impkeep=0 or NATIVE_METAL_DISABLE_IMPKEEP=1.
+static inline bool nm_v2_orphan_grace_on(void) {
+    static const bool on = nm_v2_is_window_server_proc() && nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_IMPKEEP", "nm-impkeep=0");
+    return on;
+}
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
     // v348: 3x rotating 3000x2120 fullscreen CAMetalLayer swapchain drawables require ~77 MiB;
     // the previous 16 MiB non-WindowServer cap forced BO_IMPORT+BO_MAP+TLBIASID+dc cvac every frame!
-    return nm_v2_is_window_server_proc() ? (256ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL);
+    if (nm_v2_is_window_server_proc()) {
+        return nm_chip_is_gen8(nm_v2_desc_chip()) ? (160ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+    }
+    return nm_v2_impcache_big() ? (128ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
-    return nm_v2_is_window_server_proc() ? (5000ULL * 1000ULL * 1000ULL) : (1500ULL * 1000ULL * 1000ULL);
+    if (nm_v2_is_window_server_proc()) {
+        if (!nm_chip_is_gen8(nm_v2_desc_chip())) return 5000ULL * 1000ULL * 1000ULL;
+        return nm_v2_orphan_grace_on() ? (2000ULL * 1000ULL * 1000ULL) : (1500ULL * 1000ULL * 1000ULL);
+    }
+    return nm_v2_impcache_big() ? (1500ULL * 1000ULL * 1000ULL) : (750ULL * 1000ULL * 1000ULL);
 }
 // v437: Grace TTL for cross-process app swapchain IOSurfaces in WindowServer whose process-local
 // CFGetRetainCount drops to 1 and IOSurfaceGetUseCount drops to 0 between frames while the
 // producer app (Weather, Safari, Finder, etc.) still owns and re-presents them 8-33ms later!
 // gen8 keeps them for the whole idle time (2 s), as it has run (see above).
 static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
-    return nm_v2_is_window_server_proc() ? (1000ULL * 1000ULL * 1000ULL) : 0ULL;
+    if (!nm_v2_orphan_grace_on()) return 0ULL;
+    return nm_chip_is_gen8(nm_v2_desc_chip()) ? (2000ULL * 1000ULL * 1000ULL) : (1000ULL * 1000ULL * 1000ULL);
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
+    if (nm_v2_is_window_server_proc() && !nm_chip_is_gen8(nm_v2_desc_chip())) return 64ULL * 1024ULL * 1024ULL;
+    return (nm_v2_is_window_server_proc() || nm_v2_impcache_big()) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
 }
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
@@ -5209,6 +5249,11 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     _diagOwnedPoolMisses.store(0ULL, std::memory_order_relaxed);
     _diagBoTrimEvents.store(0ULL, std::memory_order_relaxed);
     _diagBoTrimBytes.store(0ULL, std::memory_order_relaxed);
+    _diagPoolReinitN.store(0ULL, std::memory_order_relaxed);
+    _diagPoolReinitUbwc.store(0ULL, std::memory_order_relaxed);
+    _diagPoolReinitBytes.store(0ULL, std::memory_order_relaxed);
+    _diagPoolStaleN.store(0ULL, std::memory_order_relaxed);
+    _diagPoolStaleBytes.store(0ULL, std::memory_order_relaxed);
     _idleIoSurfaceLru = [[NSMutableArray alloc] init];
     _idleIoSurfaceBytes = 0ULL;
     _pendingDestroyIoSurfaceRoots = [[NSMutableArray alloc] init];
@@ -6426,6 +6471,18 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
                                               (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
                                               pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
         }
+    }
+    if (allocRc != NM_V2_OK && rootInfo.token_id == 0 &&
+        (allocRc == NM_V2_ERR_BACKEND || allocRc == NM_V2_ERR_PLAN) &&
+        [self _oomReliefForSite:"nocopy-import"]) {
+        // One more retry after the full reclaim (see _oomReliefForSite:)
+        effGpuAccess = effectiveWantRo ? 1u : 3u;
+        rootInfo = NmV2ResourceInfo{};
+        allocRc = nm_v2_resource_alloc_ex(_dev, NM_RES_BUFFER, pinBytes, 4096,
+                                          NM_FMT_NONE, NM_LAYOUT_LINEAR,
+                                          (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
+                                          pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
+        os_log(nm_v2_os_log(), "nmv2-oomretry site=nocopy-import result=%{public}s", allocRc == NM_V2_OK ? "ok" : "fail");
     }
     [self _endNoCopyHostImportReservation:noCopyRes
                        failedRollbackInfo:(allocRc != NM_V2_OK && rootInfo.token_id != 0) ? &rootInfo : nullptr];
@@ -8412,6 +8469,20 @@ nmv2_ios_root_unlocked:
                 _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
                 width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
         }
+    }
+    if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+        (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN) &&
+        [self _oomReliefForSite:"iosurface-import"]) {
+        // The idle-root purge above was not enough; reclaim the pools too and retry ONCE more.
+        [_ioSurfaceRootCond lock];
+        importEpoch = _ioSurfaceCacheEpoch;
+        [_ioSurfaceRootCond unlock];
+        effGpuAccess = effWantRo ? 1u : 3u;
+        rootInfo = NmV2ResourceInfo{};
+        rc = nm_v2_resource_alloc_ex(
+            _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
+            width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+        os_log(nm_v2_os_log(), "nmv2-oomretry site=iosurface-import result=%{public}s", rc == NM_V2_OK ? "ok" : "fail");
     }
     if (rc != NM_V2_OK) {
         if (rootInfo.token_id != 0) {
@@ -11314,6 +11385,11 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
         newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)wcProps);
         if (!newSurfs[i]) {
             newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)baseProps);
+        }
+        if (!newSurfs[i] && _st && [_st _oomReliefForSite:"gl-drawable-iosurface"]) {
+            // One retry after the reclaim freed something
+            newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)wcProps);
+            if (!newSurfs[i]) newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)baseProps);
         }
         if (!newSurfs[i]) {
             dropNew();
@@ -16682,7 +16758,13 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
     if (_desc) {
         if (_desc.storageMode == MTLStorageModeMemoryless) return MTLStorageModeMemoryless;
         if (_desc.storageMode == MTLStorageModePrivate) return MTLStorageModePrivate;
-        if (nm_v2_cpu_accessible_storage(_desc.storageMode)) return MTLStorageModeShared;
+        // A Shared texture keeps reporting Shared even in UBWC 4.0 (the CPU
+        // staging paths key on this); on gen8 switch-gated (NM_A840_SHARED_UBWC).
+        const uint32_t chip = nm_v2_device_chip_id(_device);
+        if (nm_v2_cpu_accessible_storage(_desc.storageMode) &&
+            (!nm_chip_is_gen8(chip) || nm_v2_a840_shared_ubwc_enabled(chip))) {
+            return MTLStorageModeShared;
+        }
     }
     return (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1))
         ? MTLStorageModePrivate
@@ -17419,6 +17501,13 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage {
     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
+        // Writing an immutable-GPU-RO or MSAA texture is a client bug; log loudly
+        // instead of silently dropping the upload (empty regions stay quiet no-ops).
+        if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+            nm_v2_oslog_err("replaceRegion: refused immutable=%d sampleCount=%lu (resolve first for MSAA)",
+                            _isImmutableGpuRo ? 1 : 0,
+                            _desc ? (unsigned long)_desc.sampleCount : 0UL);
+        }
         return;
     }
     if (_isPvrtcEmulated) {
@@ -17452,7 +17541,20 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         }
         return;
     }
+    // UBWC 4.0 uploads stage through the GPU blit below, exactly like TILED_6_3
+    // (the block's own guards still refuse Private/Memoryless/purged cases, so a
+    // Private UBWC texture keeps the old no-op). Switch off keeps the old early refusal and
+    // never falls into the direct-CPU memcpy path under a UBWC flag plane.
+    // Every staging-branch refusal below now logs loudly
+    // (Metal has no error channel here) instead of silently dropping the upload.
+    const uint32_t chip = nm_v2_device_chip_id(_device);
+    if (_layout == NM_LAYOUT_UBWC_4 && nm_chip_is_gen8(chip) && !nm_v2_a840_shared_ubwc_enabled(chip)) {
+        nm_v2_oslog_err("replaceRegion: UBWC4 staged upload refused (NM_A840_SHARED_UBWC off) level=%lu slice=%lu",
+                        (unsigned long)level, (unsigned long)slice);
+        return;
+    }
     if (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4) {
+        const BOOL isUbwc = (_layout == NM_LAYOUT_UBWC_4);
         BOOL purged = NO;
         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
         const BOOL isTiled3D = ((_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4) &&
@@ -17462,6 +17564,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             region.size.width == 0 || region.size.height == 0 || region.size.depth == 0 ||
             (!isTiled3D && (region.origin.z != 0 || region.size.depth != 1)) ||
             _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+                nm_v2_oslog_err("replaceRegion: staged upload refused layout=%s level=%lu slice=%lu originZ=%lu depth=%lu storageMode=%ld purged=%d",
+                                isUbwc ? "UBWC4" : "TILED_6_3", (unsigned long)level, (unsigned long)slice,
+                                (unsigned long)region.origin.z, (unsigned long)region.size.depth,
+                                _desc ? (long)_desc.storageMode : -1L, purged ? 1 : 0);
+            }
             return;
         }
         uint64_t dummyOff = 0;
@@ -17492,25 +17600,49 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         }
         const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
         NMV2FormatBlockInfo tbi{};
-        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.bytesPerBlock == 0u) return;
-        if (_layout == NM_LAYOUT_UBWC_4 && tbi.isCompressed) return;
+        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.bytesPerBlock == 0u || (isUbwc && tbi.isCompressed)) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused unsupported/compressed format fmt=%u layout=%s",
+                            (unsigned)fmt, isUbwc ? "UBWC4" : "TILED_6_3");
+            return;
+        }
         const uint32_t bw = tbi.blockW ? tbi.blockW : 1u;
         const uint32_t bh = tbi.blockH ? tbi.blockH : 1u;
         if (tbi.isCompressed && (((region.origin.x % bw) != 0u) || ((region.origin.y % bh) != 0u))) return;
         const uint64_t copyBx = ((uint64_t)region.size.width + (uint64_t)bw - 1ULL) / (uint64_t)bw;
         const uint64_t copyBy = ((uint64_t)region.size.height + (uint64_t)bh - 1ULL) / (uint64_t)bh;
-        if (copyBx == 0 || copyBy == 0 || copyBx > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) return;
+        if (copyBx == 0 || copyBy == 0 || copyBx > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused row overflow width=%lu fmt=%u",
+                            (unsigned long)region.size.width, (unsigned)fmt);
+            return;
+        }
         const uint64_t rowBytes = copyBx * (uint64_t)tbi.bytesPerBlock;
-        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) return;
-        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) return;
+        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused rowBytes overflow fmt=%u", (unsigned)fmt);
+            return;
+        }
+        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused bytesPerRow=%lu < rowBytes=%llu",
+                            (unsigned long)bytesPerRow, (unsigned long long)rowBytes);
+            return;
+        }
         const NSUInteger srcBpr = bytesPerRow ? bytesPerRow : (NSUInteger)rowBytes;
         const uint64_t srcRowsMinus1 = copyBy - 1ULL;
-        if (srcRowsMinus1 > 0ULL && (uint64_t)srcBpr > (UINT64_MAX - rowBytes) / srcRowsMinus1) return;
+        if (srcRowsMinus1 > 0ULL && (uint64_t)srcBpr > (UINT64_MAX - rowBytes) / srcRowsMinus1) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused source span overflow fmt=%u", (unsigned)fmt);
+            return;
+        }
         const uint64_t srcSliceSpan = srcRowsMinus1 * (uint64_t)srcBpr + rowBytes;
         const uint64_t srcBpi = bytesPerImage ? (uint64_t)bytesPerImage : ((uint64_t)srcBpr * copyBy);
-        if (region.size.depth > 1 && srcBpi < srcSliceSpan) return;
+        if (region.size.depth > 1 && srcBpi < srcSliceSpan) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused bytesPerImage=%llu < %llu",
+                            (unsigned long long)srcBpi, (unsigned long long)srcSliceSpan);
+            return;
+        }
         const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
-        if (stageBpr == 0 || copyBy > (UINT64_MAX / stageBpr)) return;
+        if (stageBpr == 0 || copyBy > (UINT64_MAX / stageBpr)) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused stage row overflow fmt=%u", (unsigned)fmt);
+            return;
+        }
         const uint64_t stageSliceBytes = stageBpr * copyBy;
         if (stageSliceBytes == 0 || (uint64_t)region.size.depth > (UINT64_MAX / stageSliceBytes)) {
             nm_v2_oslog_err("replaceRegion: staged upload refused stage image overflow fmt=%u", (unsigned)fmt);
@@ -17518,7 +17650,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         }
         const uint64_t stageBytes = stageSliceBytes * (uint64_t)region.size.depth;
         id<MTLDevice> devObj = _device;
-        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
+        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) {
+            nm_v2_oslog_err("replaceRegion: staged upload refused stageBytes=%llu (>256MiB staging cap or no device)",
+                            (unsigned long long)stageBytes);
+            return;
+        }
         id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
         if (!stage || !stage.contents) {
             nm_v2_oslog_err("replaceRegion tiled upload: staging buffer alloc failed bytes=%llu",
@@ -17750,9 +17886,26 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
     if (_desc && _desc.sampleCount > 1) {
+        // An MSAA texture cannot be read back directly (resolve first). Refuse loudly
+        // instead of leaving the caller buffer untouched with no signal.
+        if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+            nm_v2_oslog_err("getBytes: MSAA texture (sampleCount=%lu) cannot be read directly; resolve first",
+                            (unsigned long)_desc.sampleCount);
+        }
         return;
     }
     if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
+        // From PR #71 shape: UBWC and TILED_6_3 readback stages through a synchronous blit into a
+        // <=256MiB Shared staging buffer (never Depth32Float+Stencil8), so no CPU path ever memcpys a UBWC
+        // flag plane. every refusal below logs loudly, Metal has no error
+        // channel here, so the log is the signal. gen8 with NM_A840_SHARED_UBWC=0 refuses UBWC.
+        const BOOL isUbwc = (_layout == NM_LAYOUT_UBWC_4);
+        const uint32_t chip = nm_v2_device_chip_id(_device);
+        if (isUbwc && nm_chip_is_gen8(chip) && !nm_v2_a840_shared_ubwc_enabled(chip)) {
+            nm_v2_oslog_err("getBytes: UBWC4 staged readback refused (NM_A840_SHARED_UBWC off) level=%lu slice=%lu",
+                            (unsigned long)level, (unsigned long)slice);
+            return;
+        }
         BOOL purged = NO;
         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
         const BOOL isTiled3D = (_desc && _desc.textureType == MTLTextureType3D);
@@ -17761,6 +17914,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             region.size.width == 0 || region.size.height == 0 || region.size.depth == 0 ||
             (!isTiled3D && (region.origin.z != 0 || region.size.depth != 1)) ||
             _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+                nm_v2_oslog_err("getBytes: staged readback refused layout=%s level=%lu slice=%lu originZ=%lu depth=%lu storageMode=%ld purged=%d",
+                                isUbwc ? "UBWC4" : "TILED_6_3", (unsigned long)level, (unsigned long)slice,
+                                (unsigned long)region.origin.z, (unsigned long)region.size.depth,
+                                _desc ? (long)_desc.storageMode : -1L, purged ? 1 : 0);
+            }
             return;
         }
         uint64_t dummyOff = 0;
@@ -17782,38 +17941,68 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                      slice < nm_v2_total_slices_for_desc(_desc));
             inTexture = !(level != 0 || (slice != 0 && !allowSlice));
         }
-        const NSUInteger ld = isTiled3D
-            ? ((_desc.depth >> level) ? (_desc.depth >> level) : 1u)
-            : 1u;
-        if (region.origin.x > lw || region.size.width > lw - region.origin.x ||
-            region.origin.y > lh || region.size.height > lh - region.origin.y ||
-            region.origin.z > ld || region.size.depth > ld - region.origin.z) {
+        if (inTexture) {
+            const NSUInteger ld = isTiled3D
+                ? ((_desc.depth >> level) ? (_desc.depth >> level) : 1u)
+                : 1u;
+            inTexture = !(region.origin.x > lw || region.size.width > lw - region.origin.x ||
+                          region.origin.y > lh || region.size.height > lh - region.origin.y ||
+                          region.origin.z > ld || region.size.depth > ld - region.origin.z);
+        }
+        if (!inTexture) {
+            nm_v2_oslog_err("getBytes: staged readback refused region outside of the texture layout=%s level=%lu slice=%lu",
+                            isUbwc ? "UBWC4" : "TILED_6_3", (unsigned long)level, (unsigned long)slice);
             return;
         }
         const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
         NMV2FormatBlockInfo tbi{};
-        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.bytesPerBlock == 0u) return;
-        if (_layout == NM_LAYOUT_UBWC_4 && tbi.isCompressed) return;
+        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.bytesPerBlock == 0u || (isUbwc && tbi.isCompressed)) {
+            nm_v2_oslog_err("getBytes: staged readback refused unsupported/compressed format fmt=%u layout=%s",
+                            (unsigned)fmt, isUbwc ? "UBWC4" : "TILED_6_3");
+            return;
+        }
         const uint32_t bw = tbi.blockW ? tbi.blockW : 1u;
         const uint32_t bh = tbi.blockH ? tbi.blockH : 1u;
         if (tbi.isCompressed && (((region.origin.x % bw) != 0u) || ((region.origin.y % bh) != 0u))) return;
         const uint64_t copyBx = ((uint64_t)region.size.width + (uint64_t)bw - 1ULL) / (uint64_t)bw;
         const uint64_t copyBy = ((uint64_t)region.size.height + (uint64_t)bh - 1ULL) / (uint64_t)bh;
-        if (copyBx == 0 || copyBy == 0 || copyBx > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) return;
+        if (copyBx == 0 || copyBy == 0 || copyBx > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) {
+            nm_v2_oslog_err("getBytes: staged readback refused row overflow width=%lu fmt=%u",
+                            (unsigned long)region.size.width, (unsigned)fmt);
+            return;
+        }
         const uint64_t rowBytes = copyBx * (uint64_t)tbi.bytesPerBlock;
-        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) return;
-        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) return;
+        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) {
+            nm_v2_oslog_err("getBytes: staged readback refused rowBytes overflow fmt=%u", (unsigned)fmt);
+            return;
+        }
+        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) {
+            nm_v2_oslog_err("getBytes: staged readback refused bytesPerRow=%lu < rowBytes=%llu",
+                            (unsigned long)bytesPerRow, (unsigned long long)rowBytes);
+            return;
+        }
         const NSUInteger dstBpr = bytesPerRow ? bytesPerRow : (NSUInteger)rowBytes;
         const uint64_t dstBpi = bytesPerImage ? (uint64_t)bytesPerImage : ((uint64_t)dstBpr * copyBy);
         const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
-        if (stageBpr == 0 || copyBy > (UINT64_MAX / stageBpr)) return;
+        if (stageBpr == 0 || copyBy > (UINT64_MAX / stageBpr)) {
+            nm_v2_oslog_err("getBytes: staged readback refused stage row overflow fmt=%u", (unsigned)fmt);
+            return;
+        }
         const uint64_t stageSliceBytes = stageBpr * copyBy;
         if (stageSliceBytes == 0 || (uint64_t)region.size.depth > (UINT64_MAX / stageSliceBytes)) return;
         const uint64_t stageBytes = stageSliceBytes * (uint64_t)region.size.depth;
         id<MTLDevice> devObj = _device;
-        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
+        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) {
+            nm_v2_oslog_err("getBytes: staged readback refused stageBytes=%llu (>256MiB staging cap or no device)",
+                            (unsigned long long)stageBytes);
+            return;
+        }
         id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
-        if (!stage || !stage.contents) return;
+        if (!stage || !stage.contents) {
+            nm_v2_oslog_err("getBytes: staged readback staging buffer alloc failed bytes=%llu",
+                            (unsigned long long)stageBytes);
+            return;
+        }
         NMV2DeviceState *st = nm_v2_state(devObj);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
@@ -17843,6 +18032,10 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                     memcpy(dstSlice + y * dstBpr, srcSlice + y * stageBpr, (size_t)rowBytes);
                 }
             }
+        } else {
+            nm_v2_oslog_err("getBytes: staged readback blit failed status=%lu err=%s",
+                            (unsigned long)cb.status,
+                            cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
         }
         return;
     }
@@ -19258,6 +19451,35 @@ static bool nm_v2_ubwc_sizes(uint32_t chipId, uint32_t width, uint32_t height, u
     return true;
 }
 
+// (method: UniXNU/NativeMetal 3706d81e "TILE6_3 small heap RTs", BSD-2-Clause-Patent; gen8
+// branch and threshold ours). Upstream routes MTLHeap colour render targets under 32K pixels to
+// TILE6_3 on the A750, because a small RT gains almost no bandwidth from UBWC while it pays a
+// whole padded flag plane plus the UBWC flag hygiene and barriers. On the A840 the threshold is
+// not a pixel count: it is taken from our own gen8 UBWC layout (fdl6 math in ubwc_a8xx.cpp, 4 KiB
+// flag-plane alignment). A single-level heap RT takes TILE6_3 when its padded flag plane is more
+// than 1/32 of its pixel plane, i.e. when the fixed 4 KiB flag page, not the surface, is what the
+// UBWC layout is made of. For 32 bpp that is the same 128 KiB pixel plane as upstream's 32K px,
+// but it follows the format: 16 bpp RTs switch at 64K px, 64 bpp at 16K px. Heap RTs also have no
+// GPU flag-plane init on our tree, so a small RT that is first loaded instead
+// of cleared can no longer decode a previous tenant's flags. Both heap size queries and creation
+// call nm_v2_heap_color_layout_for_desc, so sizes and placement stay identical.
+// gen8 only; other chips unchanged. Built in (1). Off: boot word nm-heap-small-tile=0 or
+// NATIVE_METAL_DISABLE_HEAP_SMALL_TILE=1. NM_A840_HEAP_SMALL_RT_RATIO=<n> (default 32, 0 = never)
+// moves the ratio for the tablet A/B (CB blit time); the default is not yet measured on hardware.
+static inline bool nm_v2_heap_small_rt_prefers_tiled(const NmA8xxUbwcLayout &ubwc) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0");
+    static const uint64_t ratio = []() -> uint64_t {
+        const char *e = getenv("NM_A840_HEAP_SMALL_RT_RATIO");
+        if (!e || e[0] == '\0') return 32ULL;
+        char *end = nullptr;
+        const unsigned long long v = strtoull(e, &end, 10);
+        return (end && *end == '\0' && v <= 4096ULL) ? (uint64_t)v : 32ULL;
+    }();
+    if (!on || ratio == 0ULL) return false;
+    if (ubwc.flag_layer_size == 0u || ubwc.pixel_layer_size == 0u) return false;
+    return (uint64_t)ubwc.pixel_layer_size < (uint64_t)ubwc.flag_layer_size * ratio;
+}
+
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
@@ -19368,6 +19590,62 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
     const BOOL allowHeapCsOnlyUbwc = nm_v2_heap_cs_only_ubwc_allowed(chipId);
+    if (nm_chip_is_gen8(chipId)) {
+        // gen8 keeps the layouts it was measured with: one layer, levels compressed only when nothing renders into them.
+        // Mipmapped heap UBWC on gen8 with NM_A840_UBWC_MIP (sampled/storage
+        // only; heap render targets keep the linear mip chain because batch attachments carry
+        // no mip level for the emitter to address level 0 of a mipmapped UBWC image safely).
+        const BOOL mipUbwcOk = (mips == 1) ||
+            (nm_v2_a840_ubwc_mip_enabled(chipId) && mips <= 15 && (desc.usage & MTLTextureUsageRenderTarget) == 0);
+        if (sDisableHeapTiled || is3D || !mipUbwcOk || slices != 1 || sampleCount != 1 ||
+            nm_v2_views_need_linear(desc, fmt, chipId)) {
+            return NM_LAYOUT_LINEAR;
+        }
+        const BOOL isRt = (desc.usage & MTLTextureUsageRenderTarget) != 0;
+        const BOOL isStorage = (desc.usage & MTLTextureUsageShaderWrite) != 0;
+        // Shared heap render targets take UBWC 4.0 behind NM_A840_SHARED_UBWC (mirrors the
+        // device path; wantUbwc below already requires isRt for the storage clause to fire).
+        const BOOL sharedRtAllowed =
+            isRt && nm_v2_shared_rt_ubwc_allowed(chipId) && desc.storageMode == MTLStorageModeShared;
+        if ((desc.textureType != MTLTextureType2D &&
+             desc.textureType != MTLTextureType2DMultisample &&
+             desc.textureType != MTLTextureType2DArray &&
+             desc.textureType != MTLTextureType2DMultisampleArray) ||
+            (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless &&
+             !sharedRtAllowed) ||
+            desc.width < 16 || desc.height < 16 ||
+            nm_v2_is_bc_format(fmt) != 0u) {
+            return NM_LAYOUT_LINEAR;
+        }
+        // NM_A840_UBWC_TEX: sampled-only Private heap textures take UBWC on gen8 (the A740 path
+        // gives them UBWC; Mesa tu_image.cc:379-389 keeps sampled UBWC, storage gated on
+        // supports_uav_ubwc which the A840 chain has, freedreno_devices.py:892 via a7xx_gen3).
+        const BOOL isSampledOnly = !isRt && !isStorage &&
+            (desc.usage == MTLTextureUsageUnknown || (desc.usage & MTLTextureUsageShaderRead) != 0);
+        const BOOL wantSampledUbwc = isSampledOnly && nm_v2_a840_ubwc_tex_enabled(chipId) &&
+                                     nm_v2_chip_uses_ubwc4(chipId);
+        if (desc.usage != MTLTextureUsageUnknown && !isRt && !isStorage && !wantSampledUbwc) {
+            return NM_LAYOUT_LINEAR;
+        }
+        const BOOL wantUbwc =
+            !sDisableHeapUbwc &&
+            ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
+             (!isRt && isStorage && allowHeapCsOnlyUbwc) ||
+             wantSampledUbwc);
+        if (wantUbwc) {
+            NmA8xxUbwcLayout ubwc{};
+            // A small single-level heap render target takes TILED_6_3 (below).
+            if (nm_a8xx_compute_ubwc_layout((uint32_t)desc.width, (uint32_t)desc.height,
+                                            fmt, 1u, (uint32_t)mips, 1u, &ubwc) == NM_EMIT_OK &&
+                !(isRt && mips == 1 && nm_v2_heap_small_rt_prefers_tiled(ubwc))) {
+                return NM_LAYOUT_UBWC_4;
+            }
+        }
+        NmA740Tiled63Layout tiled{};
+        return nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height,
+                                              fmt, 1u, 1u, &tiled) == NM_EMIT_OK
+            ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
+    }
     if (sDisableHeapTiled || is3D || sampleCount != 1) {
         return NM_LAYOUT_LINEAR;
     }
@@ -20660,6 +20938,20 @@ static BOOL nm_v2_cb_has_unsatisfied_event_wait(NMV2CommandBuffer *cb) {
     return NO;
 }
 
+// (method: UniXNU/NativeMetal PR #74 ade6b0b5 "v410" per-CB GPU UBO staging, BSD-2-Clause-Patent;
+// adapted): an unaligned UBO slice of a CPU-mapped, owned-coherent, non-aliasable buffer (dword
+// aligned, <= 64 KiB) that cannot be read on the CPU at encode time is copied on the GPU into a 64 B
+// bump slice of one per-CB staging BO, instead of (a) blocking the encode thread on _queueCond until an
+// earlier writer CB of the queue retires, (b) a submit-time CPU copy (Path 2) inside a render pass, or
+// (c) one pooled BO per copy. Inside a render pass the copy goes before the pass's BeginPass and is
+// reused by later draws of the same pass for the same (token, offset, length) (16-entry cache, cleared
+// at every pass begin and batch seal). Chip-neutral.
+// Built in (1). Off: boot word nm-ubo-stage=0 or NATIVE_METAL_DISABLE_UBO_STAGE=1 (staging as before).
+static bool nm_v2_ubo_stage_on(void) {
+    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_UBO_STAGE", "nm-ubo-stage=0");
+    return on;
+}
+
 // D2-P0.2 / #354 #1: Metal allows 4B/8B-aligned constant buffer offsets (e.g. QuartzCore/AppKit
 // sub-allocated uniform rings), while Adreno 740 bindless UBO descriptors require 16B alignment.
 // When `(va & 15) != 0` and the buffer is CPU-mapped, stage into a 16B-aligned CB data arena slice!
@@ -20720,7 +21012,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
               ? nm_v2_tokens_never_gpu_written_exact(st->_dev, fastDisjointToks, fastDisjointCount)
               : nm_v2_token_never_gpu_written(st->_dev, buf->_res.token_id)) != 0);
     const BOOL canCoherentGpuBlitStage =
-        (!needsDeferredStage && !isPrivateNoCpuPtr && !buf->_iosurface &&
+        (nm_v2_ubo_stage_on() && !needsDeferredStage && !isPrivateNoCpuPtr && !buf->_iosurface &&
          buf->_physRange.byteExtent == 0ULL &&
          buf->_res.coherency_mode == NM_COHERENCY_OWNED_COHERENT &&
          cmdBuf && cmdBuf->_batch &&
@@ -31839,7 +32131,10 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
             if (visBuf) {
                 nm_v2_append_buffer_subrange_access(passAccesses, visBuf, 0ULL, (uint64_t)visBuf->_length, YES);
             }
-            if (!passAccesses.empty() && ![self _recordCommandAccesses:passAccesses allowSplit:YES outDidSplit:nullptr]) {
+            const BOOL recorded = passAccesses.empty() ||
+                                  [self _recordCommandAccesses:passAccesses allowSplit:YES outDidSplit:nullptr];
+            passAccesses.clear();  // drop the strong refs now, keep the capacity
+            if (!recorded) {
                 return nil;
             }
         }
@@ -32695,10 +32990,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const NSUInteger dSamples = nm_v2_tex_hw_sample_count(d);
     const uint16_t sFmtFast = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
     const uint16_t dFmtFast = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    const BOOL isBcCopy = nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u;
     const BOOL isMsaaOrDsCopy =
         (sSamples > 1u || dSamples > 1u ||
-         sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
-         nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u);
+         sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || isBcCopy);
 
     if (isMsaaOrDsCopy && !d->_gpuReadOnly &&
         sourceLevel == 0 && destinationLevel == 0 &&
@@ -32713,9 +33008,22 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint64_t dSliceBytes = d->_layerSizeBytes ? (uint64_t)d->_layerSizeBytes : d->_res.size_bytes;
         const uint64_t sOff = (uint64_t)sourceSlice * sliceBytes;
         const uint64_t dOff = (uint64_t)destinationSlice * dSliceBytes;
-        if (sliceBytes == dSliceBytes && sliceBytes > 0 &&
-            sOff <= s->_res.size_bytes && sliceBytes <= s->_res.size_bytes - sOff &&
-            dOff <= d->_res.size_bytes && sliceBytes <= d->_res.size_bytes - dOff) {
+        // A slice's stride covers its whole mip chain. Taken as the size of a level-0 copy of compressed textures it also
+        // overwrote the smaller levels of the destination, so a compressed level is counted by its own block rows, a tiled
+        // one (gen7) by its size in the layout. Everything else that comes here is multisampled (two depth-stencil textures
+        // went another way above) and has one level: there the stride is the size.
+        uint64_t copyBytes = sliceBytes;
+        if (isBcCopy && s->_layout == NM_LAYOUT_LINEAR) {
+            const uint64_t bh = nm_v2_block_height(sFmtFast);
+            copyBytes = (((uint64_t)sourceSize.height + bh - 1ULL) / bh) * (uint64_t)s->_bytesPerRow;
+        } else if (isBcCopy) {
+            const uint64_t sLevel = s->_hasMipLayout ? (uint64_t)s->_mipLayout.level_size[s->_baseMipLevel] : sliceBytes;
+            const uint64_t dLevel = d->_hasMipLayout ? (uint64_t)d->_mipLayout.level_size[d->_baseMipLevel] : dSliceBytes;
+            copyBytes = std::min(sLevel, dLevel);
+        }
+        if ((isBcCopy || sliceBytes == dSliceBytes) && copyBytes > 0 &&
+            sOff <= s->_res.size_bytes && copyBytes <= s->_res.size_bytes - sOff &&
+            dOff <= d->_res.size_bytes && copyBytes <= d->_res.size_bytes - dOff) {
             std::vector<NMV2CmdPhysAccess> acc;
             nm_v2_append_texture_accesses(acc, s, NO);
             nm_v2_append_texture_accesses(acc, d, YES);
@@ -32727,10 +33035,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                 s->_res.token_kind, s->_res.token_flags, sOff,
                 d->_res.token_id, d->_res.token_generation,
                 d->_res.token_kind, d->_res.token_flags, dOff,
-                sliceBytes);
+                copyBytes);
             if (crc != NM_V2_OK) {
                 NMV2_LOCK(_cmdBuf) {
-                    _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer (MSAA/DS texture) failed");
+                    _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer (MSAA/DS/BC texture) failed");
                 }
                 return;
             }
@@ -32739,13 +33047,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
     }
 
+    // Compressed textures the copy above did not take go on to the row copy below, as their other levels do.
     const BOOL srcDirectOk =
         !s->_parentTexture ||
         (s->_layout == NM_LAYOUT_UBWC_4 && s->_ubwcFlagVa != 0ULL && s->_ubwcPixelVa != 0ULL);
     const BOOL dstDirectOk =
         !d->_parentTexture ||
         (d->_layout == NM_LAYOUT_UBWC_4 && d->_ubwcFlagVa != 0ULL && d->_ubwcPixelVa != 0ULL);
-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
+    if (isFullLevel0Slice0 && !isBcCopy && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
         if (isMsaaOrDsCopy) {
             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
@@ -32820,7 +33129,9 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
         const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
         const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
-        if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt)) {
+        if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt) ||
+            nm_v2_block_width(sFmt) != nm_v2_block_width(dFmt) ||
+            nm_v2_block_height(sFmt) != nm_v2_block_height(dFmt)) {
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
             }
@@ -42377,6 +42688,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
             chosen3dLayout, (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
             0, tex3dGpuMask, nullptr, &info);
+        if (arc != NM_V2_OK && [st _oomReliefForSite:"new-texture-3d-mips"]) {
+            // This site had no reclaim at all; one retry when the relief freed something
+            info = NmV2ResourceInfo{};
+            arc = nm_v2_resource_alloc_ex(
+                st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
+                chosen3dLayout, (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
+                0, tex3dGpuMask, nullptr, &info);
+        }
         if (arc != NM_V2_OK) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:", "3d_mips_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
@@ -42825,6 +43144,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
                                                 info.token_kind, info.token_flags);
             }
+            [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
         }
         if (sampleCount > 1) {
             const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
@@ -43298,6 +43618,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
                                             info.token_kind, info.token_flags);
         }
+        [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
     }
     if (sampleCount > 1) {
         const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
