@@ -43,6 +43,7 @@ enum NmCommandOpcode {
     NM_CMD_WRITE_TIMESTAMP            = 31,
     NM_CMD_WAIT_FENCE                 = 32,
     NM_CMD_SIGNAL_FENCE               = 33,
+    NM_CMD_SAMPLE_PERF_COUNTERS       = 34,
     NM_CMD_DRAW_PRIMITIVES            = 40,
     NM_CMD_DRAW_INDEXED_PRIMITIVES    = 41,
     NM_CMD_BIND_RENDER_PIPELINE       = 42,
@@ -75,7 +76,16 @@ enum NmVisibilityResultType {
 /* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
 #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
 #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
+/* The pass has UAV / storage writes. */
 #define NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES        (UINT64_C(1) << 2)
+/* The payload ends with a uint64_t: the sample positions of the pass, one byte per sample from the low end up, in
+ * 1/16 pixel, x in bits 0..3 and y in bits 4..7. Without the flag the hardware's standard positions hold. */
+#define NM_BEGIN_PASS_FLAG_SAMPLE_POSITIONS      (UINT64_C(1) << 3)
+/* Resolve targets of a multisample depth/stencil attachment (gen8). The bits of NmRenderPassAttachmentDesc.flags are all
+ * taken, so the pass says it: a depth-resolve target desc follows the separate-stencil desc in the payload, and a
+ * stencil-resolve target desc follows that one. */
+#define NM_BEGIN_PASS_FLAG_HAS_DEPTH_RESOLVE     (UINT64_C(1) << 4)
+#define NM_BEGIN_PASS_FLAG_HAS_STENCIL_RESOLVE   (UINT64_C(1) << 5)
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
 enum NmLoadAction {
@@ -181,6 +191,7 @@ enum NmVertexFormat {
     NM_VTX_FMT_UCHAR4_NORM_BGRA  = 49,
     NM_VTX_FMT_UINT1010102_NORM  = 50,
     NM_VTX_FMT_INT1010102_NORM   = 51,
+    NM_VTX_FMT_RG11B10_FLOAT     = 52,
 };
 
 enum NmBlendFactor {
@@ -445,14 +456,17 @@ typedef struct NmVertexBufferBinding {
     uint64_t va;
     uint64_t size_bytes;
     uint32_t stride;
-    uint32_t step_function;
+    uint32_t step_function; /* 0: per vertex; n: the next element every n instances */
 } NmVertexBufferBinding;
+
+/* In dst_regid: the shader input is floating point, so an integer format is converted by value. */
+#define NM_VTX_DST_FLOAT_INPUT 0x1000u
 
 typedef struct NmVertexAttributeDesc {
     uint32_t buffer_index;
     uint32_t offset;
     uint32_t vertex_format;
-    uint32_t dst_regid;
+    uint32_t dst_regid; /* [7:0] register, [11:8] component mask, NM_VTX_DST_FLOAT_INPUT */
 } NmVertexAttributeDesc;
 
 typedef struct NmVertexInputPayload {
@@ -594,7 +608,7 @@ typedef struct NmRenderPipelineExt2Payload {
     uint32_t clip_dist_47_loc;
     uint32_t ext2_flags;
     uint32_t reserved0;
-    uint32_t reserved1;
+    uint32_t masked_samples;   /* bit n: the pipeline never writes sample n (the zeros of its sample mask) */
 } NmRenderPipelineExt2Payload;
 
 /* Optional position-only VSC binning VS override appended after NmRenderPipelineExt2Payload. */
@@ -625,6 +639,11 @@ typedef struct NmMipmapGenPayload {
 
 /* Phase 3 Layer 8A: Hardware A2D Buffer <-> Texture region copy payload for
  * NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE (22) and NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER (23). */
+/* NmBufferTextureCopyPayload.flags: one aspect of a Depth24Stencil8 texture. The depth is the low 24 bits of a 4-byte
+ * word of the buffer (the high byte is not defined), the stencil one byte. */
+#define NM_BUFFER_TEXTURE_COPY_DEPTH_ASPECT   (1u << 0)
+#define NM_BUFFER_TEXTURE_COPY_STENCIL_ASPECT (1u << 1)
+
 typedef struct NmBufferTextureCopyPayload {
     uint64_t buf_va;
     uint64_t tex_va;
@@ -666,6 +685,7 @@ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_pvtmem_size_per_item) 
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32, "ext2.vs_driver_param_offset_vec4");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.clip_mask");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, masked_samples) == 60, "ext2.masked_samples");
 NM_STATIC_ASSERT(sizeof(NmRenderPipelineBinningExtPayload) == 56, "NmRenderPipelineBinningExtPayload must be 56 bytes");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0, "binning.binning_sds_va");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8, "binning.binning_sds_dwords");

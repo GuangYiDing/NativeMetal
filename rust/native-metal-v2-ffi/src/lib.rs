@@ -8578,7 +8578,7 @@ pub struct NmV2RenderPipelineExt2 {
     pub clip_dist_47_loc: u32,
     pub ext2_flags: u32,
     pub reserved0: u32,
-    pub reserved1: u32,
+    pub masked_samples: u32,
 }
 
 const _: () = assert!(
@@ -8602,7 +8602,7 @@ impl NmV2RenderPipelineExt2 {
             clip_dist_47_loc: self.clip_dist_47_loc,
             ext2_flags: self.ext2_flags,
             reserved0: self.reserved0,
-            reserved1: self.reserved1,
+            masked_samples: self.masked_samples,
         }
     }
 }

@@ -34,6 +34,63 @@ extern "C" {
 #define NM_GOP_SCANOUT_STRIDE_BYTES       UINT32_C(12192)
 #define NM_GOP_SCANOUT_TOTAL_BYTES        UINT32_C(24774144)
 
+/* SM8750 / Adreno 830 (Gen8 a8xx_gen1) hardware constants (Elden A830 delta 79eaf1d, MIT) */
+#define NM_ADRENO830_CHIP_ID              UINT32_C(0x44050000)
+#define NM_ADRENO830_CHIP_ID_KGSL         UINT32_C(0x44050001)
+#define NM_ADRENO830_GMEM_BASE            UINT64_C(0x0000000004000000)
+#define NM_ADRENO830_GMEM_BYTES           UINT32_C(12582912)
+#define NM_ADRENO830_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
+#define NM_ADRENO830_VA_START_DEFAULT     UINT64_C(0x0000000020000000)
+#define NM_ADRENO830_VA_SIZE_DEFAULT      UINT64_C(0x00000003e0000000)
+#define NM_ADRENO830_NUM_CCU              UINT32_C(6)
+#define NM_ADRENO830_NUM_SLICES           UINT32_C(3)
+#define NM_ADRENO830_TILE_ALIGN_W         UINT32_C(96)
+#define NM_ADRENO830_TILE_ALIGN_H         UINT32_C(32)
+#define NM_ADRENO830_TILE_MAX_W           UINT32_C(16416)
+#define NM_ADRENO830_TILE_MAX_H           UINT32_C(16384)
+#define NM_ADRENO830_UBWC_VERSION         UINT32_C(5)
+#define NM_ADRENO830_HIGHEST_BANK_BIT     UINT32_C(16)
+#define NM_ADRENO830_UBWC_SWIZZLE         UINT32_C(6)
+#define NM_ADRENO830_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO830_PAGE_BYTES           UINT32_C(4096)
+
+/* SM8850 / Adreno 840 (Gen8 a8xx_gen2): Mesa 85fda3b freedreno_devices.py:1306-1325, :1396-1415 and
+ * the kernel's GetDeviceInfo answer (mirrors schema/rust/src/resource.rs ADRENO840_*) */
+#define NM_ADRENO840_CHIP_ID              UINT32_C(0x44050a31)
+#define NM_ADRENO840_GMEM_BASE            UINT64_C(0x0000000004000000)
+#define NM_ADRENO840_GMEM_BYTES           UINT32_C(18874368)
+#define NM_ADRENO840_GMEM_USABLE_BYTES    UINT32_C(0x00fcc000)
+#define NM_ADRENO840_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
+#define NM_ADRENO840_VA_START_DEFAULT     UINT64_C(0x0000000100000000)
+#define NM_ADRENO840_VA_SIZE_DEFAULT      UINT64_C(0x0000000100000000)
+#define NM_ADRENO840_NUM_CCU              UINT32_C(6)
+#define NM_ADRENO840_NUM_SLICES           UINT32_C(3)
+#define NM_ADRENO840_TILE_ALIGN_W         UINT32_C(96)
+#define NM_ADRENO840_TILE_ALIGN_H         UINT32_C(32)
+#define NM_ADRENO840_TILE_MAX_W           UINT32_C(16416)
+#define NM_ADRENO840_TILE_MAX_H           UINT32_C(16384)
+#define NM_ADRENO840_UBWC_VERSION         UINT32_C(6)
+#define NM_ADRENO840_HIGHEST_BANK_BIT     UINT32_C(16)
+#define NM_ADRENO840_UBWC_SWIZZLE         UINT32_C(6)
+#define NM_ADRENO840_MACROTILE_MODE       UINT32_C(1)
+#define NM_ADRENO840_REG_SIZE_VEC4        UINT32_C(128)
+#define NM_ADRENO840_PAGE_BYTES           UINT32_C(4096)
+
+/* SM8845P / Adreno 829 (Gen8 a8xx_gen2, as the A840): Mesa freedreno_devices.py "Adreno (TM) 829" (4 CCUs, 2 slices,
+ * GMEM 2432 KiB, tiles aligned to 64 x 32, a8xx_vpc_cache_med) and the kernel's GetDeviceInfo answer. */
+#define NM_ADRENO829_CHIP_ID              UINT32_C(0x44030a20)
+#define NM_ADRENO829_GMEM_BYTES           UINT32_C(2490368)
+#define NM_ADRENO829_GMEM_USABLE_BYTES    UINT32_C(0x000f0000)
+#define NM_ADRENO829_NUM_CCU              UINT32_C(4)
+#define NM_ADRENO829_NUM_SLICES           UINT32_C(2)
+#define NM_ADRENO829_TILE_ALIGN_W         UINT32_C(64)
+#define NM_ADRENO829_TILE_MAX_W           UINT32_C(16384)
+
+/* a8xx_gen2: what was found and tuned on the A840 holds for the A829 (same registers, same errata). */
+static inline int nm_chip_is_a8xx_gen2(uint32_t chip_id) {
+    return chip_id == NM_ADRENO840_CHIP_ID || chip_id == NM_ADRENO829_CHIP_ID;
+}
+
 enum NmBackendKind {
     NM_BACKEND_INVALID    = 0,
     NM_BACKEND_LINUX_MSM  = 1,
@@ -202,10 +259,14 @@ enum NmPixelFormat {
     NM_FMT_DEPTH16_UNORM          = 250,
     NM_FMT_DEPTH32_FLOAT          = 252,
     NM_FMT_STENCIL8               = 253,
+    NM_FMT_DEPTH24_STENCIL8       = 255,
     NM_FMT_DEPTH32_FLOAT_STENCIL8 = 260,
+    NM_FMT_X24S8_UINT             = 262,
     NM_FMT_YCBCR_420V             = 500,
     NM_FMT_YCBCR_420F             = 501,
     NM_FMT_YCBCR_P010             = 502,
+    NM_FMT_BGR10_XR_UNORM         = 554,
+    NM_FMT_BGR10_XR_SRGB          = 555,
 };
 
 typedef struct NmResourceToken {

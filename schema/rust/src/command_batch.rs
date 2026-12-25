@@ -36,6 +36,7 @@ pub enum CommandOpcode {
     WriteTimestamp = 31,
     WaitFence = 32,
     SignalFence = 33,
+    SamplePerfCounters = 34,
     DrawPrimitives = 40,
     DrawIndexedPrimitives = 41,
     BindRenderPipeline = 42,
@@ -188,6 +189,7 @@ pub enum VertexFormat {
     UChar4NormBgra = 49,
     UInt1010102Norm = 50,
     Int1010102Norm = 51,
+    Rg11b10Float = 52,
 }
 
 #[repr(u32)]
@@ -280,6 +282,12 @@ pub mod begin_pass_flags {
     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
     pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
     pub const HAS_UAV_WRITES: u64 = 1 << 2;
+    /// The payload ends with a `u64`: one byte per sample in 1/16 pixel, x in bits 0..3, y in bits 4..7.
+    pub const SAMPLE_POSITIONS: u64 = 1 << 3;
+    /// A depth-resolve target desc follows the separate-stencil desc in the payload (gen8).
+    pub const HAS_DEPTH_RESOLVE: u64 = 1 << 4;
+    /// A stencil-resolve target desc follows the depth-resolve target desc, or stands in its place (gen8).
+    pub const HAS_STENCIL_RESOLVE: u64 = 1 << 5;
 }
 
 /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
@@ -294,6 +302,9 @@ pub mod linkage_flags {
     pub const FORCE_LATE_Z: u32 = 1 << 7;
     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
     pub const FS_HAS_KILL: u32 = 1 << 9;
+    /// From UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent: FS writes no memory / FS is empty. ABI only.
+    pub const FS_NO_SIDE_EFFECTS: u32 = 1 << 10;
+    pub const FS_EMPTY: u32 = 1 << 11;
 }
 
 /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).
@@ -669,9 +680,11 @@ pub struct NmRenderPipelineExt2Payload {
     pub clip_dist_47_loc: u32,
     pub ext2_flags: u32,
     pub reserved0: u32,
-    pub reserved1: u32,
+    /// Bit n: the pipeline never writes sample n (the zeros of its sample mask).
+    pub masked_samples: u32,
 }
 
+/// Optional position-only VSC binning VS override appended after `NmRenderPipelineExt2Payload`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NmRenderPipelineBinningExtPayload {
@@ -691,6 +704,7 @@ impl Default for NmRenderPipelineBinningExtPayload {
             binning_vs_dp_offset: 0,
             binning_vs_dp_dwords: 0,
             binning_vfd_attr_count: 0,
+            // regid 0xFC = r63.x, the "unused" register id.
             binning_vfd_dst_regid: [0x00FC; 16],
         }
     }
@@ -712,7 +726,7 @@ impl Default for NmRenderPipelineExt2Payload {
             clip_dist_47_loc: 0xFF,
             ext2_flags: 0,
             reserved0: 0,
-            reserved1: 0,
+            masked_samples: 0,
         }
     }
 }
@@ -732,6 +746,13 @@ pub struct NmMipmapGenPayload {
     pub array_layers: u16,
     pub pitchalign_shift: u32,
     pub flags: u32,
+}
+
+/// `NmBufferTextureCopyPayload::flags` on gen8: one aspect of a Depth24Stencil8 texture.
+/// Gen7 has no packed depth/stencil; its bit 0 means "explicit UBWC planes in `inline_args[2..5]`".
+pub mod buffer_texture_copy_flags {
+    pub const DEPTH_ASPECT: u32 = 1 << 0;
+    pub const STENCIL_ASPECT: u32 = 1 << 1;
 }
 
 #[repr(C)]
@@ -841,6 +862,7 @@ const _: () = {
     assert!(offset_of!(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32);
     assert!(offset_of!(NmRenderPipelineExt2Payload, clip_mask) == 40);
     assert!(offset_of!(NmRenderPipelineExt2Payload, ext2_flags) == 52);
+    assert!(offset_of!(NmRenderPipelineExt2Payload, masked_samples) == 60);
     assert!(
         size_of::<NmRenderPipelineBinningExtPayload>() == 56
             && align_of::<NmRenderPipelineBinningExtPayload>() == 8

@@ -205,10 +205,14 @@
         "DEPTH16_UNORM": 250,
         "DEPTH32_FLOAT": 252,
         "STENCIL8": 253,
+        "DEPTH24_STENCIL8": 255,
         "DEPTH32_FLOAT_STENCIL8": 260,
+        "X24S8_UINT": 262,
         "YCBCR_420V": 500,
         "YCBCR_420F": 501,
-        "YCBCR_P010": 502
+        "YCBCR_P010": 502,
+        "BGR10_XR_UNORM": 554,
+        "BGR10_XR_SRGB": 555
       }
     }
   },

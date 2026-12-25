@@ -3,10 +3,42 @@ use core::mem::{align_of, offset_of, size_of};
 
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+/// Adreno 840 (SM8850, `a8xx_gen2`): Mesa 85fda3b `freedreno_devices.py:1397` `0xffff44050A31`,
+/// the chip id the kernel's GetDeviceInfo answers (AGXAccelerator.cpp `agx_soft_facts`, msm's).
+pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
+/// Adreno 829 (SM8845P, `a8xx_gen2` as the A840): Mesa `freedreno_devices.py` `0x44030a20`, 2 slices, 4 CCUs, GMEM 2432 KiB.
+pub const ADRENO829_CHIP_ID: u32 = 0x4403_0A20;
+pub const ADRENO829_GMEM_BYTES: u32 = 2432 * 1024;
+/// GMEM below the GMEM-mode carve-out: 2432 KiB - 4 * (24 + 48 + 24 + 16 + 256) KiB.
+pub const ADRENO829_GMEM_USABLE_BYTES: u32 = 0x000F_0000;
+pub const ADRENO829_NUM_CCU: u32 = 4;
+pub const ADRENO829_NUM_SLICES: u32 = 2;
+pub const ADRENO829_TILE_ALIGN_W: u32 = 64;
+pub const ADRENO829_TILE_MAX_W: u32 = 16_384;
 
+/// `a8xx_gen2`: what was found and tuned on the A840 holds for the A829 (same registers, same errata).
+#[inline]
+pub const fn is_a8xx_gen2_chip(chip_id: u32) -> bool {
+    chip_id == ADRENO840_CHIP_ID || chip_id == ADRENO829_CHIP_ID
+}
+
+/// Chips the planner and the XNU backend accept. A840 is accepted for planning, compiling and
+/// host decode; live PM4 submission on it is gated by `AdrenoChipProfile::pm4_backend_ready`.
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
+    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || is_a8xx_gen2_chip(chip_id)
+}
+
+/// Gen8 (A8XX) chips: A830 (Elden's delta) and A840 (ours). Selects the A8XX PM4 emitter.
+#[inline]
+pub const fn is_gen8_adreno_chip(chip_id: u32) -> bool {
+    chip_id == ADRENO830_CHIP_ID || chip_id == ADRENO830_CHIP_ID_KGSL || is_a8xx_gen2_chip(chip_id)
+}
+
+/// Samples per pixel that the driver renders on a chip: 8 only on gen8.
+#[inline]
+pub const fn is_supported_sample_count(chip_id: u32, samples: u32) -> bool {
+    matches!(samples, 1 | 2 | 4) || (samples == 8 && is_gen8_adreno_chip(chip_id))
 }
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
@@ -28,6 +60,52 @@ pub const GOP_SCANOUT_HEIGHT: u32 = 2032;
 pub const GOP_SCANOUT_REFRESH_HZ: u32 = 120;
 pub const GOP_SCANOUT_STRIDE_BYTES: u32 = 12_192;
 pub const GOP_SCANOUT_TOTAL_BYTES: u32 = 24_774_144;
+
+// SM8750 / Adreno 830 (`a8xx_gen1`) hardware constants (Elden A830 delta 79eaf1d, MIT)
+// verified against Mesa `85fda3b36405` (`freedreno_devices.py`) and Elden KMD (`A830Regs.h`).
+pub const ADRENO830_CHIP_ID: u32 = 0x4405_0000;
+pub const ADRENO830_CHIP_ID_KGSL: u32 = 0x4405_0001;
+pub const ADRENO830_GMEM_BASE: u64 = 0x0000_0000_0400_0000; // 64 MiB aligned
+pub const ADRENO830_GMEM_BYTES: u32 = 12 * 1024 * 1024; // 12 MiB (`0x00C0_0000`)
+pub const ADRENO830_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
+pub const ADRENO830_VA_START_DEFAULT: u64 = 0x0000_0000_2000_0000;
+pub const ADRENO830_VA_SIZE_DEFAULT: u64 = 0x0000_0003_E000_0000;
+pub const ADRENO830_NUM_CCU: u32 = 6;
+pub const ADRENO830_NUM_SLICES: u32 = 3;
+pub const ADRENO830_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO830_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO830_TILE_MAX_W: u32 = 16_416;
+pub const ADRENO830_TILE_MAX_H: u32 = 16_384;
+pub const ADRENO830_UBWC_VERSION: u32 = 5;
+pub const ADRENO830_HIGHEST_BANK_BIT: u32 = 16;
+pub const ADRENO830_UBWC_SWIZZLE: u32 = 6;
+pub const ADRENO830_MACROTILE_MODE: u32 = 1;
+pub const ADRENO830_PAGE_BYTES: u32 = 4096;
+
+// OnePlus Pad 4 / SM8850 / Adreno 840 (`a8xx_gen2`) hardware constants: Mesa 85fda3b
+// `freedreno_devices.py:1306-1325` (a8xx_gen2) + `:1396-1415` (the A840 entry) and the kernel's
+// GetDeviceInfo answer (AGXAccelerator.cpp:1506-1516, the kernel's GPU driver
+// agx_facts: GMEM_RANGE_MIN, UCHE_TRAP_BASE, the [4 GB, 8 GB) window).
+pub const ADRENO840_GMEM_BASE: u64 = 0x0000_0000_0400_0000;
+pub const ADRENO840_GMEM_BYTES: u32 = 18 * 1024 * 1024; // 18 MiB (`0x0120_0000`)
+/// GMEM below the per-CCU carve-out in GMEM mode (Mesa `fd6_gmem_cache.h` `__calc_gmem_cache_offsets`,
+/// chip 8: 6 CCUs x (bv_pos 32 KiB + attr 48 KiB + pos 24 KiB + color 16 KiB + depth 256 KiB)).
+pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x00FC_C000; // 16,564,224 B (15.80 MiB)
+pub const ADRENO840_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
+pub const ADRENO840_VA_START_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO840_VA_SIZE_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO840_NUM_CCU: u32 = 6;
+pub const ADRENO840_NUM_SLICES: u32 = 3;
+pub const ADRENO840_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO840_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO840_TILE_MAX_W: u32 = 16_416;
+pub const ADRENO840_TILE_MAX_H: u32 = 16_384;
+pub const ADRENO840_UBWC_VERSION: u32 = 6;
+pub const ADRENO840_HIGHEST_BANK_BIT: u32 = 16;
+pub const ADRENO840_UBWC_SWIZZLE: u32 = 6;
+pub const ADRENO840_MACROTILE_MODE: u32 = 1;
+pub const ADRENO840_REG_SIZE_VEC4: u32 = 128;
+pub const ADRENO840_PAGE_BYTES: u32 = 4096;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,10 +296,14 @@ pub enum PixelFormat {
     Depth16Unorm = 250,
     Depth32Float = 252,
     Stencil8 = 253,
+    Depth24Stencil8 = 255,
     Depth32FloatStencil8 = 260,
+    X24S8Uint = 262,
     YCbCr420v = 500,
     YCbCr420f = 501,
     YCbCrP010 = 502,
+    Bgr10XrUnorm = 554,
+    Bgr10XrSrgb = 555,
 }
 
 #[repr(C)]
