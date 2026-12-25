@@ -1,0 +1,20 @@
+Subject: [PATCH] ir3: nir_opt_if leaves 64-bit phis alone
+
+nir_opt_phi_to_bool and nir_opt_if undo each other for ever on a 64-bit loop
+phi that only takes the values 0 and -1: ir3_optimize_loop does not end. Found
+with random programs whose loop formulas have odd integer widths. asahi and
+panfrost pass nir_opt_if_avoid_64bit_phis already.
+
+--- a/src/freedreno/ir3/ir3_nir.c	2026-12-24 18:56:12.331754222 +0100
++++ b/src/freedreno/ir3/ir3_nir.c	2026-12-24 18:56:12.339754222 +0100
+@@ -398,7 +398,9 @@
+          OPT(s, nir_opt_copy_prop);
+          OPT(s, nir_opt_dce);
+       }
+-      progress |= OPT(s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      /* 64-bit phis: nir_opt_phi_to_bool and nir_opt_if would undo each other for ever */
++      progress |= OPT(s, nir_opt_if,
++                      nir_opt_if_optimize_phi_true_false | nir_opt_if_avoid_64bit_phis);
+       progress |= OPT(s, nir_opt_loop_unroll);
+       progress |= OPT(s, nir_opt_phi_to_bool);
+       progress |= OPT(s, nir_opt_remove_phis);

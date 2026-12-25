@@ -1,0 +1,82 @@
+From: Elden NativeMetal Port <elden@local>
+Subject: [PATCH 4/5] darwin: enable standalone freedreno compiler & decode tools host build
+
+Allows building libfreedreno_ir3.a, libnir.a, ir3-disasm, and cffdump on
+macOS/Darwin with -Dgallium-drivers= -Dvulkan-drivers= -Dtools=freedreno
+(zero Vulkan/OpenGL/Turnip runtime built) and fixes Darwin-specific
+CTR_EL0 and open_memstream roundtrip portability.
+
+Refreshed for the mesa/mesa main pin 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49: upstream now identifies the
+disk cache by blake3 (disk_cache_get_function_identifier), so the old
+Mach-O LC_UUID build-id assert hunk is dropped as obsolete; the
+open_memstream roundtrip hunk is refreshed to the u_memstream call sites.
+The refreshed Darwin hunks are not compiled on Linux hosts.
+
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1085,6 +1085,7 @@
+ endif
+ 
+ with_gfx_compute = [
++  with_tools.contains('freedreno'),
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -422,16 +422,26 @@
+       goto fail;
+    FILE *disasm_stream = u_memstream_get(&mem);
+    ir3_shader_disasm(v, v->bin, disasm_stream);
+-   fflush(disasm_stream);
++   if (fflush(disasm_stream)) {
++      u_memstream_close(&mem);
++      free(disasm_data);
++      goto fail;
++   }
++   u_memstream_close(&mem);
+ 
+    struct ir3_kernel_info info;
+    memset(&info, 0, sizeof(info));
+    info.numwg = INVALID_REG;
+ 
+-   fseek(disasm_stream, 0, SEEK_SET);
+-   rt_v->ir = ir3_parse(rt_v, &info, disasm_stream);
+-
+-   u_memstream_close(&mem);
++   /* open_memstream is a write stream; read the completed bytes separately. */
++   FILE *input = fmemopen(disasm_data, disasm_size, "r");
++   if (!input) {
++      free(disasm_data);
++      goto fail;
++   }
++   rt_v->ir = ir3_parse(rt_v, &info, input);
++
++   fclose(input);
+    free(disasm_data);
+ 
+    if (!rt_v->ir) {
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,15 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* Darwin does not allow EL0 to read CTR_EL0 (raises SIGILL).
++    * Report 64-byte data cache lines (CWG = DminLine = 4). */
++   return (4u << 24) | (4u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
