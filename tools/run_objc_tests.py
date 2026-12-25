@@ -8,6 +8,7 @@ The test binary links:
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
+It runs twice: the mock device is an Adreno 740, then an Adreno 840 (NM_V2_MOCK_DEVICE=a840).
 
 With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
 pointing at a host build of the pinned Mesa, cpp/air-to-nir is linked in instead and NM_V2_NO_AIR_COMPILER is not
@@ -212,7 +213,7 @@ def main() -> int:
             ]
         )
         failed = []
-        for chip in ("a740",):
+        for chip in ("a740", "a840"):
             print(f"== mock device {chip}", flush=True)
             if subprocess.run([str(bin_path)], env={**os.environ, "NM_V2_MOCK_DEVICE": chip}).returncode != 0:
                 failed.append(chip)
