@@ -160,6 +160,8 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+#include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
+#include "../../cpp/pm4-a8xx/include/pm4_a8xx/ubwc_a8xx.h"
 
 struct NMV2Lock {
     os_unfair_lock unfair;
