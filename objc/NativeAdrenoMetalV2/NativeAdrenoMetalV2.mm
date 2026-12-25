@@ -1141,6 +1141,7 @@ static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
             return YES;
@@ -2290,6 +2291,18 @@ static void nm_v2_note_missing_function(NSString *name, NSUInteger functionsInLi
                             (detail));                                                               \
         }                                                                                            \
     } while (0)
+
+// MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the cubic filter of the SPI. The texture units do it
+// (A6XX_TEX_CUBIC, EXT_filter_cubic in Turnip) with the weights that the kernel loads on gen8, a Catmull-Rom spline.
+// NM_A840_CUBIC=0, and older chips: linear.
+static uint32_t nm_v2_map_sampler_filter(NSUInteger filter) {
+    if (filter == 0u) return NM_A740_FILTER_NEAREST;
+    if (filter == 2u) {
+        if (nm_v2_a840_cubic_enabled(nm_v2_desc_chip())) return NM_A740_FILTER_CUBIC;
+        NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by linear");
+    }
+    return NM_A740_FILTER_LINEAR;
+}
 
 static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen) {
     if (!buf || bufLen == 0) return "";
@@ -12751,6 +12764,8 @@ static void nm_v2_register_spi_protocols(void);
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords writable:(BOOL)writable;
+- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords writable:(BOOL)writable level:(uint32_t)level;
 - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords;
 @end
 
@@ -13389,6 +13404,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
+    NMV2LevelTextures _levelTextures;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
 #if NM_V2_HAS_AIR_COMPILER
@@ -13772,6 +13788,8 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     BOOL _hasBindingReflection;
     BOOL _vsHasBindingReflection;
     BOOL _fsHasBindingReflection;
+    NMV2LevelTextures _vsLevelTextures;
+    NMV2LevelTextures _fsLevelTextures;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
     uint32_t _inlineSamplerCount;
     NMV2InlineSamplerSlot _vsInlineSamplers[kNMV2MaxInlineSamplers];
@@ -14958,6 +14976,20 @@ static inline BOOL nm_v2_zero_full_desc_slice(void) {
         return (e && e[0] != '\0' && e[0] != '0');
     }();
     return sFlag ? YES : NO;
+}
+// Fills the descriptors for the levels above 0 of the texture bound at `index`, if the shader writes to them, and returns the
+// first slot of these descriptors, else 0. A level the texture does not have gets an empty one: such a store goes nowhere.
+static uint32_t nm_v2_pack_texture_levels(const NMV2LevelTextures &levels, uint32_t index,
+                                          __unsafe_unretained NMV2Texture *tex, uint8_t *table) {
+    for (uint32_t i = 0; i < levels.count; ++i) {
+        if (levels.texture[i] != index) continue;
+        for (uint32_t n = 0; n < kNMV2LevelSlots; ++n) {
+            uint32_t *slot = (uint32_t *)(table + (size_t)(levels.firstSlot[i] + n) * NM_A740_BINDLESS_DESC_BYTES);
+            if (![tex _packA740Descriptor:slot writable:YES level:n + 1u]) memset(slot, 0, NM_A740_BINDLESS_DESC_BYTES);
+        }
+        return levels.firstSlot[i];
+    }
+    return 0u;
 }
 static inline BOOL nm_v2_slot_mask_covers(const uint64_t have[4], const uint64_t need[4]) {
     return ((need[0] & ~have[0]) | (need[1] & ~have[1]) |
@@ -19423,6 +19455,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
         if (useStencilMipPlane) {
             overrideViewLayerSize = activeMip.layer_size_bytes;
         }
+    } else if (levelRange.location == 0 && sliceRange.location != 0 && _layerSizeBytes > 0u &&
+               _desc.textureType != MTLTextureType3D) {
+        // Linear array with one level (multisample arrays): starts at a later layer.
+        viewOffset = (uint64_t)sliceRange.location * (uint64_t)_layerSizeBytes;
+        viewBytes = (uint64_t)sliceRange.length * (uint64_t)_layerSizeBytes;
+        if (viewOffset >= parentRes.size_bytes || viewBytes > parentRes.size_bytes - viewOffset) return nil;
     } else if (levelRange.location != 0 || sliceRange.location != 0) {
         return nil;
     }
@@ -19543,6 +19581,15 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
 
     uint8_t childSwiz[4]{};
     nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
+    if (_layout != NM_LAYOUT_LINEAR &&
+        ((nm_v2_is_blue_first_format(viewFmt) && nm_v2_is_red_first_format(parentFmt)) ||
+         (nm_v2_is_red_first_format(viewFmt) && nm_v2_is_blue_first_format(parentFmt)))) {
+        // Red is stored first whatever the format says (nm_v2_is_blue_first_format).
+        for (uint8_t &channel : childSwiz) {
+            if (channel == NM_A740_SWIZ_RED) channel = NM_A740_SWIZ_BLUE;
+            else if (channel == NM_A740_SWIZ_BLUE) channel = NM_A740_SWIZ_RED;
+        }
+    }
     for (int c = 0; c < 4; ++c) {
         view->_swizzle[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
     }
@@ -23432,6 +23479,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_subgroupSize = r.subgroup_size;
         fn->_maxReflectedBindlessSlot = 0u;
         memset(fn->_reflectedSlotMask, 0, sizeof(fn->_reflectedSlotMask));
+        fn->_levelTextures = NMV2LevelTextures{};
         fn->_hasReflectedSlotMask = YES;
         fn->_usesArgbufSlots = NO;
         fn->_usesBufferVaTable = NO;
@@ -23568,6 +23616,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                     if (b.metal_index < 64u) fn->_rwTexSlotMaskLo |= (1ULL << b.metal_index);
                     else fn->_rwTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
                 }
+            } else if (b.kind == NM_AIR_BIND_TEXTURE_LEVELS && b.metal_index < kNMV2MaxTextureSlots &&
+                       b.desc_slot <= NM_A740_BINDLESS_SLOT_COUNT - kNMV2LevelSlots &&   // a binary archive can say anything
+                       fn->_levelTextures.count < kNMV2MaxLevelTextures) {
+                const uint32_t i = fn->_levelTextures.count++;
+                fn->_levelTextures.texture[i] = (uint8_t)b.metal_index;
+                fn->_levelTextures.firstSlot[i] = (uint8_t)b.desc_slot;
+                for (uint32_t n = 0; n < kNMV2LevelSlots; ++n) noteReflectedSlot(b.desc_slot + n);
             } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE &&
                        b.metal_index < kNMV2MaxTextureSlots &&
                        b.buffer_size > 0u &&
@@ -23651,8 +23706,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
             noteReflectedSlot(is.desc_slot);
             NmA740SamplerDescParams sp{};
-            sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
-            sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+            sp.min_filter = nm_v2_map_sampler_filter(is.min_filter);
+            sp.mag_filter = nm_v2_map_sampler_filter(is.mag_filter);
             sp.mip_filter = is.mip_filter;
             sp.max_anisotropy = is.max_anisotropy ? is.max_anisotropy : 1u;
             sp.addr_s = nm_v2_map_air_inline_addr(is.address_s);
@@ -25355,6 +25410,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     memcpy(fn->_dynTgSlots, src->_dynTgSlots, sizeof(fn->_dynTgSlots));
     fn->_usesDescSet1 = src->_usesDescSet1;
     fn->_hasBindingReflection = src->_hasBindingReflection;
+    fn->_levelTextures = src->_levelTextures;
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
     fn->_idivUboCount = src->_idivUboCount;
@@ -39271,6 +39327,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastVsBindlessPso->_vsRwBufSlotMask != pso->_vsRwBufSlotMask ||
         _lastVsBindlessPso->_vsRwTexSlotMaskLo != pso->_vsRwTexSlotMaskLo ||
         _lastVsBindlessPso->_vsRwTexSlotMaskHi != pso->_vsRwTexSlotMaskHi ||
+        memcmp(&_lastVsBindlessPso->_vsLevelTextures, &pso->_vsLevelTextures, sizeof(pso->_vsLevelTextures)) != 0 ||
         _lastVsBindlessPso->_vsInlineSamplerCount != pso->_vsInlineSamplerCount ||
         (pso->_vsInlineSamplerCount > 0 &&
          memcmp(_lastVsBindlessPso->_vsInlineSamplers, pso->_vsInlineSamplers,
@@ -39303,6 +39360,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastFsBindlessPso->_fsRwBufSlotMask != pso->_fsRwBufSlotMask ||
         _lastFsBindlessPso->_fsRwTexSlotMaskLo != pso->_fsRwTexSlotMaskLo ||
         _lastFsBindlessPso->_fsRwTexSlotMaskHi != pso->_fsRwTexSlotMaskHi ||
+        memcmp(&_lastFsBindlessPso->_fsLevelTextures, &pso->_fsLevelTextures, sizeof(pso->_fsLevelTextures)) != 0 ||
         _lastFsBindlessPso->_fsInlineSamplerCount != pso->_fsInlineSamplerCount ||
         (pso->_fsInlineSamplerCount > 0 &&
          memcmp(_lastFsBindlessPso->_fsInlineSamplers, pso->_fsInlineSamplers,
@@ -40211,6 +40269,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                         uint32_t rwBufMask,
                                         uint64_t rwTexLo,
                                         uint64_t rwTexHi,
+                                        const NMV2LevelTextures &levelTextures,
                                         uint32_t activeBufMask,
                                         uint32_t directBindlessBufMask,
                                         uint64_t activeTexMaskLo,
@@ -40547,7 +40606,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const uint32_t tdSlot = texDescSlots ? (uint32_t)texDescSlots[t] : (uint32_t)(NM_A740_SLOT_TEXTURE_BASE + t);
                 uint32_t *dstDesc = slotPtr(tdSlot);
                 BOOL packedOk = NO;
-                if (tex->_cachedA740DescState.load(std::memory_order_acquire) == 2u &&
+                if (!texWritable && tex->_cachedA740DescState.load(std::memory_order_acquire) == 2u &&
                     tex->_cachedA740DescGpuVa == tex->_res.gpu_va &&
                     tex->_res.gpu_va != 0ULL) {
                     memcpy(dstDesc, tex->_cachedA740Descriptor, sizeof(tex->_cachedA740Descriptor));
@@ -40557,6 +40616,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
                 if (packedOk) {
                     markWritten(tdSlot);
+                    if (const uint32_t first = nm_v2_pack_texture_levels(levelTextures, t, tex, poolBase))
+                        for (uint32_t n = 0; n < kNMV2LevelSlots; ++n) markWritten(first + n);
                 } else {
                     if (!zeroInitFull) {
                         memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
@@ -40777,6 +40838,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                           _pipeline->_vsHasReflectedSlotMask, _pipeline->_vsReflectedSlotMask,
                                           _pipeline->_vsMaxBindlessSlot, _pipeline->_vsUboSlotMask, _pipeline->_vsUboSlotSizes, _pipeline->_vsRwBufSlotMask,
                                           _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
+                                          _pipeline->_vsLevelTextures,
                                           (_vsBufMask & vsReflBufMask), _pipeline->_vsDirectBindlessBufMask,
                                           (_vsTexMaskLo & vsReflTexLo), (_vsTexMaskHi & vsReflTexHi), (uint16_t)(_vsSampMask & vsReflSampMask),
                                           _pipeline->_vsTexDescSlots, _pipeline->_vsSampDescSlots, _pipeline->_vsHasCompactSlots,
@@ -40797,6 +40859,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                           _pipeline->_fsHasReflectedSlotMask, _pipeline->_fsReflectedSlotMask,
                                           _pipeline->_fsMaxBindlessSlot, _pipeline->_fsUboSlotMask, _pipeline->_fsUboSlotSizes, _pipeline->_fsRwBufSlotMask,
                                           _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
+                                          _pipeline->_fsLevelTextures,
                                           (_fsBufMask & fsReflBufMask), _pipeline->_fsDirectBindlessBufMask,
                                           (_fsTexMaskLo & fsReflTexLo), (_fsTexMaskHi & fsReflTexHi), (uint16_t)(_fsSampMask & fsReflSampMask),
                                           _pipeline->_fsTexDescSlots, _pipeline->_fsSampDescSlots, _pipeline->_fsHasCompactSlots,
@@ -40817,6 +40880,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                       _pipeline->_hasReflectedSlotMask, _pipeline->_reflectedSlotMask,
                                       _pipeline->_maxBindlessSlot, _pipeline->_uboSlotMask, _pipeline->_uboSlotSizes, _pipeline->_rwBufSlotMask,
                                       _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
+                                      _pipeline->_vsLevelTextures, // One set for both: the fragment function binds nothing
                                       ((_fsBufMask | _vsBufMask) & (nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask)),
                                       _pipeline->_directBindlessBufMask,
                                       ((_fsTexMaskLo | _vsTexMaskLo) & (nm_v2_disable_bindless_skip() ? ~0ULL : _pipeline->_usedTexSlotMaskLo)),
@@ -50947,10 +51011,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_vsRwBufSlotMask = vsFn->_rwBufSlotMask;
     pso->_vsRwTexSlotMaskLo = vsFn->_rwTexSlotMaskLo;
     pso->_vsRwTexSlotMaskHi = vsFn->_rwTexSlotMaskHi;
+    pso->_vsLevelTextures = vsFn->_levelTextures;
     pso->_fsUboSlotMask = fsFn->_uboSlotMask;
     pso->_fsRwBufSlotMask = fsFn->_rwBufSlotMask;
     pso->_fsRwTexSlotMaskLo = fsFn->_rwTexSlotMaskLo;
     pso->_fsRwTexSlotMaskHi = fsFn->_rwTexSlotMaskHi;
+    pso->_fsLevelTextures = fsFn->_levelTextures;
     pso->_fsFbFetchMask = fsFn->_fbFetchMask;
     {
         uint32_t cwMask = 0u;
