@@ -179,6 +179,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/ubwc_a8xx.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
+#include "nm_accel.h"
 #include "nm_barrier_limit.h"
 #include "nm_format_places.h"
 #include "nm_gpu_times.h"
@@ -16172,6 +16173,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 
+#include "NMV2AccelerationStructure.h"
 #include "NMV2IndirectCommands.h"
 #include "NMV2Tessellation.h"
 
@@ -24001,6 +24003,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                       NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK));
         if (nm_v2_texture_levels_on()) req.flags |= NM_AIR_FLAG_TEXTURE_LEVELS;
         if (fn->_functionType == MTLFunctionTypeKernel && nm_v2_icb_on()) req.flags |= NM_AIR_FLAG_INDIRECT_COMMANDS;
+        if (fn->_functionType == MTLFunctionTypeKernel && nm_v2_rt_on()) req.flags |= NM_AIR_FLAG_RAY_TRACING;
         const NMV2ArgbufLowering argbufLowering = nm_v2_argbuf_lowering(chipId, fn->_device);
         // The same function once more, with further flags.
         const auto compileAgainWith = [&](uint32_t moreFlags) {
@@ -44850,6 +44853,7 @@ regularIndexed:
 
 #include "NMV2IndirectCommands.inc"
 #include "NMV2Tessellation.inc"
+#include "NMV2AccelerationStructure.inc"
 
 // ============================================================================
 // Dynamic _MTLDevice Subclass Methods (WindowServer / CoreAnimation / MPS SPIs)
@@ -45224,7 +45228,16 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsDynamicLibraries { return nm_v2_dynamic_libraries_on(); }
 - (BOOL)supportsRenderDynamicLibraries { return nm_v2_dynamic_libraries_on(); }
-- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracing { return nm_v2_rt_on(); }
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    return nm_v2_rt_sizes(descriptor);
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+    return nm_v2_rt_create((id<MTLDevice>)self, size);
+}
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    return nm_v2_rt_create((id<MTLDevice>)self, nm_v2_rt_sizes(descriptor).accelerationStructureSize);
+}
 - (BOOL)supportsRaytracingFromRender { return NO; }
 - (BOOL)supportsFunctionPointers { return NO; }
 - (BOOL)supportsFunctionPointersFromRender { return NO; }

@@ -63,8 +63,9 @@ static inline bool nm_v2_records_passes(void) { return g_nmv2RecordPasses.load(s
 static NMV2IndirectCommandBuffer *nm_v2_as_icb(id obj) {
     return [obj isKindOfClass:[NMV2IndirectCommandBuffer class]] ? (NMV2IndirectCommandBuffer *)obj : nil;
 }
-// An indirect command buffer in a list of resources stands for the memory of its commands.
+// An indirect command buffer in a list of resources stands for the memory of its commands (and an acceleration structure for its own).
 static id nm_v2_icb_memory(id resource) {
+    if (__builtin_expect(nm_v2_rt_on(), 0)) resource = nm_v2_rt_memory(resource);
     if (__builtin_expect(!nm_v2_icb_on(), 1)) return resource;
     NMV2IndirectCommandBuffer *icb = nm_v2_as_icb(resource);
     return icb ? (id)icb->_store : resource;
