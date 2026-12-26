@@ -418,7 +418,7 @@ public:
 
     // An [[intersection(...)]] function in a module of its own, with the metadata of Metal's compiler. The body gets the arguments.
     struct FunctionArg {
-        std::string word;    // "air.origin"; "air.buffer" and "air.payload" are pointers to `type`, a "..._transform" is an array of columns in a structure
+        std::string word;    // "air.origin"; "air.buffer" and "air.payload" are pointers to `type`, a "..._transform" is one to private memory with four columns
         Type type;
         uint32_t number = 0; // The buffer's, or the size of the payload
     };
@@ -510,7 +510,7 @@ private:
 
     void build_function(const std::string &name, const std::vector<FunctionArg> &args, const FunctionResults &results, const Body &body) {
         Values params, fields;
-        for (const FunctionArg &a : args) params.push_back(a.word == "air.buffer" ? pointer(a.type, 1) : a.word == "air.payload" ? pointer(a.type, 5) : a.word.find("_transform") != std::string::npos ? mb_->t_struct({mb_->t_arr(type(F32.of(3)), 4)}) : type(a.type));
+        for (const FunctionArg &a : args) params.push_back(a.word == "air.buffer" ? pointer(a.type, 1) : a.word == "air.payload" ? pointer(a.type, 5) : a.word.find("_transform") != std::string::npos ? mb_->t_ptr(mb_->t_arr(type(F32.of(3)), 4), 0) : type(a.type));
         for (const auto &r : results) fields.push_back(type(r.second));
         const uint32_t result = fields.size() == 1 ? fields[0] : mb_->t_struct(fields); // One alone is returned as it is
         fidx_ = mb_->add_func(name, mb_->t_fn(result, params), false);

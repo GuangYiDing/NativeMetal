@@ -199,6 +199,7 @@ struct Query {
     Kernel &k;
     uint32_t handle;
     std::string tags = ".triangle_data";
+    uint32_t assume_identity = 0; // The bool to hand over, 0: false
     uint32_t type() const { return k.pointer(I8, 0); }
     std::string name(const std::string &call) const { return "air." + call + "_intersection_query" + tags; }
     explicit Query(Kernel &kernel, const std::string &t = ".triangle_data") : k(kernel), handle(0), tags(t) { handle = k.call_ids(name("allocate"), type(), {}, {}); }
@@ -207,10 +208,12 @@ struct Query {
     bool instanced() const { return tags.find("instancing") != std::string::npos; }
     void reset(const Lanes &l, uint32_t structure) const {
         const uint32_t v3 = k.type(F32.of(3)), f = k.type(F32);
-        // Behind the structure the mask of instances, 0 without them, and before the last flag assume_identity_transforms
-        Values args{handle, l.origin, l.direction, l.t_min, l.t_max, structure, instanced() ? l.mask : k.constant(I32, 0)}, types{type(), v3, v3, f, f, k.pointer(I8, 1), k.type(I32)};
+        // With instances their mask behind the structure and assume_identity_transforms before the last flag
+        Values args{handle, l.origin, l.direction, l.t_min, l.t_max, structure}, types{type(), v3, v3, f, f, k.pointer(I8, 1)};
+        if (instanced()) args.push_back(l.mask), types.push_back(k.type(I32));
         for (uint32_t w : l.words) args.push_back(w), types.push_back(k.type(I32));
-        for (uint32_t b : {k.constant(I1, 0), l.accept_any}) args.push_back(b), types.push_back(k.type(I1));
+        if (instanced()) args.push_back(assume_identity ? assume_identity : k.constant(I1, 0)), types.push_back(k.type(I1));
+        args.push_back(l.accept_any), types.push_back(k.type(I1));
         k.call_ids(name("reset"), k.void_type(), args, types);
     }
     uint32_t of_instance(const std::string &call) const { return get(call, I32); } // Apple's compiler leaves out the level that the header names
@@ -1035,18 +1038,23 @@ static std::vector<IntersectionFunctionTarget> make_functions(bool instanced) {
     if (instanced) { // kBall with the ray in the world and the way from there into the object
         std::vector<Arg> of_world = of_ball;
         of_world[0].word = "air.world_space_origin", of_world[1].word = "air.world_space_direction";
-        of_world.push_back({"air.world_to_object_transform", {}, 0}), of_world.push_back({"air.user_instance_id", I32});
+        for (const char *x : {"air.world_to_object_transform", "air.object_to_world_transform", "air.user_instance_id"}) of_world.push_back({x, I32});
         add(kWorldBall, "air.bounding_box", of_world, and_distance, [&](Kernel &k, const Values &v) {
             const Math m{k};
-            Values columns[4], o, d;
-            for (uint32_t c = 0; c < 4; ++c) columns[c] = m.parts(k.extract_at(v[9], {0, c}, F32.of(3)));
-            const Values from = m.parts(v[0]), along = m.parts(v[1]);
-            for (uint32_t c = 0; c < 3; ++c) {
-                const Values row{columns[0][c], columns[1][c], columns[2][c]};
-                o.push_back(m.add(m.dot(row, from), columns[3][c])), d.push_back(m.dot(row, along));
-            }
+            const auto times = [&](uint32_t matrix, const Values &p, bool place) {
+                Values columns[4], r;
+                for (uint32_t c = 0; c < 4; ++c) columns[c] = m.parts(k.load(F32.of(3), k.gep(F32.of(3), matrix, k.constant(I32, 16 * c), 0), 16));
+                for (uint32_t c = 0; c < 3; ++c) r.push_back(m.dot({columns[0][c], columns[1][c], columns[2][c]}, p));
+                for (uint32_t c = 0; place && c < 3; ++c) r[c] = m.add(r[c], columns[3][c]);
+                return r;
+            };
+            const Values from = m.parts(v[0]), o = times(v[9], from, true), d = times(v[9], m.parts(v[1]), false), back = times(v[10], o, true);
             const Values r = ball(k, o, d, v[2], v[3], v[8], index(k, v[6], v[5], v[4]), m.c(1));
-            const uint32_t right = k.op(InstKind::Cmp, 32, I1, {v[10], k.bin(2, I32, v[6], k.constant(I32, 1000003))}); // As the scene has them
+            uint32_t right = k.op(InstKind::Cmp, 32, I1, {v[11], k.bin(2, I32, v[6], k.constant(I32, 1000003))}); // As the scene has them
+            for (uint32_t c = 0; c < 3; ++c) { // And the other matrix leads back
+                const uint32_t off = m.sub(back[c], from[c]);
+                right = m.both(right, m.less(m.mul(off, off), m.c(1e-2f)));
+            }
             tell(k, v[7], v[4], v[5], m.both(r[0], right));
             return Values{m.both(r[0], right), r[1]};
         });
@@ -1094,7 +1102,7 @@ static Decision decide(const Shape &s, const Ray &r, const Params &p, const std:
     const double length2 = dot(along, along), next = dot(to, along) / length2;
     const Vec off{o[0] + next * along[0] - middle[0], o[1] + next * along[1] - middle[1], o[2] + next * along[2] - middle[2]};
     const double left = radius * radius - dot(off, off);
-    d.unsure = std::fabs(left) < 0.01 * radius * radius;
+    d.unsure = std::fabs(left) < 0.01 * radius * radius + 1e-6 * dot(to, to); // A ball of nearly nothing is lost in the rounding of floats
     if (left < 0) return d;
     d.t = next - std::sqrt(left / length2);
     d.unsure |= std::fabs(d.t - r.t_min) < 1e-3 || std::fabs(d.t - r.t_max) < 1e-3;
@@ -1102,9 +1110,11 @@ static Decision decide(const Shape &s, const Ray &r, const Params &p, const std:
     return d;
 }
 
-static void judge_functions(const std::string &how, const std::vector<Shape> &world, const Input &in, const std::vector<Bytes> &out, const std::vector<float> &limits, bool lost_payload = false) {
+static void judge_functions(const std::string &how, const std::vector<Shape> &world, const Input &in, const std::vector<Bytes> &out, const std::vector<float> &limits, size_t functions) {
     const std::vector<Answer> a = answers(out);
     uint32_t hits[3] = {}, skipped = 0;
+    std::map<uint32_t, uint32_t> accepted; // By function
+    for (const Shape &s : world) if (s.function != kNone && s.box == (s.function == kBall || s.function == kSmallBall || s.function == kWorldBall)) accepted[s.function];
     for (size_t i = 0; i < a.size(); ++i) {
         const std::string ray = how + ": ray " + std::to_string(i);
         uint32_t more[4]; // instance, its user's number, payload
@@ -1125,13 +1135,16 @@ static void judge_functions(const std::string &how, const std::vector<Shape> &wo
         if (!check(named != nullptr, ray + ": names something")) continue;
         const Decision d = decide(*named, in.rays[i], in.params[i], limits);
         check(d.accepted, ray + ": what it names counts");
+        if (named->function != kNone) ++accepted[named->function];
         const double error = 2e-3 * (1 + d.t);
         check(std::fabs(d.t - a[i].distance) < error && (in.params[i].accept_any || std::fabs(nearest - a[i].distance) < error),
               ray + ": distance " + std::to_string(a[i].distance) + " of something at " + std::to_string(d.t) + ", nearest " + std::to_string(nearest));
-        if (d.has_payload && !lost_payload) check(more[2] > 0 && more[3] == (named->thing.primitive | named->thing.geometry << 16 | 1u << 31), ray + ": the payload is that of the last one accepted");
+        if (d.has_payload) check(more[2] > 0 && more[3] == (named->thing.primitive | named->thing.geometry << 16 | 1u << 31), ray + ": the payload is that of the last one accepted");
     }
     check(hits[1] * 20 > a.size() && hits[2] * 20 > a.size(), how + ": enough rays that hit something: " + std::to_string(hits[1]) + " triangles, " + std::to_string(hits[2]) + " boxes");
     check(skipped * 4 < a.size(), how + ": few rays are undecided: " + std::to_string(skipped));
+    check(accepted.size() == functions, how + ": every function is asked");
+    for (const auto &[function, times] : accepted) check(times > 0, how + ": function " + std::to_string(function) + " has accepted something");
 }
 
 static uint32_t new_payload(Kernel &k) {
@@ -1178,13 +1191,14 @@ static void test_functions(std::mt19937 &random) {
             for (const NmAccelPrimitive &b : boxes(120, random, 5, 3)) s.of[0].push_back(b);
             s.places = {{{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}}, 0, ~0u, 0, 0}};
         }
-        for (size_t n = 0; n < s.of.size(); ++n) for (NmAccelPrimitive &x : s.of[n]) x.table_offset = static_cast<uint32_t>((x.geometry * 5 + n) % (instanced ? 5 : 8));
+        static constexpr uint32_t places[6] = {0, 5, 2, 7, 3, 1}; // By geometry; the last three are of boxes
+        for (size_t n = 0; n < s.of.size(); ++n) for (NmAccelPrimitive &x : s.of[n]) x.table_offset = instanced ? static_cast<uint32_t>(x.geometry + n) % 5 : places[x.geometry];
         for (uint32_t i = 0; instanced && i < s.places.size(); ++i) s.places[i].offset = i * 7 % 4, s.places[i].user = i * 1000003;
         std::vector<float> corners;
         const Things triangles = instanced ? things(s) : things(s.of[0]);
         const std::vector<Shape> world = shapes(triangles, s, instanced, table, corners);
         Things goals = triangles; // Half of the rays go to the middle of a box
-        for (const Shape &b : world) if (b.box) {
+        for (size_t n = 0; goals.size() < 2 * triangles.size() || n % world.size(); ++n) if (const Shape &b = world[n % world.size()]; b.box) {
             Thing t = b.thing;
             Vec middle;
             for (size_t c = 0; c < 3; ++c) middle[c] = (t.v[0][c] + t.v[1][c]) / 2;
@@ -1208,7 +1222,7 @@ static void test_functions(std::mt19937 &random) {
                 const uint32_t handle = !from_memory ? k.table(0) : k.load_pointer(k.pointer(I8, 1), k.gep(I64, k.table(0), k.constant(I32, 8), 1));
                 return with_payload(k, intersect(k, take_apart(k, v), k.structure(0), handle, instanced, {payload, 8}, defaults), payload, instanced);
             });
-            judge_functions(how, world, in, out, limits);
+            judge_functions(how, world, in, out, limits, instanced ? 6 : 5);
             check(k.leaves_again == 0, how + ": nothing is tested twice for a ray, but " + std::to_string(k.leaves_again));
             done(how, before);
         }
@@ -1358,21 +1372,29 @@ static void test_table_functions() {
 
 // What an intersection_query says about itself, and about what there cannot be here
 static void test_other_functions() {
+    for (const bool instanced : {false, true}) {
     const int before = g_failed;
     Kernel k;
     k.structures = {kStructure};
     k.memory[kStructure] = build(two_walls());
+    if (instanced) {
+        Scene s;
+        s.of = {two_walls()}, s.places = {{{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}}, 0, 0xff, 0, 0}};
+        put(k, s);
+    }
     Input in = ahead(2);
     in.params[1].winding = 1, in.params[1].triangle_cull = 2, in.params[1].geometry_cull = 1, in.params[1].opacity_cull = 2, in.params[1].forced_opacity = 1, in.params[1].accept_any = 1;
-    const std::vector<Bytes> out = run(k, in, {I32.of(4), I32.of(4), I32.of(4), I32.of(4)}, [](Kernel &k, const Values &v) {
-        Query q(k);
-        q.reset(take_apart(k, v), k.structure(0));
-        const uint32_t p = q.type(), word = k.pointer(I32, 0), flag = k.pointer(I8, 0);
-        Values args{q.handle}, types{p}, values;
-        for (uint32_t i = 0; i < 11; ++i) args.push_back(k.local(i < 9 ? I32 : I8)), types.push_back(i < 9 ? word : flag);
-        k.call_ids(q.name("get_intersection_params"), k.void_type(), args, types);
-        for (uint32_t i = 0; i < 9; ++i) values.push_back(k.load(I32, args[i + 1], 4));
-        for (uint32_t i = 9; i < 11; ++i) values.push_back(k.cast(1, I32, k.load(I8, args[i + 1], 1)));
+    const std::vector<Bytes> out = run(k, in, {I32.of(4), I32.of(4), I32.of(4), I32.of(4)}, [instanced](Kernel &k, const Values &v) {
+        Query q(k, instanced ? ".instancing.triangle_data" : ".triangle_data");
+        const Lanes lanes = take_apart(k, v);
+        q.assume_identity = lanes.accept_any;
+        q.reset(lanes, k.structure(0));
+        const uint32_t p = q.type();
+        Values fields(9, k.type(I32)), values;
+        fields.resize(instanced ? 11 : 10, k.type(I1)); // With instances assume_identity_transforms, and accept_any_intersection
+        const uint32_t params = k.call_ids(q.name("get_intersection_params"), k.structure_type(fields), {q.handle}, {p});
+        for (uint32_t i = 0; i < 9; ++i) values.push_back(k.extract(params, i, I32));
+        for (uint32_t i : {9u, instanced ? 10u : 9u}) values.push_back(k.cast(1, I32, k.extract(params, i, I1)));
         q.tell("commit_curve_intersection");
         const uint32_t nothing = k.cast(9, I64, k.call_ids(q.name("get_committed_primitive_data"), k.pointer(I8, 1), {q.handle}, {p}));
         values.push_back(k.cast(0, I32, nothing));
@@ -1390,14 +1412,15 @@ static void test_other_functions() {
     const uint64_t id = address_of(kStructure);
     for (size_t i = 0; i < 2; ++i) {
         const Params &p = in.params[i];
-        const std::vector<uint32_t> want{p.winding, p.triangle_cull, p.geometry_cull, p.opacity_cull, p.forced_opacity, 3, ~0u, ~0u, 0, 0, p.accept_any, 0, 0, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), 0};
+        const std::vector<uint32_t> want{p.winding, p.triangle_cull, p.geometry_cull, p.opacity_cull, p.forced_opacity, 3, ~0u, ~0u, 0, p.accept_any, p.accept_any, 0, 0, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), 0};
         for (size_t n = 0; n < 16; ++n) {
             uint32_t got;
             std::memcpy(&got, &out[n / 4][16 * i + 4 * (n % 4)], 4);
             check(got == want[n], "parameters and handles, value " + std::to_string(n) + ": " + std::to_string(got) + ", not " + std::to_string(want[n]));
         }
     }
-    done("parameters of a query, handles, curves and data that there are none of", before);
+    done(std::string("parameters of a query, handles, curves and data that there are none of") + (instanced ? ", instances" : ""), before);
+    }
 }
 
 static void test_refusals() {

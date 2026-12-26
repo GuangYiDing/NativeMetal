@@ -46,6 +46,7 @@ public:
         nir_def *forced_opacity = nullptr; // 1 opaque, 2 non-opaque
         nir_def *others[4] = {};           // Geometry type and three for curves. They change nothing here, param() hands them out again
         nir_def *accept_any = nullptr;     // bool
+        nir_def *assume_identity = nullptr; // bool, of an intersection_query of instances. A hint that changes nothing here
         nir_def *mask = nullptr;           // for instances
         bool no_boxes = false;
     };
@@ -86,6 +87,7 @@ public:
             q.for_all = var(word, "rq_for_all");
             q.top_node = var(word, "rq_top_node");
             q.top_depth = var(word, "rq_top_depth");
+            q.assume_identity = var(glsl_bool_type(), "rq_identity");
         }
         // An object that was never reset has no ray: next() is false.
         nir_builder at_start = nir_builder_at(nir_before_impl(b_->impl));
@@ -145,6 +147,7 @@ public:
             set(q.world_direction, direction);
             set(q.top_node, nir_imm_int(b_, 0));
             set(q.top_depth, none());
+            set(q.assume_identity, p.assume_identity ? p.assume_identity : nir_imm_false(b_));
             for (const Hit *h : {&q.candidate, &q.committed}) set(h->instance, nir_imm_int(b_, 0));
         }
 
@@ -296,6 +299,7 @@ public:
     nir_def *table_buffer_place(nir_def *table, nir_def *buffer) { return nir_iadd(b_, nir_iadd_imm(b_, table, offsetof(NmAccelTable, buffers)), nir_u2u64(b_, nir_ishl_imm(b_, buffer, 3))); }
     nir_def *table_buffer(nir_def *table, nir_def *buffer) { return load_global(table_buffer_place(table, buffer), 1, 64, 0, false); }
     nir_def *accepts_any(uint32_t n) { return accepts_any(queries_[n]); }
+    nir_def *assumes_identity(uint32_t n) { return get(queries_[n].assume_identity); }
     nir_def *t_min(uint32_t n) { return get(queries_[n].t_min); }
 
 private:
@@ -323,6 +327,7 @@ private:
         nir_variable *mask;
         nir_variable *for_all;   // Flags that belong to those of every instance
         nir_variable *top_node;  // The leaf of the instance that the ray is in
+        nir_variable *assume_identity;
         nir_variable *top_depth; // Entries of the stack that lie outside of the instance; NM_ACCEL_NO_NODE: the ray is in none
     };
 

@@ -4,9 +4,9 @@
 // intersection_function_table. What there cannot be in a structure (curves, data of primitives) is answered as if there was none.
 // Everything else (motion, more levels, intersection function buffers) is refused by name.
 //
-// The functions of intersector are known from programs of macOS. Those of intersection_query are known by name and from the
-// declarations in Metal's header; no program at hand has them. So the arguments are told apart by what they are, and a function
-// with others than expected is refused with a description of what it has.
+// The functions of intersector are known from programs of macOS, those of intersection_query from what Metal's compiler (macOS 27.3)
+// makes of a test that calls all of them. The arguments are told apart by what they are, and a function with others than expected is
+// refused with a description of what it has.
 
 static bool is_ray_call(const std::string &name) {
     return name.compare(0, 14, "air.intersect.") == 0 || name == "air.intersect" || name.find("_intersection_query") != std::string::npos ||
@@ -56,6 +56,7 @@ bool start_ray(uint32_t query, const RayCallArgs &a, const AirVal *structure, ni
     p.forced_opacity = a.words[4];
     for (size_t i = 5; i < a.words.size(); ++i) p.others[i - 5] = a.words[i];
     p.accept_any = a.flags.back();
+    if (a.flags.size() > 1) p.assume_identity = a.flags.front();
     p.mask = mask;
     p.no_boxes = no_boxes;
     rays_->reset(query, a.vectors[0], a.vectors[1], a.t[0], a.t[1], address, p);
@@ -132,11 +133,6 @@ std::vector<IntersectionFunction> intersection_functions(const RayTags &tags, ui
     return r;
 }
 
-static void fill_columns(AirVal &v, nir_def *const *&column, const nir_def *const *end) { // Wherever the type of the matrix has them
-    if (v.is_agg) for (AirVal &part : v.agg) fill_columns(part, column, end);
-    else if (column != end) v.ssa = *column++;
-}
-
 // One argument of an intersection function that is called for the candidate of query q. v has its type and is zero.
 bool intersection_argument(const AirArgMeta &a, uint32_t type_id, uint32_t q, bool instancing, nir_def *table, const PointerRef &payload, AirVal &v) {
     if (a.kind == AirArgKind::Buffer || a.kind == AirArgKind::ArgumentBuffer) { // As the table has it
@@ -166,10 +162,19 @@ bool intersection_argument(const AirArgMeta &a, uint32_t type_id, uint32_t q, bo
     if (word == "air.primitive_data") return true; // There is none
     const bool to_world = word == "air.object_to_world_transform";
     if (to_world || word == "air.world_to_object_transform") {
-        if (!instancing) return fail_unsupported_arg(a);
-        nir_def *columns[4], *const *next = columns;
+        if (!instancing || !v.is_ptr) return fail_unsupported_arg(a);
+        nir_def *columns[4];
         rays_->matrix(q, false, to_world, columns);
-        fill_columns(v, next, columns + 4);
+        // Metal's compiler passes it as ptr byval([4 x <3 x float>]): private memory of the function, in which a column has 16 bytes
+        nir_variable *memory = create_temp_var(glsl_array_type(glsl_uint_type(), 16, 0), "rq_matrix");
+        for (uint32_t i = 0; i < 12; ++i)
+            nir_store_deref(&b_, nir_build_deref_array_imm(&b_, nir_build_deref_var(&b_, memory), i / 3 * 4 + i % 3), nir_channel(&b_, columns[i / 3], i % 3), 1);
+        PointerRef p;
+        p.kind = PtrKind::LocalAlloca;
+        p.pointee_tid = v.ptr.pointee_tid;
+        p.byte_offset = nir_imm_int(&b_, 0);
+        p.local_var = memory;
+        v.ptr = p;
         return true;
     }
     nir_def *s = nullptr;
@@ -436,20 +441,15 @@ bool lower_ray_call(const std::string &name, const AirInst &inst, const std::vec
         for (uint32_t c = 0; c < 4; ++c) out.agg[c].ssa = columns[c];
         return true;
     }
-    if (call == "get_intersection_params") { // A place for each: what start_ray() has as words, assume_identity_transforms, accept_any_intersection
-        if (a.pointers.size() != args.size() || args.size() != 3 + RayQueries::kParams) return unexpected();
-        for (uint32_t i = 0; i < RayQueries::kParams + 2; ++i) {
-            const PointerRef &to = a.pointers[i + 1]->ptr;
-            if (points_to_nothing(to)) continue;
-            const bool flag = i >= RayQueries::kParams;
-            AirVal v;
-            v.type_id = kRawIntType + (flag ? 8 : 32);
-            v.ssa = !flag ? rays_->param(q, i) : nir_b2i8(&b_, i == RayQueries::kParams ? nir_imm_false(&b_) : rays_->accepts_any(q));
-            if (!lower_store(to, v, flag ? 1 : 4)) return false;
-        }
+    if (args.size() != 1) return unexpected();
+    if (call == "get_intersection_params") { // A structure of what start_ray() got: the words, with instances assume_identity_transforms, accept_any_intersection
+        out = make_zero_val(inst.type_id);
+        if (out.agg.size() != RayQueries::kParams + (tags.instancing ? 2u : 1u)) return refuse("unexpected result");
+        for (uint32_t i = 0; i < RayQueries::kParams; ++i) out.agg[i].ssa = rays_->param(q, i);
+        if (tags.instancing) out.agg[RayQueries::kParams].ssa = rays_->assumes_identity(q);
+        out.agg.back().ssa = rays_->accepts_any(q);
         return true;
     }
-    if (args.size() != 1) return unexpected();
     if (call == "commit_curve_intersection") return true; // No candidate is one
     if (call == "get_candidate_primitive_data" || call == "get_committed_primitive_data") {
         out = make_zero_val(inst.type_id);
