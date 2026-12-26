@@ -247,12 +247,16 @@ bool ask_intersection_functions(const std::vector<IntersectionFunction> &functio
         nir_pop_if(&b_, nullptr);
     }
     nir_push_if(&b_, nir_load_var(&b_, d.accept));
+    nir_def *of_triangle = nir_imm_true(&b_);
     nir_push_if(&b_, box);
-    rays_->commit_box(q, nir_load_var(&b_, d.distance));
+    nir_def *in_range = rays_->commit_box(q, nir_load_var(&b_, d.distance));
     nir_push_else(&b_, nullptr);
     rays_->commit_triangle(q);
     nir_pop_if(&b_, nullptr);
-    nir_push_if(&b_, nir_inot(&b_, nir_load_var(&b_, d.go_on)));
+    // A distance outside of min_distance to max_distance makes the results undefined, says Metal's specification (5.2.3.8). The choice
+    // here: such a hit is none, as with commit_bounding_box_intersection(), so it does not end the search either.
+    nir_def *counts = nir_if_phi(&b_, in_range, of_triangle);
+    nir_push_if(&b_, nir_iand(&b_, counts, nir_inot(&b_, nir_load_var(&b_, d.go_on))));
     rays_->abort(q);
     nir_pop_if(&b_, nullptr);
     nir_pop_if(&b_, nullptr);

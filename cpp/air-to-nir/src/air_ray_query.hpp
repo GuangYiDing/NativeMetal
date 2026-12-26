@@ -206,15 +206,17 @@ public:
         set(q.incomplete, nir_imm_false(b_));
         nir_pop_if(b_, nullptr);
     }
-    // A bounding box counts only when the distance is one that the ray still has.
-    void commit_box(uint32_t n, nir_def *t) {
+    // A bounding box counts only when the distance is one that the ray still has. Returns whether it does.
+    nir_def *commit_box(uint32_t n, nir_def *t) {
         const Query &q = queries_[n];
-        nir_push_if(b_, nir_iand(b_, nir_fge(b_, get(q.committed.t), t), nir_fge(b_, t, get(q.t_min))));
+        nir_def *in_range = nir_iand(b_, nir_fge(b_, get(q.committed.t), t), nir_fge(b_, t, get(q.t_min)));
+        nir_push_if(b_, in_range);
         commit(q, t);
         nir_push_if(b_, accepts_any(q));
         set(q.incomplete, nir_imm_false(b_));
         nir_pop_if(b_, nullptr);
         nir_pop_if(b_, nullptr);
+        return in_range;
     }
 
     nir_def *type(uint32_t n, bool committed) { // intersection_type: 0 none, 1 triangle, 2 bounding box

@@ -41,7 +41,7 @@ static_assert(sizeof(Ray) == 32 && sizeof(Params) == 32 && sizeof(Answer) == 32)
 
 constexpr uint32_t kTable = 27, kLimits = 28, kCorners = 29; // Buffers behind those of the structures
 // The numbers of the intersection functions, as the driver would give them out: not the places in a table
-enum : uint32_t { kNone = 0, kOdd = 7, kSide = 9, kLimit = 12, kBall = 30, kSmallBall = 31, kWorldBall = 45, kFirst = 50, kNever = 51 };
+enum : uint32_t { kNone = 0, kOdd = 7, kSide = 9, kLimit = 12, kBall = 30, kSmallBall = 31, kWorldBall = 45, kFirst = 50, kNever = 51, kAt = 52, kOutside = 53 };
 constexpr uint32_t kStructure = 20; // [[buffer(20)]]. The structures that it has instances of are the buffers behind it.
 
 static Bytes build(const Triangles &t, uint32_t buffer = kStructure, const nm_accel::Tree *tree = nullptr) {
@@ -1035,6 +1035,10 @@ static std::vector<IntersectionFunctionTarget> make_functions(bool instanced) {
         tell(k, v[7], v[4], v[5], r[0]);
         return r;
     });
+    // The box counts with what the middle of its first corner and its second one says, or with a distance that no ray has; ends the search in both cases
+    const Kernel::FunctionResults all_three{{"air.accept_intersection", I1}, {"air.continue_search", I1}, {"air.distance", F32}};
+    add(kAt, "air.bounding_box", {{"air.min_distance", F32}}, all_three, [](Kernel &k, const Values &v) { return Values{k.constant(I1, 1), k.constant(I1, 0), k.bin(0, F32, v[0], Math{k}.c(0.75f))}; });
+    add(kOutside, "air.bounding_box", {{"air.min_distance", F32}}, all_three, [](Kernel &k, const Values &v) { return Values{k.constant(I1, 1), k.constant(I1, 0), k.bin(1, F32, v[0], Math{k}.c(0.75f))}; });
     if (instanced) { // kBall with the ray in the world and the way from there into the object
         std::vector<Arg> of_world = of_ball;
         of_world[0].word = "air.world_space_origin", of_world[1].word = "air.world_space_direction";
@@ -1286,6 +1290,17 @@ static void test_single_functions(std::mt19937 &random) {
     all_count("a pipeline without functions", ask(kNever, 2, [](Kernel &k) { k.functions.clear(); }));
     all_count("a function that wants a larger payload than there is", ask(kNever, 2, {}, 4));
     all_count("functions for instances", ask(kNever, 2, [](Kernel &k) { k.functions = make_functions(true); }));
+    // A box in front of a wall, whose function accepts it and ends the search. With a distance in front of the ray that hit is none,
+    // and the wall behind it is still to be found.
+    for (const auto &[function, type, distance] : {std::tuple{kAt, 2u, 0.75f}, std::tuple{kOutside, 1u, 2.f}}) {
+        Kernel k;
+        k.structures = {kStructure}, k.tables = {kTable};
+        k.memory[kStructure] = build({{{{-1, -1, 0.5f}, {1, 1, 1}}, 12, 34, false, true}, {{{-1, -1, 2}, {1, -1, 2}, {0, 2, 2}}, 6, 4, true}});
+        k.memory[kTable] = make_table({function});
+        k.functions = make_functions(false);
+        const Answer a = answers(run(k, ahead(), {I32.of(4), I32.of(4)}, [](Kernel &k, const Values &v) { return intersect(k, take_apart(k, v), k.structure(0), k.table(0), false, {new_payload(k), 8}); }))[0];
+        check(a.type == type && a.distance == distance && a.primitive == (type == 2 ? 12 : 6), "function " + std::to_string(function) + " ends the search with a box: type " + std::to_string(a.type) + ", distance " + std::to_string(a.distance));
+    }
     done("functions one by one, and without them", before);
 }
 
