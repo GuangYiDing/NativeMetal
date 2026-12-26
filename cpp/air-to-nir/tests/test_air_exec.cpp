@@ -1184,6 +1184,18 @@ void test_grids() {
     test_grid_edges({3, 5, 7}, {16, 16, 4});
 }
 
+// What the driver gives a kernel of OpenCL: the address of three words of global offset and the number of dimensions, in entry 31 of the
+// table of addresses.
+void set_range(Kernel &k, const std::array<uint32_t, 4> &range) {
+    std::vector<uint32_t> words(12, 0xdeadbeefu);
+    std::copy(range.begin(), range.end(), words.begin() + 4);  // It lies somewhere in its buffer
+    std::vector<uint64_t> table(32);
+    for (uint64_t i = 0; i < 31; ++i) table[i] = (i + 1) * NirExec::kVaStep;
+    table[31] = 31 * NirExec::kVaStep + 16;
+    k.memory[30] = to_bytes(words);
+    k.memory[31] = to_bytes(table);
+}
+
 // OpenCL's functions, which take the dimension; there is no dimension 3.
 void test_work_items(const Shape &shape) {
     const uint32_t n = shape.workgroup, count = n * 3;
@@ -1196,6 +1208,7 @@ void test_work_items(const Shape &shape) {
         for (uint32_t i = 0; i < count; ++i) dim[i] = i % 4;
         Kernel k;
         k.workgroup = n;
+        set_range(k, {});
         const bool linear = f.find("linear") != std::string::npos;
         const std::vector<uint32_t> got = from_bytes<uint32_t>(k.run({I32}, {to_bytes(dim)}, {I32}, count, [&](Kernel &q, const Kernel::Values &v) {
             return Kernel::Values{linear ? q.call(f, I32, {}, {}) : q.call(f, I32, {v[0]}, {I32})};
@@ -1203,6 +1216,32 @@ void test_work_items(const Shape &shape) {
         Check ok(f + ", " + show(shape));
         for (uint32_t i = 0; i < count; ++i) ok(got[i] == w(i, dim[i]), "thread " + std::to_string(i) + " gave " + std::to_string(got[i]));
     });
+}
+
+// clEnqueueNDRangeKernel with a global offset: the IDs begin there (OpenCL C 1.2, 6.12.1), but not the linear ID (OpenCL C 2.0).
+void test_global_offset(const Shape &shape) {
+    const uint32_t n = shape.workgroup, count = n * 3;
+    for (const std::array<uint32_t, 4> &range : {std::array<uint32_t, 4>{100, 70000, 0xFFFFFFF0u, 2}, {3, 0, 0, 1}, {0, 0, 0, 3}, {0, 0, 0, 0}})
+        guarded("a global offset", [&] {
+            std::vector<uint32_t> dim(count);
+            for (uint32_t i = 0; i < count; ++i) dim[i] = i % 4;
+            Kernel k;
+            k.workgroup = n;
+            set_range(k, range);
+            const std::vector<Bytes> r = k.run({I32}, {to_bytes(dim)}, {I32, I32, I32, I32}, count, [&](Kernel &q, const Kernel::Values &v) {
+                return Kernel::Values{q.call("air.get_global_id.i32", I32, {v[0]}, {I32}), q.call("air.get_global_offset.i32", I32, {v[0]}, {I32}),
+                                      q.call("air.get_work_dim.i32", I32, {}, {}), q.call("air.get_global_linear_id.i32", I32, {}, {})};
+            });
+            Check ok("a global offset of " + std::to_string(range[0]) + " in " + std::to_string(range[3]) + " dimensions, " + show(shape));
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t offset = dim[i] < 3 ? range[dim[i]] : 0;
+                const uint32_t want[4] = {(dim[i] ? 0 : i) + offset, offset, range[3] ? range[3] : 3, i};
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint32_t got = from_bytes<uint32_t>(r[c])[i];
+                    ok(got == want[c], "thread " + std::to_string(i) + ", value " + std::to_string(c) + ": " + std::to_string(got) + ", expected " + std::to_string(want[c]));
+                }
+            }
+        });
 }
 
 // Threads leave a loop at different times: the operation sees those that are still in it, and all of them after it.
@@ -1982,6 +2021,7 @@ void test_simd_groups() {
         test_group_places(s);
         test_group_loop(s);
         test_work_items(s);
+        test_global_offset(s);
     }
 }
 

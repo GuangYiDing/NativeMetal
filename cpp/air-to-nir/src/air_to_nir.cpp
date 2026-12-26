@@ -3554,7 +3554,8 @@ private:
         AirVal v;
         return lower_load(p, raw_int_type(bits), bits / 8u, v) ? v.ssa : nullptr;
     }
-    // The three words of the region from `first`: 0 its origin, 3 its size.
+    // The three words of the region from `first`: 0 its origin, 3 its size. For OpenCL, which has no [[stage_in]], the driver puts what
+    // clEnqueueNDRangeKernel was given there: three words of global offset and the number of dimensions.
     nir_def *stage_in_region(uint32_t first) {
         AirArgMeta a;
         a.location_index = 31u;
@@ -9766,6 +9767,7 @@ private:
         };
         for (const auto &p : places) if (starts_with(op, p.name)) {
             nir_def *r = thread_place(p.kind);
+            if (starts_with(op, "air.get_global_id.") && opts_.bindless) r = nir_iadd(&b_, r, stage_in_region(0u));
             if (p.outside >= 0) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
                 nir_def *dim = as_u32(a0()), *all = r;
@@ -9775,14 +9777,22 @@ private:
             out.ssa = cast_sysval_to_type(r, inst.type_id);
             return true;
         }
-        if (starts_with(op, "air.get_global_linear_id")) {
+        if (starts_with(op, "air.get_global_linear_id")) {  // Without the offset (OpenCL C 2.0, 6.13.1)
             nir_def *at = thread_place(AirArgKind::ThreadPosInGrid), *size = thread_place(AirArgKind::GridSize);
             nir_def *row = nir_iadd(&b_, nir_channel(&b_, at, 1), nir_imul(&b_, nir_channel(&b_, size, 1), nir_channel(&b_, at, 2)));
             out.ssa = cast_sysval_to_type(nir_iadd(&b_, nir_channel(&b_, at, 0), nir_imul(&b_, nir_channel(&b_, size, 0), row)), inst.type_id);
             return true;
         }
-        if (starts_with(op, "air.get_global_offset.") || starts_with(op, "air.get_work_dim")) {
-            out.ssa = cast_sysval_to_type(nir_imm_int(&b_, starts_with(op, "air.get_work_dim") ? 3 : 0), inst.type_id);
+        if (starts_with(op, "air.get_global_offset.")) {
+            if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
+            nir_def *dim = as_u32(a0()), *all = opts_.bindless ? stage_in_region(0u) : nir_imm_ivec3(&b_, 0, 0, 0), *r = nir_imm_int(&b_, 0);
+            for (unsigned c = 0; c < 3; ++c) r = nir_bcsel(&b_, nir_ieq_imm(&b_, dim, c), nir_channel(&b_, all, c), r);
+            out.ssa = cast_sysval_to_type(r, inst.type_id);
+            return true;
+        }
+        if (starts_with(op, "air.get_work_dim")) {  // 3 when the driver was told nothing
+            nir_def *dims = opts_.bindless ? nir_channel(&b_, stage_in_region(1u), 2) : nir_imm_int(&b_, 0);
+            out.ssa = cast_sysval_to_type(nir_bcsel(&b_, nir_ieq_imm(&b_, dims, 0), nir_imm_int(&b_, 3), dims), inst.type_id);
             return true;
         }
 

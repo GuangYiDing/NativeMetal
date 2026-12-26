@@ -39529,9 +39529,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (indirectBuf && indirectBuf->_physRange.byteExtent != 0ULL) {
             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, indirectBuf, (uint64_t)indirectOffset, 12ULL, NO);
         }
-        if (_pipeline->_usesStageInRegion && _stageInRegionBuffer && _stageInRegionBuffer->_physRange.byteExtent != 0ULL) {
-            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, _stageInRegionBuffer, (uint64_t)_stageInRegionOffset,
-                                                sizeof(MTLStageInRegionIndirectArguments), NO);
+        if (_pipeline->_usesStageInRegion) {
+            __unsafe_unretained NMV2Buffer *b = _pipeline->_isOpenCL ? _boundBuffers[0] : _stageInRegionBuffer;
+            const uint64_t at = _pipeline->_isOpenCL ? (uint64_t)_boundOffsets[0] : (uint64_t)_stageInRegionOffset;
+            if (b && b->_physRange.byteExtent != 0ULL) {
+                nm_v2_append_buffer_subrange_access(_scratchPhysAcc, b, at, sizeof(MTLStageInRegionIndirectArguments), NO);
+            }
         }
         if (_declaredResources && _declaredResources.count > 0) {
             for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
@@ -39594,9 +39597,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
     const uint32_t openClShift = _pipeline->_isOpenCL ? 3u : 0u;
+    // Slot 0 of an OpenCL kernel is the global offset and the number of dimensions (__global_offset_and_num_dims), four words that the
+    // OpenCL renderer sets for every dispatch. The compiler reads them where a Metal kernel has its stage-in region.
+    const BOOL clRange = _pipeline->_isOpenCL && _pipeline->_usesStageInRegion;
     const BOOL needCsBindless =
         nm_v2_disable_bindless_skip() || _csBindlessDirty || !_csHasEmittedBindless || _cachedCsHasBoundTex ||
-        (((_csDirtyBufMask >> openClShift) & csReflBufMask) != 0u);
+        (((_csDirtyBufMask >> openClShift) & csReflBufMask) != 0u) || (clRange && (_csDirtyBufMask & 1u) != 0u);
     __unsafe_unretained NMV2TransientBO *descPool = nil;
     uint64_t descPoolOff = 0ULL;
     size_t csPoolBytes = 0u;
@@ -39911,7 +39917,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     tgOff += (uint32_t)((_threadgroupMemLengths[slot] + 15ULL) & ~15ULL);
                 }
             }
-            if (_pipeline->_usesStageInRegion && _stageInRegionBuffer) {
+            if (clRange && _boundBuffers[0] && _boundBuffers[0]->_res.token_id != 0) {
+                vaTable.slotVAs[31] = _boundBuffers[0]->_res.gpu_va + _boundOffsets[0];
+                pushRef(_boundBuffers[0]->_res, 0u);
+            } else if (clRange && _boundTransientBuffers[0] && _boundTransientBuffers[0]->_res.token_id != 0) {
+                vaTable.slotVAs[31] = _boundTransientBuffers[0]->_res.gpu_va + _boundOffsets[0];
+                pushRef(_boundTransientBuffers[0]->_res, 0u);
+            } else if (_pipeline->_usesStageInRegion && _stageInRegionBuffer) {
                 vaTable.slotVAs[31] = _stageInRegionBuffer->_res.gpu_va + _stageInRegionOffset;
                 pushRef(_stageInRegionBuffer->_res, 0u);
             } else if (_pipeline->_usesStageInRegion) {
@@ -40119,7 +40131,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 return;
             }
             _csBindlessDirty = NO;
-            _csDirtyBufMask &= ~(uint32_t)((uint64_t)csReflBufMask << openClShift);
+            _csDirtyBufMask &= ~((uint32_t)((uint64_t)csReflBufMask << openClShift) | (clRange ? 1u : 0u));
             _cachedCsHasBoundTex = csAnyBoundTex;
             _csHasEmittedBindless = YES;
             _lastCsBindlessPso = _pipeline;
@@ -40441,7 +40453,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         if (needCsBindless) {
             _csBindlessDirty = NO;
-            _csDirtyBufMask &= ~(uint32_t)((uint64_t)csReflBufMask << openClShift);
+            _csDirtyBufMask &= ~((uint32_t)((uint64_t)csReflBufMask << openClShift) | (clRange ? 1u : 0u));
             _cachedCsHasBoundTex = csAnyBoundTex;
             _csHasEmittedBindless = YES;
             _lastCsBindlessPso = _pipeline;

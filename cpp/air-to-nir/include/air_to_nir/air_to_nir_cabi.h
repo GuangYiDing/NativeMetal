@@ -150,7 +150,8 @@ typedef enum NmAirBindingKind {
      * one for a level the texture does not have stays empty. */
     NM_AIR_BIND_TEXTURE_LEVELS     = 12,
     /* The kernel reads the stage-in region: entry 31 of the table of buffer addresses (slot 31) is the address of a
-     * MTLStageInRegionIndirectArguments. Zeros in it are the region of a dispatch that never set one. */
+     * MTLStageInRegionIndirectArguments. Zeros in it are the region of a dispatch that never set one. A kernel of OpenCL reads
+     * its global offset there (three words) and the number of dimensions (the fourth). */
     NM_AIR_BIND_STAGE_IN_REGION    = 13,
 } NmAirBindingKind;
 
