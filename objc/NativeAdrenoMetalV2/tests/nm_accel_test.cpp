@@ -3,6 +3,15 @@
 // the nearest triangle through it. The nodes are read by ray_model.hpp, which was written from their description, and the
 // nearest triangle comes from testing all of them with another formula. Build and run:
 //   c++ -std=c++20 -Wall -Wextra -I../../schema/include tests/nm_accel_test.cpp -o /tmp/nm_accel_test && /tmp/nm_accel_test
+#include <cstddef>
+#include <cstdlib>
+static size_t g_asked = 0, g_largest = 0, g_fails_at = ~size_t(0); // The number of requests for memory, the largest one, and the one that gets none
+static void *test_realloc(void *p, size_t bytes) {
+    g_largest = g_largest < bytes ? bytes : g_largest;
+    return g_asked++ == g_fails_at ? nullptr : std::realloc(p, bytes);
+}
+#define NM_ACCEL_REALLOC test_realloc
+#define NM_ACCEL_FREE std::free
 #include "../nm_accel.h"
 #include "../nm_ray_switch.h"
 #include "../../../cpp/air-to-nir/tests/ray_model.hpp"
@@ -214,6 +223,13 @@ static Triangles soup(uint32_t count, std::mt19937 &random, float place, float s
     return t;
 }
 
+static bool read(const NmAccelGeometry &g, uint32_t number, Triangles *out, const char **why = nullptr) {
+    NmAccelArray<NmAccelPrimitive> t;
+    const bool ok = nm_accel_read(g, number, &t, why);
+    out->insert(out->end(), t.begin(), t.end());
+    return ok;
+}
+
 static void test_read() {
     const float v[] = {0, 0, 0, 9, 1, 0, 0, 9, 0, 1, 0, 9, 1, 1, 5, 9}; // Stride 16
     const uint16_t i16[] = {0, 1, 2, 1, 3, 2, 0, 1, 40};
@@ -225,9 +241,9 @@ static void test_read() {
         g.indices = wide ? bytes(i32) : bytes(i16), g.index_bytes = wide ? sizeof i32 : sizeof i16, g.index32 = wide;
         g.count = 4, g.table_offset = 11;
         Triangles t;
-        check(nm_accel_read(g, 7, &t) && t.size() == 4, "indexed triangles");
+        check(read(g, 7, &t) && t.size() == 3, "indexed triangles, of which the last one has no indices");
         check(t[1].v[1][0] == 1 && t[1].v[1][1] == 1 && t[1].v[1][2] == 5 && t[1].v[2][1] == 1 && t[1].primitive == 1 && t[1].geometry == 7 && t[1].opaque && t[1].table_offset == 11, "an index");
-        check(nm_accel_is_active(t[0]) && nm_accel_is_active(t[1]) && !nm_accel_is_active(t[2]) && !nm_accel_is_active(t[3]), "indices and vertices outside of the buffers");
+        check(nm_accel_is_active(t[0]) && nm_accel_is_active(t[1]) && !nm_accel_is_active(t[2]), "an index of no vertex");
     }
     // Columns: x' = 2 y + 10, y' = 3 z + 20, z' = 4 x + 30, once by columns and once by rows
     const float columns[] = {0, 0, 4, 2, 0, 0, 0, 3, 0, 10, 20, 30}, rows[] = {0, 2, 0, 10, 0, 0, 3, 20, 4, 0, 0, 30};
@@ -237,29 +253,82 @@ static void test_read() {
         g.vertices = bytes(p), g.vertex_bytes = sizeof p, g.count = 1; // The stride is that of the format
         g.matrix = row_major ? bytes(rows) : bytes(columns), g.matrix_bytes = 48, g.row_major = row_major;
         Triangles t;
-        check(nm_accel_read(g, 0, &t) && t[0].v[0][0] == 14 && t[0].v[0][1] == 29 && t[0].v[0][2] == 34 && t[0].v[2][0] == 26 && t[0].v[2][2] == 58, "a matrix");
+        check(read(g, 0, &t) && t[0].v[0][0] == 14 && t[0].v[0][1] == 29 && t[0].v[0][2] == 34 && t[0].v[2][0] == 26 && t[0].v[2][2] == 58, "a matrix");
         g.matrix_bytes = 47;
-        check(!nm_accel_read(g, 0, &t), "a matrix that is not there");
+        check(!read(g, 0, &t), "a matrix that is not there");
     }
     const uint16_t half[] = {0x3c00, 0xc000, 0x3800, 0, 0, 0, 0, 0, 0}; // 1, -2, 0.5
     NmAccelGeometry g;
     g.vertices = bytes(half), g.vertex_bytes = sizeof half, g.format = 26, g.count = 1;
     Triangles t;
-    check(nm_accel_read(g, 0, &t) && t[0].v[0][0] == 1 && t[0].v[0][1] == -2 && t[0].v[0][2] == 0.5f && nm_accel_is_active(t[0]), "vertices of halves");
+    check(read(g, 0, &t) && t[0].v[0][0] == 1 && t[0].v[0][1] == -2 && t[0].v[0][2] == 0.5f && nm_accel_is_active(t[0]), "vertices of halves");
     g.format = 34;
-    check(!nm_accel_read(g, 0, &t), "vertices of integers");
+    check(!read(g, 0, &t), "vertices of integers");
     g.format = 0;
-    check(!nm_accel_read(g, 0, &t), "no format");
+    check(!read(g, 0, &t), "no format");
     g.format = 30, g.count = ~0ull;
-    check(!nm_accel_read(g, 0, &t), "too many");
+    check(!read(g, 0, &t), "too many");
     check(t.size() == 1, "nothing is added when it fails");
 
     const float b[] = {-1, -2, -3, 1, 2, 3, 99, 0, 0, 0, 5, -1, 5, 99, 7, 8, 9, 7, 8, 9}; // Stride 28
     g = {};
     g.vertices = bytes(b), g.vertex_bytes = sizeof b, g.stride = 28, g.boxes = true, g.count = 4, g.table_offset = 12;
     t.clear();
-    check(nm_accel_read(g, 2, &t) && t.size() == 4 && t[0].box && t[0].v[0][2] == -3 && t[0].v[1][1] == 2 && t[0].geometry == 2 && t[2].primitive == 2 && t[2].table_offset == 12, "boxes");
-    check(nm_accel_is_active(t[0]) && !nm_accel_is_active(t[1]) && nm_accel_is_active(t[2]) && !nm_accel_is_active(t[3]), "a box that is none, one without a size and one outside of the buffer");
+    check(read(g, 2, &t) && t.size() == 3 && t[0].box && t[0].v[0][2] == -3 && t[0].v[1][1] == 2 && t[0].geometry == 2 && t[2].primitive == 2 && t[2].table_offset == 12, "boxes");
+    check(nm_accel_is_active(t[0]) && !nm_accel_is_active(t[1]) && nm_accel_is_active(t[2]), "a box that is none and one without a size");
+
+    // The count is what a program says, the memory for it is asked for only when the buffers have so many
+    const float nine[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const uint32_t six[] = {0, 1, 2, 3, 4, 5};
+    const struct { bool boxes, indexed; uint64_t bytes, stride, there; } cases[] = {
+        {false, false, 72, 0, 2}, {false, false, 71, 0, 1}, {false, false, 35, 0, 0}, {false, false, 0, 0, 0}, {false, false, 40, 14, 1}, {false, false, 39, 14, 0}, {false, false, 72, 1, 20},
+        {false, true, 72, 0, 2}, {false, true, 12, 0, 2}, {true, false, 72, 0, 3}, {true, false, 47, 0, 1}, {true, false, 52, 28, 2}, {true, false, 23, 0, 0}};
+    for (const auto &c : cases) {
+        g = {};
+        g.vertices = bytes(nine), g.vertex_bytes = c.bytes, g.stride = c.stride, g.boxes = c.boxes, g.count = kNmAccelMaxPrimitives;
+        if (c.indexed) g.indices = bytes(six), g.index_bytes = sizeof six, g.index32 = true;
+        t.clear();
+        g_largest = 0;
+        check(read(g, 0, &t) && t.size() == c.there && g_largest <= 20 * sizeof(NmAccelPrimitive), "of 16777216 primitives there are " + std::to_string(c.there) + ", not " + std::to_string(t.size()) + ", and " + std::to_string(g_largest) + " bytes are asked for");
+        g.count = 1;
+        t.clear();
+        check(read(g, 0, &t) && t.size() == std::min<uint64_t>(c.there, 1), "one primitive of " + std::to_string(c.there));
+    }
+}
+
+// Each request for memory fails once. Every time there is a reason, what is in the structure stays, and nothing is lost (the sanitizer looks).
+static void test_no_memory(std::mt19937 &random) {
+    Triangles t = soup(300, random, 10, 1);
+    for (uint32_t i = 0; i < t.size(); ++i) t[i].geometry = 0, t[i].primitive = i;
+    const uint64_t bytes = nm_accel_max_bytes(t.size()), of_instances = nm_accel_max_bytes_of_instances(40);
+    std::vector<uint64_t> part(bytes / 8);
+    check(nm_accel_build(t, part.data(), bytes, 0x1000), "a part");
+    std::vector<NmAccelInstanceOf> in(40);
+    for (size_t i = 0; i < in.size(); ++i) in[i] = {{{1, 0, 0, float(i)}, {0, 1, 0, 0}, {0, 0, 1, 0}}, 0, 0xff, 0, 0, part.data()};
+    NmAccelGeometry g;
+    g.vertices = reinterpret_cast<const uint8_t *>(t[0].v), g.vertex_bytes = 36, g.count = 1;
+    std::vector<uint64_t> triangles(bytes / 8), instances(of_instances / 8);
+    const struct { const char *name; std::vector<uint64_t> *memory; std::function<bool(const char **)> work; } all[] = {
+        {"a build", &triangles, [&](const char **why) { return nm_accel_build(t, triangles.data(), bytes, 0x1000, why) != 0; }},
+        {"a refit", &triangles, [&](const char **why) { return nm_accel_refit(t, triangles.data(), why); }},
+        {"a build of instances", &instances, [&](const char **why) { return nm_accel_build_instances(in, false, instances.data(), of_instances, 0x1000, why) != 0; }},
+        {"a refit of instances", &instances, [&](const char **why) { return nm_accel_refit_instances(in, instances.data(), why); }},
+        {"reading", &triangles, [&](const char **why) { Triangles out; return read(g, 0, &out, why); }}};
+    for (const auto &[name, memory, work] : all) {
+        size_t failed = 0;
+        for (bool done = false; !done; ++failed) {
+            const std::vector<uint64_t> before = *memory;
+            const char *why = nullptr;
+            g_asked = 0, g_fails_at = failed;
+            done = work(&why);
+            g_fails_at = ~size_t(0);
+            if (done) break;
+            if (!check(why && std::string(why) == kNmAccelNoMemory && *memory == before, std::string(name) + " without request " + std::to_string(failed) + " for memory: " + (why ? why : "no reason"))) break;
+        }
+        check(failed > 0, std::string(name) + " asks for memory");
+    }
+    const char *why = nullptr;
+    check(!nm_accel_build(t, triangles.data(), bytes / 2, 0x1000, &why) && why && std::string(why) == kNmAccelTooSmall, "the reason when a structure is too small");
 }
 
 static Triangles boxes(uint32_t count, std::mt19937 &random, float place, float size) {
@@ -293,9 +362,19 @@ static void test_refit(std::mt19937 &random) {
     Triangles other = t;
     other.pop_back();
     const std::vector<uint64_t> before = s.memory;
-    check(!nm_accel_refit(other, s.memory.data()), "one is missing");
-    check(!nm_accel_refit({}, s.memory.data()), "all are missing");
+    // It is half new then. Nothing may trace rays through that, so it becomes a structure that was never built
+    check(!nm_accel_refit(other, s.memory.data()) && !s.header().nodes, "one is missing");
     s.memory = before;
+    check(!nm_accel_refit({}, s.memory.data()) && !s.header().nodes, "all are missing");
+    s.memory = before;
+
+    check(nm_accel::is_built(s.bytes(), s.used, Built::kAddress), "it is built");
+    check(!nm_accel::is_built(s.bytes(), s.used - 1, Built::kAddress) && !nm_accel::is_built(s.bytes(), 100, Built::kAddress), "but not in less memory");
+    check(!nm_accel::is_built(s.bytes(), s.used, Built::kAddress + 64), "nor at another address");
+    std::vector<uint64_t> anything(s.used / 8, 0x4000001000);
+    check(!nm_accel::is_built(anything.data(), s.used, Built::kAddress), "memory with anything in it is no structure");
+    std::fill(anything.begin(), anything.end(), 0);
+    check(!nm_accel::is_built(anything.data(), s.used, 0), "nor is empty memory");
 
     // A copy is the same structure at another address: only two words of the header differ
     std::vector<uint64_t> copy(s.used / 8 + 1, 0x7777777777777777ull);
@@ -303,6 +382,7 @@ static void test_refit(std::mt19937 &random) {
     check(nm_accel_copy(s.memory.data(), copy.data(), s.used, 0x9000) == s.used && copy.back() == 0x7777777777777777ull, "a copy");
     NmAccelHeader h = s.header(), k;
     std::memcpy(&k, copy.data(), sizeof k);
+    check(nm_accel::is_built(copy.data(), s.used, 0x9000), "a copy is built");
     check(k.self == 0x9000 && k.nodes - k.self == h.nodes - h.self && std::equal(copy.begin() + 16, copy.end() - 1, s.memory.begin() + 16), "what a copy has");
     k.self = h.self, k.nodes = h.nodes;
     check(!std::memcmp(&k, &h, sizeof h), "the header of a copy");
@@ -408,6 +488,7 @@ static void test_instances(std::mt19937 &random) {
             };
             walk_instances(0);
             check(found.size() == count, "every instance is there");
+            check(nm_accel::is_built(memory.data(), nm_accel_max_bytes_of_instances(count), Built::kAddress), "a structure of instances is built");
         }
         if (count) check(!nm_accel_refit_instances(std::vector<NmAccelInstanceOf>(count + 1), memory.data()), "another number of instances");
         check(!nm_accel_refit({}, memory.data()), "instances are no triangles");
@@ -482,6 +563,7 @@ int main() {
         if (!check(nm_accel_encode(x, tree, m.data(), most, 0) != 0, "nodes of " + std::to_string(n) + " triangles")) break;
     }
     test_read();
+    test_no_memory(random);
     if (g_failed) return std::fprintf(stderr, "nm_accel_test: %d failures\n", g_failed), 1;
     std::printf("nm_accel_test: PASS\n");
 }

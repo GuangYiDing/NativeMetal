@@ -91,25 +91,27 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
 
 
 def run_accel_tests(repo_root: Path) -> None:
-    """The builder of acceleration structures, a part of the Objective-C++ front end that is plain C++."""
+    """The builder of acceleration structures and the rules of ray tracing, parts of the Objective-C++ front end that are plain C++."""
     with tempfile.TemporaryDirectory() as td:
-        bin_path = Path(td) / "nm_accel_test"
-        cmd = [
-            "g++",
-            "-std=c++20",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            f"-I{repo_root / 'schema/include'}",
-            str(repo_root / "objc/NativeAdrenoMetalV2/tests/nm_accel_test.cpp"),
-            "-o",
-            str(bin_path),
-        ]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(bin_path)], check=True)
+        for name in ("nm_accel_test", "nm_ray_rules_test"):
+            bin_path = Path(td) / name
+            cmd = [
+                "g++",
+                "-std=c++20",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{repo_root / 'schema/include'}",
+                str(repo_root / f"objc/NativeAdrenoMetalV2/tests/{name}.cpp"),
+                "-pthread",
+                "-o",
+                str(bin_path),
+            ]
+            subprocess.run(cmd, check=True)
+            subprocess.run([str(bin_path)], check=True)
 
 
 def run_pm4_a740_tests(repo_root: Path) -> None:

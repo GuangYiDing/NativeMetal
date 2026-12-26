@@ -15661,6 +15661,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+    // Ray tracing (NMV2AccelerationStructure.inc)
+    NSHashTable *_rtSeen;                    // what has been made resident already (nm_v2_rt_first)
+    NSMutableArray<NMV2Buffer *> *_rtStores; // the memory of acceleration structures, declared like the resources above
+    NSMutableArray<NMV2Buffer *> *_rtWrites; // the buffers of tables that intersection functions may write to
+    BOOL _rtHasRun;                          // something was dispatched since _rtWrites were declared
     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
     __unsafe_unretained NMV2Buffer *_boundBuffers[kNMV2MaxComputeBufferSlots];
@@ -15736,6 +15741,7 @@ struct NMV2PatchFactors {
     uint32_t _depthClipClamp;
     uint32_t _glLineBits;   // OpenGL's line width and point size as flags of the depth bias state (gl_raster_state.h)
     uint32_t _glPointBits;
+    NSHashTable *_rtSeen[2];  // what ray tracing has made resident for vertex and for fragment functions (nm_v2_rt_first)
     BOOL _depthBiasDirty;
     BOOL _passOpenGLModeEnabled;
     BOOL _viewportTransformEnabled;
@@ -22305,23 +22311,18 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                _res.token_kind, _res.token_flags);
     }
 }
-// Heaps hand out no acceleration structures.
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
-    (void)size;
-    return nil;
+    return nm_v2_rt_create_in_heap(self, size, 0u, NO);
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
-    (void)descriptor;
-    return nil;
+    return nm_v2_rt_create_in_heap(self, nm_v2_rt_sizes(descriptor).accelerationStructureSize, 0u, NO);
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset {
-    (void)size; (void)offset;
-    return nil;
+    return nm_v2_rt_create_in_heap(self, size, offset, YES);
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
                                                                 offset:(NSUInteger)offset {
-    (void)descriptor; (void)offset;
-    return nil;
+    return nm_v2_rt_create_in_heap(self, nm_v2_rt_sizes(descriptor).accelerationStructureSize, offset, YES);
 }
 @end
 
@@ -39013,6 +39014,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
+    for (NMV2Buffer *store in _rtStores)
+        nm_v2_batch_use_resource(_cmdBuf->_batch, store->_res.token_id, store->_res.token_generation, store->_res.token_kind, store->_res.token_flags, csStageFlag);
     for (NMV2Heap *h in _declaredHeaps) {
         if (h && h->_res.token_id != 0) {
             // Metal spec: useHeap: grants read-only residency; writable heap resources require useResource:usage:Write.
@@ -39029,6 +39032,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
+    if (NMV2Buffer *store = nm_v2_rt_store(resource)) {
+        [self _rtUse:store];
+        return;
+    }
     if (NMV2Texture *t = nm_v2_as_texture(resource)) resource = nm_v2_read_texture(t, _cmdBuf);
     resource = nm_v2_icb_memory(resource);
     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
@@ -39583,6 +39590,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     const BOOL pipelineJustChanged = _computePipelineDirty;
     if (![self _flushComputePipeline]) return;
+    if (__builtin_expect(_rtWrites != nil, 0)) [self _rtDeclareWrites];
     if (indirectBuf) {
         if (indirectBuf->_res.token_id == 0 || (indirectOffset & 3u) != 0 ||
             indirectOffset > indirectBuf->_length ||
@@ -43477,6 +43485,10 @@ regularIndexed:
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    if (NMV2Buffer *store = nm_v2_rt_store(resource)) {
+        if (stages != MTLRenderStageFragment) [self _rtUse:store stages:MTLRenderStageVertex];
+        if (stages == 0 || (stages & MTLRenderStageFragment) != 0) [self _rtUse:store stages:MTLRenderStageFragment];
+    }
     resource = nm_v2_icb_memory(resource);
     const BOOL reqWrite = ((usage & MTLResourceUsageWrite) != 0);
     const BOOL isWriteBool = reqWrite && !nm_v2_resource_is_gpu_ro(resource);
@@ -45252,6 +45264,10 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
     return nm_v2_rt_create((id<MTLDevice>)self, nm_v2_rt_sizes(descriptor).accelerationStructureSize);
+}
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size { return nm_v2_rt_heap_size(size); }
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    return nm_v2_rt_heap_size(nm_v2_rt_sizes(descriptor).accelerationStructureSize);
 }
 - (BOOL)supportsRaytracingFromRender { return nm_v2_rt_on(); }
 - (BOOL)supportsFunctionPointers { return NO; }
@@ -53990,7 +54006,7 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
 - (BOOL)supportsGPUStatistics { return NO; }
 - (BOOL)supportsPerformanceStateAssertion { return NO; }
-- (BOOL)supportsHeapAccelerationStructureAllocation { return NO; }
+- (BOOL)supportsHeapAccelerationStructureAllocation { return nm_v2_rt_on(); }
 - (BOOL)supportsRayTracingPerPrimitiveData { return NO; }
 - (BOOL)supportsRayTracingIndirectInstanceAccelerationStructureBuild { return NO; }
 - (BOOL)supportsRayTracingExtendedVertexFormats { return NO; }

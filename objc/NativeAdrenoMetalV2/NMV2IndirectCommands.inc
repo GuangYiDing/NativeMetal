@@ -670,6 +670,7 @@ static NMV2ComputeCommandEncoder *nm_v2_compute_encoder_copy(NMV2ComputeCommandE
     for (uint32_t i = 0; i < kNMV2MaxSamplerSlots; ++i) to->_boundSamplers[i] = from->_boundSamplers[i];
     to->_declaredResources = [from->_declaredResources mutableCopy];
     to->_declaredHeaps = [from->_declaredHeaps mutableCopy];
+    to->_rtStores = [from->_rtStores mutableCopy];
     return to;
 }
 

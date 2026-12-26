@@ -28,9 +28,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <vector>
+#include <new>
+#include <span>
+#include <type_traits>
+#include <utility>
 
 #include "native_metal/accel_layout.h"
 #include "native_metal/vertex_format.hpp"
@@ -38,6 +42,62 @@
 // Primitives of all geometries together, or instances. The node numbers, the parents and the sizes would allow more; the memory that
 // the build needs on the CPU, about 200 bytes for each, is what limits it.
 static constexpr uint64_t kNmAccelMaxPrimitives = 1u << 24;
+
+// Where the memory for a build comes from. The test has its own, which fails.
+#ifndef NM_ACCEL_REALLOC
+#define NM_ACCEL_REALLOC std::realloc
+#define NM_ACCEL_FREE std::free
+#endif
+
+// The front end is compiled without exceptions, so a std::vector that gets no memory would end the program. This one says so. Everything
+// here knows its largest size before it starts: whoever adds something has reserved the room for it.
+template <class T> class NmAccelArray {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T *data_ = nullptr;
+    size_t size_ = 0, room_ = 0;
+
+public:
+    NmAccelArray() = default;
+    NmAccelArray(NmAccelArray &&o) noexcept : data_(std::exchange(o.data_, nullptr)), size_(std::exchange(o.size_, 0)), room_(std::exchange(o.room_, 0)) {}
+    NmAccelArray &operator=(NmAccelArray &&) = delete;
+    ~NmAccelArray() { NM_ACCEL_FREE(data_); }
+    bool reserve(size_t count) { // False: there is no memory. What is in it stays
+        if (count <= room_) return true;
+        void *const p = count > SIZE_MAX / sizeof(T) ? nullptr : NM_ACCEL_REALLOC(static_cast<void *>(data_), count * sizeof(T));
+        if (!p) return false;
+        data_ = static_cast<T *>(p), room_ = count;
+        return true;
+    }
+    bool resize(size_t count) {
+        if (!reserve(count)) return false;
+        while (size_ < count) push_back(T());
+        size_ = count;
+        return true;
+    }
+    void push_back(const T &v) { ::new (static_cast<void *>(data_ + size_++)) T(v); }
+    void pop_back() { --size_; }
+    void clear() { size_ = 0; }
+    T &back() { return data_[size_ - 1]; }
+    T &operator[](size_t i) { return data_[i]; }
+    const T &operator[](size_t i) const { return data_[i]; }
+    T *data() { return data_; }
+    const T *data() const { return data_; }
+    size_t size() const { return size_; }
+    bool empty() const { return !size_; }
+    T *begin() { return data_; }
+    T *end() { return data_ + size_; }
+    const T *begin() const { return data_; }
+    const T *end() const { return data_ + size_; }
+};
+
+// What can go wrong. `why` may be null.
+static constexpr char kNmAccelNoMemory[] = "not enough memory for the build";
+static constexpr char kNmAccelTooSmall[] = "the acceleration structure is too small";
+static constexpr char kNmAccelOthers[] = "refitting with something else than the structure was built from";
+static inline bool nm_accel_fail(const char **why, const char *text) {
+    if (why) *why = text;
+    return false;
+}
 
 struct NmAccelPrimitive {
     float v[3][3]; // of a box: the lower corner, the upper one, nothing
@@ -112,41 +172,45 @@ static inline void nm_accel_read_matrix(const uint8_t *from, bool row_major, flo
     for (int i = 0; i < 12; ++i) std::memcpy(row_major ? &m[i / 4][i % 4] : &m[i % 3][i / 3], from + 4 * i, 4);
 }
 
-// Adds the primitives of a geometry. One that lies outside of its buffers stays in the list, where nothing hits it. False: a vertex
-// format that has no positions, or too many primitives.
-static inline bool nm_accel_read(const NmAccelGeometry &g, uint32_t number, std::vector<NmAccelPrimitive> *out) {
-    if (g.count > kNmAccelMaxPrimitives - std::min<uint64_t>(out->size(), kNmAccelMaxPrimitives)) return false;
-    out->reserve(out->size() + g.count);
+// How many things of `size` bytes, `stride` apart, lie in `bytes` bytes
+static inline uint64_t nm_accel_fit(uint64_t bytes, uint64_t size, uint64_t stride) { return bytes < size ? 0 : (bytes - size) / stride + 1; }
+
+// Adds the primitives of a geometry. The count is only what a program says: no memory is asked for more primitives than the buffers
+// hold, and those behind the end of a buffer, which nothing could hit, are left out; whoever wants to know compares the counts. A
+// triangle with an index of no vertex stays in the list, where nothing hits it. False: a vertex format that has no positions, no
+// matrix, too many primitives, no memory.
+static inline bool nm_accel_read(const NmAccelGeometry &g, uint32_t number, NmAccelArray<NmAccelPrimitive> *out, const char **why = nullptr) {
+    if (g.count > kNmAccelMaxPrimitives - std::min<uint64_t>(out->size(), kNmAccelMaxPrimitives)) return nm_accel_fail(why, "too many primitives");
     if (g.boxes) {
-        const uint64_t stride = g.stride ? g.stride : 24;
-        for (uint64_t i = 0; i < g.count; ++i) {
+        const uint64_t stride = g.stride ? g.stride : 24, count = std::min(g.count, nm_accel_fit(g.vertex_bytes, 24, stride));
+        if (!out->reserve(out->size() + count)) return nm_accel_fail(why, kNmAccelNoMemory);
+        for (uint64_t i = 0; i < count; ++i) {
             NmAccelPrimitive r{{{NAN}}, static_cast<uint32_t>(i), number, g.opaque, true, g.table_offset};
-            if (i <= g.vertex_bytes / stride && i * stride + 24 <= g.vertex_bytes) std::memcpy(r.v, g.vertices + i * stride, 24);
+            std::memcpy(r.v, g.vertices + i * stride, 24);
             out->push_back(r);
         }
         return true;
     }
     const nm_vertex::Format format = nm_vertex::vertex_format(g.format);
     const uint64_t size = format.bytes(), stride = g.stride ? g.stride : size;
-    if (!size || format.integers()) return false;
+    if (!size || format.integers()) return nm_accel_fail(why, "a vertex format without positions");
     float m[3][4] = {};
-    if (g.matrix && g.matrix_bytes < 48) return false;
+    if (g.matrix && g.matrix_bytes < 48) return nm_accel_fail(why, "no matrix at this place of its buffer");
     if (g.matrix) nm_accel_read_matrix(g.matrix, g.row_major, m);
     const uint32_t index_size = g.index32 ? 4 : 2;
-    for (uint64_t t = 0; t < g.count; ++t) {
+    const uint64_t vertices = nm_accel_fit(g.vertex_bytes, size, stride), count = std::min(g.count, (g.indices ? g.index_bytes / index_size : vertices) / 3);
+    if (!out->reserve(out->size() + count)) return nm_accel_fail(why, kNmAccelNoMemory);
+    for (uint64_t t = 0; t < count; ++t) {
         NmAccelPrimitive r{{}, static_cast<uint32_t>(t), number, g.opaque, false, g.table_offset};
         for (uint64_t k = 0; k < 3; ++k) {
             uint64_t vertex = 3 * t + k;
-            bool there = true;
             if (g.indices) {
-                there = (vertex + 1) * index_size <= g.index_bytes;
                 uint32_t index = 0;
-                if (there) std::memcpy(&index, g.indices + vertex * index_size, index_size);
+                std::memcpy(&index, g.indices + vertex * index_size, index_size);
                 vertex = index;
             }
-            there = there && vertex <= g.vertex_bytes / stride && vertex * stride + size <= g.vertex_bytes;
             float p[4] = {NAN, NAN, NAN, 1};
-            if (there) {
+            if (vertex < vertices) {
                 uint32_t bits[4];
                 nm_vertex::fetch(format, g.vertices + vertex * stride, true, bits);
                 std::memcpy(p, bits, 12);
@@ -168,20 +232,21 @@ struct Internal {
 };
 
 struct Tree {
-    std::vector<uint32_t> order; // The primitives that are in it
-    std::vector<NmAccelBox> box; // of each primitive
-    std::vector<Internal> nodes; // 0 is the root, when there are two primitives or more
+    NmAccelArray<uint32_t> order; // The primitives that are in it
+    NmAccelArray<NmAccelBox> box; // of each primitive
+    NmAccelArray<Internal> nodes; // 0 is the root, when there are two primitives or more
 };
 
-// From t.box and t.order
-static inline void split(Tree &t) {
+// From t.box and t.order. False: no memory
+static inline bool split(Tree &t) {
     t.nodes.clear();
-    if (t.order.size() < 2) return;
+    if (t.order.size() < 2) return true;
     const auto center = [&](uint32_t i, int axis) { return t.box[i].empty() ? 0 : 0.5f * t.box[i].min[axis] + 0.5f * t.box[i].max[axis]; };
 
     struct Job { uint32_t first, count, node, slot; };
-    std::vector<Job> jobs{{0, static_cast<uint32_t>(t.order.size()), NM_ACCEL_NO_NODE, 0}};
-    t.nodes.reserve(t.order.size() - 1);
+    NmAccelArray<Job> jobs; // Those that wait have nothing in common, so there are never more of them than primitives
+    if (!jobs.reserve(t.order.size()) || !t.nodes.reserve(t.order.size() - 1)) return false;
+    jobs.push_back({0, static_cast<uint32_t>(t.order.size()), NM_ACCEL_NO_NODE, 0});
     while (!jobs.empty()) {
         const Job j = jobs.back();
         jobs.pop_back();
@@ -191,7 +256,7 @@ static inline void split(Tree &t) {
             continue;
         }
         const uint32_t me = static_cast<uint32_t>(t.nodes.size());
-        t.nodes.emplace_back();
+        t.nodes.push_back({});
         if (j.node != NM_ACCEL_NO_NODE) t.nodes[j.node].child[j.slot] = me;
         NmAccelBox all, centers;
         for (uint32_t i = 0; i < j.count; ++i) {
@@ -239,16 +304,17 @@ static inline void split(Tree &t) {
         jobs.push_back({j.first + left, j.count - left, me, 1});
         jobs.push_back({j.first, left, me, 0});
     }
+    return true;
 }
 
-static inline void make_tree(const std::vector<NmAccelPrimitive> &primitives, Tree &t) {
+static inline bool make_tree(std::span<const NmAccelPrimitive> primitives, Tree &t) {
     t.order.clear();
-    t.box.resize(primitives.size());
+    if (!t.order.reserve(primitives.size()) || !t.box.resize(primitives.size())) return false;
     for (uint32_t i = 0; i < primitives.size(); ++i) {
         t.box[i] = nm_accel_box_of(primitives[i]);
         if (!t.box[i].empty()) t.order.push_back(i);
     }
-    split(t);
+    return split(t);
 }
 
 // From here on Mesa's encode.comp. Its three components of a vector are one after the other here.
@@ -310,18 +376,26 @@ static inline NmAccelHeader read_header(const void *memory) {
     std::memcpy(&h, memory, sizeof h);
     return h;
 }
+// Whether the `bytes` bytes that the GPU sees at `address` begin with a structure that was built there. In a heap there may be anything.
+static inline bool is_built(const void *memory, uint64_t bytes, uint64_t address) {
+    if (bytes < sizeof(NmAccelHeader)) return false;
+    const NmAccelHeader h = read_header(memory);
+    return h.self == address && h.node_count > 0 && h.instance_count <= kNmAccelMaxPrimitives && h.size <= bytes && h.nodes == address + nm_accel_nodes_offset(h.node_count, h.instance_count) &&
+           h.size == nm_accel_bytes_of_nodes(h.node_count, h.instance_count);
+}
 static inline void set_bounds(NmAccelHeader &h, const NmAccelBox &b) {
     for (int c = 0; c < 3; ++c) h.bounds_min[c] = b.empty() ? 0 : b.min[c], h.bounds_max[c] = b.empty() ? 0 : b.max[c];
 }
 
 // Writes the parents, the nodes and the header without its flags to `memory`, which holds `bytes` bytes and which the GPU sees at
 // `address`, a multiple of 64. leaf(node, i) writes the leaf for primitive i. `type` is that of all internal nodes. Returns the
-// bytes that are used. 0: not enough memory, nothing was written.
+// bytes that are used. 0: not enough memory, there or for the work; nothing was written.
 template <class Leaf>
-static inline uint64_t encode(const Tree &tree, uint32_t type, uint64_t instances, const Leaf &leaf, void *memory, uint64_t bytes, uint64_t address) {
+static inline uint64_t encode(const Tree &tree, uint32_t type, uint64_t instances, const Leaf &leaf, void *memory, uint64_t bytes, uint64_t address, const char **why) {
     // Each internal node with the number of its first child. The children are numbered in the order in which this gets to them.
     struct Wide { uint32_t number, first_child, count, child[NM_ACCEL_WIDTH]; };
-    std::vector<Wide> wide;
+    NmAccelArray<Wide> wide; // All nodes that are no leaves
+    if (!wide.reserve(nm_accel_max_nodes(tree.order.size()) - tree.order.size())) return nm_accel_fail(why, kNmAccelNoMemory);
     uint32_t nodes = 1;
     if (tree.order.size() > 1) wide.push_back({0, 1, 2, {tree.nodes[0].child[0], tree.nodes[0].child[1]}});
     for (size_t w = 0; w < wide.size(); ++w) {
@@ -347,7 +421,7 @@ static inline uint64_t encode(const Tree &tree, uint32_t type, uint64_t instance
     }
 
     const uint64_t offset = nm_accel_nodes_offset(nodes, instances), used = nm_accel_bytes_of_nodes(nodes, instances);
-    if (used > bytes) return 0;
+    if (used > bytes) return nm_accel_fail(why, kNmAccelTooSmall);
     uint8_t *const root = static_cast<uint8_t *>(memory) + offset;
     const auto set_parent = [&](uint32_t child, uint32_t parent) { std::memcpy(root - uint64_t(child) * 4 - 4, &parent, 4); };
     const auto node = [&](uint32_t number) { return static_cast<void *>(root + uint64_t(number) * NM_ACCEL_NODE_BYTES); };
@@ -380,22 +454,27 @@ static inline uint64_t encode(const Tree &tree, uint32_t type, uint64_t instance
 }
 
 // New contents for the leaves; the tree stays as it is and gets new boxes. leaf(node, box) writes one again and says where it is,
-// or returns false: then the structure is spoilt. The children of a node come behind it.
-template <class Leaf> static inline bool refit(void *memory, NmAccelHeader &h, const Leaf &leaf) {
+// or returns false: then half of the structure is new, and it becomes one that was never built. The children of a node come behind it.
+template <class Leaf> static inline bool refit(void *memory, NmAccelHeader &h, const Leaf &leaf, const char **why) {
     uint8_t *const root = static_cast<uint8_t *>(memory) + (h.nodes - h.self);
-    std::vector<NmAccelBox> box(h.node_count);
+    NmAccelArray<NmAccelBox> box;
+    if (!box.resize(h.node_count)) return nm_accel_fail(why, kNmAccelNoMemory);
+    const auto spoilt = [&] {
+        std::memset(memory, 0, sizeof h);
+        return nm_accel_fail(why, kNmAccelOthers);
+    };
     for (uint32_t n = h.node_count; n-- > 0;) {
         void *const at = root + uint64_t(n) * NM_ACCEL_NODE_BYTES;
         NmAccelLeaf as_leaf;
         std::memcpy(&as_leaf, at, sizeof as_leaf);
         if (as_leaf.type & NM_ACCEL_NODE_LEAF) {
-            if (!leaf(static_cast<NmAccelLeaf *>(at), &box[n])) return false;
+            if (!leaf(static_cast<NmAccelLeaf *>(at), &box[n])) return spoilt();
             continue;
         }
         NmAccelInternal node;
         std::memcpy(&node, at, sizeof node);
         if (!node.child_count) continue;
-        if (node.first_child <= n || node.first_child + uint64_t(node.child_count) > h.node_count || node.child_count > NM_ACCEL_WIDTH) return false;
+        if (node.first_child <= n || node.first_child + uint64_t(node.child_count) > h.node_count || node.child_count > NM_ACCEL_WIDTH) return spoilt();
         for (uint32_t i = 0; i < node.child_count; ++i) box[n].add(box[node.first_child + i]);
         encode_internal(static_cast<NmAccelInternal *>(at), &box[node.first_child], node.child_count, node.first_child, uint32_t(node.type) << 16);
     }
@@ -413,9 +492,10 @@ struct Flags { // of a structure, from its primitives
 
 } // namespace nm_accel
 
-// Builds a structure of primitives. nm_accel_max_bytes() of their number are always enough; 0: they are more than `bytes`.
-static inline uint64_t nm_accel_encode(const std::vector<NmAccelPrimitive> &primitives, const nm_accel::Tree &tree, void *memory, uint64_t bytes, uint64_t address) {
-    const uint64_t used = nm_accel::encode(tree, 0, 0, [&](NmAccelLeaf *node, uint32_t i) { nm_accel::encode_leaf(node, primitives[i]); }, memory, bytes, address);
+// Builds a structure of primitives and returns its size. nm_accel_max_bytes() of their number are always enough; 0: they are more than
+// `bytes`, or there is no memory for the work. What was there before stays then.
+static inline uint64_t nm_accel_encode(std::span<const NmAccelPrimitive> primitives, const nm_accel::Tree &tree, void *memory, uint64_t bytes, uint64_t address, const char **why = nullptr) {
+    const uint64_t used = nm_accel::encode(tree, 0, 0, [&](NmAccelLeaf *node, uint32_t i) { nm_accel::encode_leaf(node, primitives[i]); }, memory, bytes, address, why);
     if (!used) return 0;
     nm_accel::Flags flags;
     for (uint32_t i : tree.order) flags.add(primitives[i]);
@@ -424,20 +504,22 @@ static inline uint64_t nm_accel_encode(const std::vector<NmAccelPrimitive> &prim
     std::memcpy(memory, &h, sizeof h);
     return used;
 }
-static inline uint64_t nm_accel_build(const std::vector<NmAccelPrimitive> &primitives, void *memory, uint64_t bytes, uint64_t address) {
-    if (primitives.size() > kNmAccelMaxPrimitives) return 0;
+static inline uint64_t nm_accel_build(std::span<const NmAccelPrimitive> primitives, void *memory, uint64_t bytes, uint64_t address, const char **why = nullptr) {
+    if (primitives.size() > kNmAccelMaxPrimitives) return nm_accel_fail(why, "too many primitives");
     nm_accel::Tree tree;
-    nm_accel::make_tree(primitives, tree);
-    return nm_accel_encode(primitives, tree, memory, bytes, address);
+    if (!nm_accel::make_tree(primitives, tree)) return nm_accel_fail(why, kNmAccelNoMemory);
+    return nm_accel_encode(primitives, tree, memory, bytes, address, why);
 }
 
 // Moves the primitives of a structure to where `primitives` has them, which are those of nm_accel_read() for the same geometries.
-// One that could not be hit when the structure was built is not in it and stays so. False: they are others.
-static inline bool nm_accel_refit(const std::vector<NmAccelPrimitive> &primitives, void *memory) {
-    std::vector<size_t> first; // of each geometry
-    for (size_t i = 0; i < primitives.size(); ++i) if (!primitives[i].primitive) first.resize(size_t(primitives[i].geometry) + 1, i);
+// One that could not be hit when the structure was built is not in it and stays so. False: they are others, or there is no memory for
+// the work.
+static inline bool nm_accel_refit(std::span<const NmAccelPrimitive> primitives, void *memory, const char **why = nullptr) {
     NmAccelHeader h = nm_accel::read_header(memory);
-    if (!h.nodes || h.flags & NM_ACCEL_OF_INSTANCES) return false;
+    if (!h.nodes || h.flags & NM_ACCEL_OF_INSTANCES) return nm_accel_fail(why, kNmAccelOthers);
+    NmAccelArray<size_t> first; // of each geometry
+    if (!first.resize(primitives.empty() ? 0 : size_t(primitives.back().geometry) + 1)) return nm_accel_fail(why, kNmAccelNoMemory);
+    for (size_t i = primitives.size(); i-- > 0;) if (!primitives[i].primitive && primitives[i].geometry < first.size()) first[primitives[i].geometry] = i;
     nm_accel::Flags flags;
     if (!nm_accel::refit(memory, h, [&](NmAccelLeaf *node, NmAccelBox *box) {
             if (node->geometry >= first.size()) return false;
@@ -449,7 +531,7 @@ static inline bool nm_accel_refit(const std::vector<NmAccelPrimitive> &primitive
             else flags.add(p);
             nm_accel::encode_leaf(node, p);
             return true;
-        })) return false;
+        }, why)) return false;
     h.flags = flags.all;
     std::memcpy(memory, &h, sizeof h);
     return true;
@@ -536,19 +618,20 @@ static inline Instance make_instance(const NmAccelInstanceOf &in, uint32_t numbe
 } // namespace nm_accel
 
 // Builds a structure of instances. All of them are in the tree, also those that nothing can hit now: refitting may change that.
-// nm_accel_max_bytes_of_instances() of their number are always enough; 0: they are more than `bytes`.
-static inline uint64_t nm_accel_build_instances(const std::vector<NmAccelInstanceOf> &instances, bool wide_masks, void *memory, uint64_t bytes, uint64_t address) {
-    if (instances.size() > kNmAccelMaxPrimitives) return 0;
-    std::vector<nm_accel::Instance> made;
+// nm_accel_max_bytes_of_instances() of their number are always enough; 0: they are more than `bytes`, or there is no memory for the work.
+static inline uint64_t nm_accel_build_instances(std::span<const NmAccelInstanceOf> instances, bool wide_masks, void *memory, uint64_t bytes, uint64_t address, const char **why = nullptr) {
+    if (instances.size() > kNmAccelMaxPrimitives) return nm_accel_fail(why, "too many instances");
+    NmAccelArray<nm_accel::Instance> made;
     nm_accel::Tree tree;
+    if (!made.reserve(instances.size()) || !tree.box.reserve(instances.size()) || !tree.order.reserve(instances.size())) return nm_accel_fail(why, kNmAccelNoMemory);
     for (uint32_t i = 0; i < instances.size(); ++i) {
         made.push_back(nm_accel::make_instance(instances[i], i, wide_masks));
         tree.box.push_back(made.back().box);
         tree.order.push_back(i);
     }
-    nm_accel::split(tree);
+    if (!nm_accel::split(tree)) return nm_accel_fail(why, kNmAccelNoMemory);
     const uint64_t used = nm_accel::encode(tree, NM_ACCEL_NODE_INSTANCES, instances.size(), [&](NmAccelLeaf *node, uint32_t i) { std::memcpy(node, &made[i].leaf, sizeof *node); },
-                                           memory, bytes, address);
+                                           memory, bytes, address, why);
     if (!used) return 0;
     NmAccelHeader h = nm_accel::read_header(memory);
     h.flags = NM_ACCEL_OF_INSTANCES | (wide_masks ? static_cast<uint32_t>(NM_ACCEL_WIDE_MASKS) : 0u);
@@ -556,10 +639,10 @@ static inline uint64_t nm_accel_build_instances(const std::vector<NmAccelInstanc
     for (size_t i = 0; i < made.size(); ++i) std::memcpy(static_cast<uint8_t *>(memory) + sizeof h + i * sizeof(NmAccelInstance), &made[i].record, sizeof(NmAccelInstance));
     return used;
 }
-// False: it is another number of instances
-static inline bool nm_accel_refit_instances(const std::vector<NmAccelInstanceOf> &instances, void *memory) {
+// False: it is another number of instances, or there is no memory for the work
+static inline bool nm_accel_refit_instances(std::span<const NmAccelInstanceOf> instances, void *memory, const char **why = nullptr) {
     NmAccelHeader h = nm_accel::read_header(memory);
-    if (!h.nodes || !(h.flags & NM_ACCEL_OF_INSTANCES) || h.instance_count != instances.size()) return false;
+    if (!h.nodes || !(h.flags & NM_ACCEL_OF_INSTANCES) || h.instance_count != instances.size()) return nm_accel_fail(why, kNmAccelOthers);
     if (!nm_accel::refit(memory, h, [&](NmAccelLeaf *node, NmAccelBox *box) {
             const uint32_t i = node->id;
             if (i >= instances.size()) return false;
@@ -568,7 +651,7 @@ static inline bool nm_accel_refit_instances(const std::vector<NmAccelInstanceOf>
             std::memcpy(static_cast<uint8_t *>(memory) + sizeof h + i * sizeof(NmAccelInstance), &made.record, sizeof(NmAccelInstance));
             *box = made.box;
             return true;
-        })) return false;
+        }, why)) return false;
     std::memcpy(memory, &h, sizeof h);
     return true;
 }

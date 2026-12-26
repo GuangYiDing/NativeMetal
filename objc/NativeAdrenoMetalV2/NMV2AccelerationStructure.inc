@@ -4,7 +4,8 @@
 // The structures that there are by their gpuResourceID, for descriptors of instances that name them so
 struct NMV2RayHandles {
     std::mutex mutex;
-    std::unordered_map<uint64_t, __unsafe_unretained NMV2Buffer *> stores;  // Each leaves in the dealloc of its owner
+    // Each leaves in the dealloc of its owner. Two that have the same place of a heap, one after the other, have the same address.
+    std::unordered_multimap<uint64_t, __unsafe_unretained NMV2Buffer *> stores;
 };
 static NMV2RayHandles &nm_v2_rt_handles() {
     static NMV2RayHandles *const all = new NMV2RayHandles;
@@ -12,8 +13,10 @@ static NMV2RayHandles &nm_v2_rt_handles() {
 }
 static NMV2Buffer *nm_v2_rt_store_of_handle(uint64_t handle) {
     std::lock_guard<std::mutex> lock(nm_v2_rt_handles().mutex);
-    const auto it = nm_v2_rt_handles().stores.find(handle);
-    return it == nm_v2_rt_handles().stores.end() ? nil : it->second;
+    const auto same = nm_v2_rt_handles().stores.equal_range(handle);
+    NMV2Buffer *found = nil;  // The largest of those at one place: what was built there fits into it
+    for (auto it = same.first; it != same.second; ++it) if (!found || found->_length < it->second->_length) found = it->second;
+    return found;
 }
 
 @implementation NMV2AccelerationStructure
@@ -27,19 +30,24 @@ static NMV2Buffer *nm_v2_rt_store_of_handle(uint64_t handle) {
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (NSUInteger)allocatedSize { return _store.allocatedSize; }
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
+- (id<MTLHeap>)heap { return _store.heap; }
+- (NSUInteger)heapOffset { return _store.heapOffset; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     (void)state;
     return MTLPurgeableStateNonVolatile;
 }
-- (void)makeAliasable {}
-- (BOOL)isAliasable { return NO; }
+- (void)makeAliasable { [_store makeAliasable]; }
+- (BOOL)isAliasable { return _store.isAliasable; }
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token { return [_store setOwnerWithIdentity:task_id_token]; }
 - (void)dealloc {
     if (!_store) return;
     std::lock_guard<std::mutex> lock(nm_v2_rt_handles().mutex);
-    nm_v2_rt_handles().stores.erase(_store.gpuAddress);
+    const auto same = nm_v2_rt_handles().stores.equal_range(_store.gpuAddress);
+    for (auto it = same.first; it != same.second; ++it) {
+        if (it->second != _store) continue;
+        nm_v2_rt_handles().stores.erase(it);
+        return;
+    }
 }
 @end
 
@@ -55,15 +63,21 @@ static void nm_v2_rt_error(NMV2CommandBuffer *cb, NSString *text) {
     }
 }
 
-// A structure of instances keeps the memory of those that it has instances of: whoever holds its own memory, such as a command buffer
-// that uses it, holds theirs too. `keeper` holds what it had so far, which the GPU may still be reading.
-static const char nm_v2_rt_kept_key = 0;
-static NSArray *nm_v2_rt_kept(NMV2Buffer *store) { return objc_getAssociatedObject(store, &nm_v2_rt_kept_key); }
-static void nm_v2_rt_keep(NMV2Buffer *store, NSArray *parts, NMV2CommandBuffer *keeper) {
-    NSArray *before = nm_v2_rt_kept(store);
-    if (before) nm_v2_cb_retain_fast(keeper, before);
-    if (before != parts) objc_setAssociatedObject(store, &nm_v2_rt_kept_key, parts, OBJC_ASSOCIATION_RETAIN);
+// A structure of instances keeps the memory of those that it has instances of, as lists: whoever holds its own memory holds theirs too.
+// The lists change when a build runs (NmRayParts); a command buffer that uses the structure keeps those that there are at that time.
+using NMV2RayParts = NmRayParts<NSArray *>;
+@interface NMV2RayPartsOfStore : NSObject {
+@public
+    std::shared_ptr<NMV2RayParts> _parts;
 }
+@end
+@implementation NMV2RayPartsOfStore
+@end
+static const char nm_v2_rt_parts_key = 0;
+static std::shared_ptr<NMV2RayParts> nm_v2_rt_parts(NMV2Buffer *store) {  // Every store of a structure has them from the beginning
+    return ((NMV2RayPartsOfStore *)objc_getAssociatedObject(store, &nm_v2_rt_parts_key))->_parts;
+}
+static bool nm_v2_rt_is_built(NMV2Buffer *store) { return nm_accel::is_built(store->_res.cpu_ptr, store->_length, store.gpuAddress); }
 
 // What a descriptor says at the time of the call; the program may change it afterwards. Only the contents of the buffers are read
 // when the structure is built.
@@ -179,26 +193,53 @@ static void nm_v2_rt_mark_written(NMV2DeviceState *st, NMV2Buffer *b) {
     nm_v2_resource_mark_cpu_written(st->_dev, b->_res.token_id, b->_res.token_generation, b->_res.token_kind, b->_res.token_flags);
 }
 
-static NMV2AccelerationStructure *nm_v2_rt_create(id<MTLDevice> device, NSUInteger size) {
-    if (!nm_v2_rt_on() || size == 0u) return nil;
-    const NSUInteger length = std::max<NSUInteger>(size, sizeof(NmAccelHeader));
-    NMV2Buffer *store = nm_v2_as_buffer([device newBufferWithLength:length options:MTLResourceStorageModeShared]);
-    NMV2DeviceState *st = store ? nm_v2_state(device) : nil;
-    if (!st || !store->_res.cpu_ptr || store.gpuAddress % NM_ACCEL_NODE_BYTES) return nil;
-    memset(store->_res.cpu_ptr, 0, sizeof(NmAccelHeader));  // no ray hits it before it is built
-    nm_v2_rt_mark_written(st, store);
+static NMV2AccelerationStructure *nm_v2_rt_create_with(id<MTLDevice> device, NMV2Buffer *store, NSUInteger size) {
+    if (!store->_res.cpu_ptr || store.gpuAddress % NM_ACCEL_NODE_BYTES) return nil;
+    NMV2RayPartsOfStore *parts = [[NMV2RayPartsOfStore alloc] init];
+    parts->_parts = std::make_shared<NMV2RayParts>();
+    objc_setAssociatedObject(store, &nm_v2_rt_parts_key, parts, OBJC_ASSOCIATION_RETAIN);
     NMV2AccelerationStructure *made = [[NMV2AccelerationStructure alloc] init];
     made->_device = device;
     made->_store = store;
     made->_size = size;
     std::lock_guard<std::mutex> lock(nm_v2_rt_handles().mutex);
-    nm_v2_rt_handles().stores[store.gpuAddress] = store;
+    nm_v2_rt_handles().stores.emplace(store.gpuAddress, store);
     return made;
+}
+static NSUInteger nm_v2_rt_length(NSUInteger size) { return std::max<NSUInteger>(size, sizeof(NmAccelHeader)); }
+static NMV2AccelerationStructure *nm_v2_rt_create(id<MTLDevice> device, NSUInteger size) {
+    if (!nm_v2_rt_on() || size == 0u) return nil;
+    NMV2Buffer *store = nm_v2_as_buffer([device newBufferWithLength:nm_v2_rt_length(size) options:MTLResourceStorageModeShared]);
+    NMV2DeviceState *st = store ? nm_v2_state(device) : nil;
+    if (!st || !store->_res.cpu_ptr) return nil;
+    memset(store->_res.cpu_ptr, 0, sizeof(NmAccelHeader));  // no ray hits it before it is built
+    nm_v2_rt_mark_written(st, store);
+    return nm_v2_rt_create_with(device, store, size);
+}
+// The memory stays as it is: what had this place of the heap before may still be in use, and only the GPU knows for how long. So a ray
+// through a structure in a heap that was never built is as undefined as Metal says. The CPU looks before it reads one.
+static NMV2AccelerationStructure *nm_v2_rt_create_in_heap(NMV2Heap *heap, NSUInteger size, NSUInteger offset, BOOL placed) {
+    if (!nm_v2_rt_on()) {
+        NM_V2_NOTE_UNSUPPORTED("");
+        return nil;
+    }
+    if (size == 0u) return nil;
+    NMV2Buffer *store = nm_v2_as_buffer([heap _newHeapBufferWithLength:nm_v2_rt_length(size) options:heap.resourceOptions explicitOffset:offset hasExplicitOffset:placed]);
+    id<MTLDevice> device = heap.device;
+    NMV2AccelerationStructure *made = store && device ? nm_v2_rt_create_with(device, store, size) : nil;
+    if (!made) nm_v2_oslog_err("ray tracing: no acceleration structure of %lu bytes in a heap%s, there is no room for it", (unsigned long)size, placed ? " at this offset" : "");
+    return made;
+}
+static MTLSizeAndAlign nm_v2_rt_heap_size(NSUInteger size) {
+    if (!nm_v2_rt_on() || size == 0u) return MTLSizeAndAlign{0u, 256u};
+    return MTLSizeAndAlign{(nm_v2_rt_length(size) + 63u) & ~(NSUInteger)63u, 256u};
 }
 
 // What follows runs when the GPU has finished what comes before the build. Each returns nil, or why it failed.
 
-static NSString *nm_v2_rt_read_instances(NMV2DeviceState *st, const NMV2RayInput &input, std::vector<NmAccelInstanceOf> *out) {
+// Also says which structures they are instances of.
+static NSString *nm_v2_rt_read_instances(NMV2DeviceState *st, const NMV2RayInput &input, uint64_t address, NmAccelArray<NmAccelInstanceOf> *out, NSArray **parts) {
+    *parts = nil;
     uint64_t count = input.count;
     if (input.countBuffer) {
         const nm_tess::Bytes there = nm_v2_cpu_bytes(st, input.countBuffer->_res, input.countAt, input.countBuffer->_length);
@@ -212,7 +253,9 @@ static NSString *nm_v2_rt_read_instances(NMV2DeviceState *st, const NMV2RayInput
     const uint64_t size = input.byHandle ? sizeof(MTLIndirectAccelerationStructureInstanceDescriptor) : input.hasUserId ? sizeof(MTLAccelerationStructureUserIDInstanceDescriptor)
                                                                                                                        : sizeof(MTLAccelerationStructureInstanceDescriptor);
     if (there.size < size || (count - 1u) > (there.size - size) / input.stride) return @"fewer descriptors of instances than there should be";
-    out->reserve(count);
+    if (!out->reserve(count)) return @(kNmAccelNoMemory);
+    NSHashTable *used = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    NMV2Buffer *last = nil;
     for (uint64_t i = 0; i < count; ++i) {
         // All three begin like the simplest one, up to the place where the structure is
         MTLAccelerationStructureUserIDInstanceDescriptor d{};
@@ -234,14 +277,20 @@ static NSString *nm_v2_rt_read_instances(NMV2DeviceState *st, const NMV2RayInput
         } else if (d.accelerationStructureIndex < input.parts.count) {
             part = nm_v2_as_buffer(input.parts[d.accelerationStructureIndex]);
         }
-        one.structure = part ? part->_res.cpu_ptr : nullptr;  // The CPU has written it, so it sees it as it is; it lives as long as its owner
-        if (one.structure && nm_accel::read_header(one.structure).flags & NM_ACCEL_OF_INSTANCES) return @"no instances of instances";
+        if (part && part.gpuAddress == address) return @"an instance of the structure itself";
+        if (part && nm_v2_rt_is_built(part)) {
+            one.structure = part->_res.cpu_ptr;  // The CPU has written it, so it sees it as it is
+            if (nm_accel::read_header(one.structure).flags & NM_ACCEL_OF_INSTANCES) return @"no instances of instances";
+            if (part != last) [used addObject:part];
+            last = part;
+        }
         out->push_back(one);
     }
+    *parts = used.allObjects;
     return nil;
 }
 
-static NSString *nm_v2_rt_read_primitives(NMV2DeviceState *st, const NMV2RayInput &input, std::vector<NmAccelPrimitive> *out) {
+static NSString *nm_v2_rt_read_primitives(NMV2DeviceState *st, const NMV2RayInput &input, NmAccelArray<NmAccelPrimitive> *out) {
     for (size_t i = 0; i < input.geometries.size(); ++i) {
         const NMV2RayGeometry &from = input.geometries[i];
         const auto view = [&](NMV2Buffer *b, uint64_t offset, const uint8_t *&bytes, uint64_t &count) {
@@ -257,34 +306,48 @@ static NSString *nm_v2_rt_read_primitives(NMV2DeviceState *st, const NMV2RayInpu
         if (g.count && !g.vertices) return @"nothing at this place of the buffer of vertices or bounding boxes";
         if (from.indices && !g.indices) return @"no indices at this place of the index buffer";
         if (from.matrix && !g.matrix) return @"no matrix at this place of its buffer";
-        if (!nm_accel_read(g, (uint32_t)i, out)) return @"a vertex format without positions, or no matrix at this place";
+        const size_t before = out->size();
+        const char *why = nullptr;
+        if (!nm_accel_read(g, (uint32_t)i, out, &why)) return @(why);
+        static std::atomic<uint32_t> said{0u};
+        if (out->size() - before < g.count && said.fetch_add(1u, std::memory_order_relaxed) < 8u)
+            nm_v2_oslog_err("ray tracing: geometry %zu should have %llu primitives, but its buffers end behind %zu: the others are left out", i, (unsigned long long)g.count, out->size() - before);
     }
     return nil;
 }
 
-static NSString *nm_v2_rt_build(NMV2DeviceState *st, NMV2Buffer *store, const NMV2RayInput &input, bool refit) {
+static NSString *nm_v2_rt_build(NMV2DeviceState *st, NMV2Buffer *store, const NMV2RayInput &input, bool refit, const NMV2RayParts::Build &build) {
     void *const memory = store->_res.cpu_ptr;
-    std::vector<NmAccelInstanceOf> instances;
-    std::vector<NmAccelPrimitive> primitives;
-    if (NSString *why = input.instances ? nm_v2_rt_read_instances(st, input, &instances) : nm_v2_rt_read_primitives(st, input, &primitives)) return why;
-    if (refit) {
-        if (input.instances ? !nm_accel_refit_instances(instances, memory) : !nm_accel_refit(primitives, memory)) return @"refitting with something else than the structure was built from";
-    } else if (!(input.instances ? nm_accel_build_instances(instances, input.wideMasks, memory, store->_length, store.gpuAddress)
-                                 : nm_accel_build(primitives, memory, store->_length, store.gpuAddress))) {
-        return @"the acceleration structure is too small";
+    const uint64_t address = store.gpuAddress;
+    if (refit && !nm_v2_rt_is_built(store)) return @"refitting a structure that was never built";
+    NSArray *parts = nil;
+    const char *why = nullptr;
+    bool good = false;
+    if (input.instances) {
+        NmAccelArray<NmAccelInstanceOf> instances;
+        if (NSString *no = nm_v2_rt_read_instances(st, input, address, &instances, &parts)) return no;
+        good = refit ? nm_accel_refit_instances(instances, memory, &why) : nm_accel_build_instances(instances, input.wideMasks, memory, store->_length, address, &why) != 0u;
+    } else {
+        NmAccelArray<NmAccelPrimitive> primitives;
+        if (NSString *no = nm_v2_rt_read_primitives(st, input, &primitives)) return no;
+        good = refit ? nm_accel_refit(primitives, memory, &why) : nm_accel_build(primitives, memory, store->_length, address, &why) != 0u;
     }
-    nm_v2_rt_mark_written(st, store);
+    nm_v2_rt_mark_written(st, store);  // A refit that failed may have changed something too
+    if (!good) return @(why);
+    build.done(parts);
     return nil;
 }
 
-static NSString *nm_v2_rt_copy(NMV2DeviceState *st, NMV2Buffer *from, NMV2Buffer *to) {
-    if (!nm_accel_copy(from->_res.cpu_ptr, to->_res.cpu_ptr, to->_length, to.gpuAddress)) return @"the acceleration structure is too small for a copy";
+static NSString *nm_v2_rt_copy(NMV2DeviceState *st, NMV2Buffer *from, NMV2Buffer *to, const NMV2RayParts::Build &build) {
+    if (!nm_v2_rt_is_built(from)) memset(to->_res.cpu_ptr, 0, sizeof(NmAccelHeader));  // Then the copy was not built either
+    else if (!nm_accel_copy(from->_res.cpu_ptr, to->_res.cpu_ptr, to->_length, to.gpuAddress)) return @"the acceleration structure is too small for a copy";
     nm_v2_rt_mark_written(st, to);
+    build.done(nm_v2_rt_parts(from)->now());
     return nil;
 }
 
 static NSString *nm_v2_rt_write_size(NMV2DeviceState *st, NMV2Buffer *of, NMV2Buffer *to, uint64_t offset, uint32_t bytes) {
-    const uint64_t size = std::max<uint64_t>(nm_accel::read_header(of->_res.cpu_ptr).compacted_size, sizeof(NmAccelHeader));
+    const uint64_t size = nm_v2_rt_is_built(of) ? nm_accel::read_header(of->_res.cpu_ptr).compacted_size : sizeof(NmAccelHeader);
     if (nm_v2_cpu_bytes(st, to->_res, offset, to->_length).size < bytes) return @"no memory for the compacted size at this place";
     memcpy((uint8_t *)to->_res.cpu_ptr + offset, &size, bytes);
     nm_v2_resource_mark_cpu_written_range(st->_dev, to->_res.token_id, to->_res.token_generation, to->_res.token_kind, to->_res.token_flags, offset, bytes);
@@ -337,8 +400,8 @@ static NSString *nm_v2_rt_write_size(NMV2DeviceState *st, NMV2Buffer *of, NMV2Bu
     NMV2RayInput input;
     if (NSString *why = nm_v2_rt_read_descriptor(descriptor, input)) return nm_v2_rt_error(_cmdBuf, why);
     NMV2Buffer *store = to->_store;
-    nm_v2_rt_keep(store, input.parts, _cmdBuf);
-    [self _later:^(NMV2DeviceState *st) { return nm_v2_rt_build(st, store, input, false); } writes:store];
+    const auto build = NMV2RayParts::encode(nm_v2_rt_parts(store), {input.parts});
+    [self _later:^(NMV2DeviceState *st) { return nm_v2_rt_build(st, store, input, false, *build); } writes:store];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
                         descriptor:(MTLAccelerationStructureDescriptor *)descriptor
@@ -368,10 +431,12 @@ static NSString *nm_v2_rt_write_size(NMV2DeviceState *st, NMV2Buffer *of, NMV2Bu
     // Without this option only the data of the primitives change, of which there are none
     const bool moves = (options & MTLAccelerationStructureRefitOptionVertexData) != 0u;
     NMV2Buffer *source = from->_store, *store = to->_store;
-    nm_v2_rt_keep(store, input.parts, _cmdBuf);
+    std::vector<NSArray *> parts = nm_v2_rt_parts(source)->all();
+    parts.push_back(input.parts);
+    const auto build = NMV2RayParts::encode(nm_v2_rt_parts(store), parts);
     [self _later:^NSString *(NMV2DeviceState *st) {
-        NSString *why = source == store ? nil : nm_v2_rt_copy(st, source, store);
-        return why || !moves ? why : nm_v2_rt_build(st, store, input, true);
+        NSString *why = source == store ? nil : nm_v2_rt_copy(st, source, store, *build);
+        return why || !moves ? why : nm_v2_rt_build(st, store, input, true, *build);
     } writes:store];
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
@@ -380,8 +445,8 @@ static NSString *nm_v2_rt_write_size(NMV2DeviceState *st, NMV2Buffer *of, NMV2Bu
     if (!_cmdBuf || from == to) return;
     if (!from || !to) return nm_v2_rt_error(_cmdBuf, @"no acceleration structure to copy");
     NMV2Buffer *source = from->_store, *store = to->_store;
-    nm_v2_rt_keep(store, nm_v2_rt_kept(source), _cmdBuf);
-    [self _later:^(NMV2DeviceState *st) { return nm_v2_rt_copy(st, source, store); } writes:store];
+    const auto build = NMV2RayParts::encode(nm_v2_rt_parts(store), nm_v2_rt_parts(source)->all());
+    [self _later:^(NMV2DeviceState *st) { return nm_v2_rt_copy(st, source, store, *build); } writes:store];
 }
 // A structure has nothing in it that could be left out, but its size was asked for before anyone knew how many nodes it needs.
 - (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
@@ -533,8 +598,8 @@ static NMV2IntersectionFunctionTable *nm_v2_rt_table(NMV2CommandBuffer *cb, id<M
 // ---- Encoders
 
 // The classes themselves have none of these: without the switch no program can have a structure or a table to call them with. Those that
-// bind a structure of instances or a table make the memory of its structures and its buffers resident as well. A program has to do that
-// itself with useResource, but one that forgot it would read memory that the GPU does not have.
+// bind a structure of instances or a table make the memory of its structures and its buffers resident as well, and so does useResource
+// with a structure. A program has to do that itself, but one that forgot it would read memory that the GPU does not have.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 @interface NMV2CommandBuffer (AccelerationStructure)
@@ -565,37 +630,45 @@ static NMV2IntersectionFunctionTable *nm_v2_rt_table(NMV2CommandBuffer *cb, id<M
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
     NMV2Buffer *store = nm_v2_rt_argument(_cmdBuf, accelerationStructure);
     [self setBuffer:store offset:0u atIndex:bufferIndex];
-    NSArray *parts = store ? nm_v2_rt_kept(store) : nil;
-    if (!parts.count || !_cmdBuf || !_cmdBuf->_batch || ![self _rtSeesFirst:parts]) return;
-    // Not -useResource:, which looks for conflicts with each resource named before: there are none, the GPU never writes to these.
-    if (!_declaredResources) _declaredResources = [[NSMutableArray alloc] init];
-    for (id one in parts) {
-        NMV2Buffer *part = nm_v2_as_buffer(one);
-        if (!part) continue;
-        NMV2DeclaredResourceEntry *entry = [[NMV2DeclaredResourceEntry alloc] init];
-        entry->_resource = part;
-        entry->_usage = MTLResourceUsageRead;
-        [_declaredResources addObject:entry];
-        nm_v2_batch_use_resource(_cmdBuf->_batch, part->_res.token_id, part->_res.token_generation, part->_res.token_kind, part->_res.token_flags, nm_v2_compute_use_res_flag());
+    [self _rtUse:store];
+}
+// Each structure once for the encoder. Not what -useResource: does with other resources, which looks for conflicts with every one named
+// before: there are none, for the GPU never writes to these, and a scene can have thousands.
+- (void)_rtUse:(NMV2Buffer *)store {
+    if (!store || !_cmdBuf || !_cmdBuf->_batch) return;
+    [self _rtUseStore:store];
+    for (NSArray *parts : nm_v2_rt_parts(store)->all()) {
+        if (!parts.count || !nm_v2_rt_first(_rtSeen, parts)) continue;
+        nm_v2_cb_retain_fast(_cmdBuf, parts);
+        for (id part in parts) [self _rtUseStore:nm_v2_as_buffer(part)];
     }
 }
-// Once for each object and encoder: what is resident stays it to the end.
-- (BOOL)_rtSeesFirst:(id)object {
-    static const char key = 0;
-    NSHashTable *done = objc_getAssociatedObject(self, &key);
-    if (!done) {
-        done = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
-        objc_setAssociatedObject(self, &key, done, OBJC_ASSOCIATION_RETAIN);
-    }
-    if ([done containsObject:object]) return NO;
-    [done addObject:object];
-    return YES;
+- (void)_rtUseStore:(NMV2Buffer *)store {
+    if (!store || store->_res.token_id == 0 || !nm_v2_rt_first(_rtSeen, store)) return;
+    if (!_rtStores) _rtStores = [[NSMutableArray alloc] init];
+    [_rtStores addObject:store];
+    nm_v2_cb_retain_fast(_cmdBuf, store);
+    nm_v2_batch_use_resource(_cmdBuf->_batch, store->_res.token_id, store->_res.token_generation, store->_res.token_kind, store->_res.token_flags, nm_v2_compute_use_res_flag());
 }
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
     NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
     [self setBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
     if (!table || !_cmdBuf || !_cmdBuf->_batch) return;
-    for (NMV2Buffer *buffer : table->_buffers) if (buffer && [self _rtSeesFirst:buffer]) [self useResource:buffer usage:MTLResourceUsageRead];
+    for (NMV2Buffer *buffer : table->_buffers) {
+        if (!buffer || !nm_v2_rt_first(_rtSeen, buffer)) continue;
+        [self useResource:buffer usage:nm_ray_table_buffer_usage(buffer->_isGpuRo)];
+        if (buffer->_isGpuRo) continue;
+        if (!_rtWrites) _rtWrites = [[NSMutableArray alloc] init];
+        [_rtWrites addObject:buffer];
+    }
+}
+// -useResource: has declared them at one place among the commands. The next dispatch may use what this one has written, and has to wait
+// for it, unless the encoder is a concurrent one: then nothing waits but at the barriers of the program.
+- (void)_rtDeclareWrites {
+    if (!_cmdBuf || !_cmdBuf->_batch) return;
+    if (_rtHasRun) for (NMV2Buffer *b in _rtWrites)
+        nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation, b->_res.token_kind, b->_res.token_flags, 1u | nm_v2_compute_use_res_flag());
+    _rtHasRun = YES;
 }
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) [self setIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
@@ -605,38 +678,47 @@ static NMV2IntersectionFunctionTable *nm_v2_rt_table(NMV2CommandBuffer *cb, id<M
 @interface NMV2RenderCommandEncoder (AccelerationStructure)
 @end
 @implementation NMV2RenderCommandEncoder (AccelerationStructure)
+// The memory of a structure or a table, of which what it needs has been made resident for these stages
+- (NMV2Buffer *)_rtUse:(NMV2Buffer *)store stages:(MTLRenderStages)stages {
+    if (!store || !_cmdBuf) return store;
+    NSHashTable *__strong &seen = _rtSeen[stages == MTLRenderStageFragment ? 1u : 0u];
+    for (NSArray *parts : nm_v2_rt_parts(store)->all()) {
+        if (!parts.count || !nm_v2_rt_first(seen, parts)) continue;
+        nm_v2_cb_retain_fast(_cmdBuf, parts);
+        for (id part in parts) if (NMV2Buffer *b = nm_v2_as_buffer(part)) [self useResource:b usage:MTLResourceUsageRead stages:stages];
+    }
+    return store;
+}
+- (NMV2Buffer *)_rtUseTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable stages:(MTLRenderStages)stages {
+    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
+    if (!table) return nil;
+    for (NMV2Buffer *buffer : table->_buffers) if (buffer) [self useResource:buffer usage:nm_ray_table_buffer_usage(buffer->_isGpuRo) stages:stages];
+    return table->_store;
+}
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
-    NMV2Buffer *store = nm_v2_rt_argument(_cmdBuf, accelerationStructure);
-    [self setVertexBuffer:store offset:0u atIndex:bufferIndex];
-    if (store) for (id part in nm_v2_rt_kept(store)) if (nm_v2_as_buffer(part)) [self useResource:part usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+    [self setVertexBuffer:[self _rtUse:nm_v2_rt_argument(_cmdBuf, accelerationStructure) stages:MTLRenderStageVertex] offset:0u atIndex:bufferIndex];
 }
 - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
-    NMV2Buffer *store = nm_v2_rt_argument(_cmdBuf, accelerationStructure);
-    [self setFragmentBuffer:store offset:0u atIndex:bufferIndex];
-    if (store) for (id part in nm_v2_rt_kept(store)) if (nm_v2_as_buffer(part)) [self useResource:part usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    [self setFragmentBuffer:[self _rtUse:nm_v2_rt_argument(_cmdBuf, accelerationStructure) stages:MTLRenderStageFragment] offset:0u atIndex:bufferIndex];
 }
+// There are no tile functions yet (-dispatchThreadsPerTile: fails), but these need nothing more for them.
 - (void)setTileAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
-    [self setTileBuffer:nm_v2_rt_argument(_cmdBuf, accelerationStructure) offset:0u atIndex:bufferIndex];
+    [self setTileBuffer:[self _rtUse:nm_v2_rt_argument(_cmdBuf, accelerationStructure) stages:MTLRenderStageTile] offset:0u atIndex:bufferIndex];
 }
 - (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
-    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
-    [self setVertexBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
-    if (table) for (NMV2Buffer *buffer : table->_buffers) if (buffer) [self useResource:buffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+    [self setVertexBuffer:[self _rtUseTable:intersectionFunctionTable stages:MTLRenderStageVertex] offset:0u atIndex:bufferIndex];
 }
 - (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) [self setVertexIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
 }
 - (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
-    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
-    [self setFragmentBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
-    if (table) for (NMV2Buffer *buffer : table->_buffers) if (buffer) [self useResource:buffer usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+    [self setFragmentBuffer:[self _rtUseTable:intersectionFunctionTable stages:MTLRenderStageFragment] offset:0u atIndex:bufferIndex];
 }
 - (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) [self setFragmentIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
 }
 - (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
-    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
-    [self setTileBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
+    [self setTileBuffer:[self _rtUseTable:intersectionFunctionTable stages:MTLRenderStageTile] offset:0u atIndex:bufferIndex];
 }
 - (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; ++i) [self setTileIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
