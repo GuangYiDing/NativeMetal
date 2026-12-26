@@ -27052,9 +27052,62 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
 - (MTLResourceID)gpuResourceID { return MTLResourceID{nm_v2_icb_on() ? nm_v2_icb_state_id(self) : _shaderRes.gpu_va}; }
 - (NSUInteger)resourceIndex { return 0; }
+// Apple's OpenCL renderer looks up which images and samplers a kernel has in a property list that its GLSL compiler writes for
+// shaders (LinkerScript_*). The names, and that buffers count from 3 in it, are from lenzhang's UniXNU port (patch 0146).
+static NMV2ComputePipelineReflection *nm_v2_opencl_image_reflection(NSString *name, NSArray<NMV2Argument *> *own) {
+    static NSString *const kBuiltIn[3] = {@"__global_offset_and_num_dims", @"__printf_buffer", @"__image_order_data_type_table"};
+    NSMutableArray<NMV2Argument *> *arguments = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *buffers = [NSMutableArray array], *textures = [NSMutableArray array], *samplers = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 3; ++i) {
+        NMV2Argument *a = [[NMV2Argument alloc] init];
+        a->_name = kBuiltIn[i];
+        a->_type = MTLArgumentTypeBuffer;
+        a->_index = i;
+        a->_access = MTLBindingAccessReadOnly;
+        a->_active = NO;
+        [arguments addObject:a];
+    }
+    for (NMV2Argument *a in own) {
+        NMV2Argument *shown = a;
+        if (a->_type == MTLArgumentTypeBuffer) { // The function keeps its own object
+            shown = [[NMV2Argument alloc] init];
+            shown->_name = a->_name;
+            shown->_type = a->_type;
+            shown->_access = a->_access;
+            shown->_index = a->_index + 3u;
+            shown->_active = a->_active;
+            shown->_arrayLength = a->_arrayLength;
+            shown->_bufferAlignment = a->_bufferAlignment;
+            shown->_bufferDataSize = a->_bufferDataSize;
+            shown->_bufferDataType = a->_bufferDataType;
+            shown->_bufferStructType = a->_bufferStructType;
+            shown->_bufferPointerType = a->_bufferPointerType;
+            shown->_typeDescription = a->_typeDescription;
+            [buffers addObject:@((unsigned)shown->_index)];
+        } else if (a->_type == MTLArgumentTypeTexture) {
+            [textures addObject:@((unsigned)a->_index)];
+        } else if (a->_type == MTLArgumentTypeSampler) {
+            [samplers addObject:@((unsigned)a->_index)];
+        }
+        [arguments addObject:shown];
+    }
+    if (!textures.count && !samplers.count) return nil;
+    NSMutableDictionary *places = [NSMutableDictionary dictionary];
+    places[@"LinkerScript_function_name"] = name ?: @"";
+    if (buffers.count) places[@"LinkerScript_buffer_bindings"] = buffers;
+    if (textures.count) places[@"LinkerScript_texture_bindings"] = textures;
+    if (samplers.count) places[@"LinkerScript_sampler_bindings"] = samplers;
+    NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
+    refl->_arguments = arguments;
+    refl->_pluginReturnData = [NSPropertyListSerialization dataWithPropertyList:places format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    return refl->_pluginReturnData ? refl : nil;
+}
 - (id)reflection {
     NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
     NSArray<NMV2Argument *> *baseArgs = _function ? [_function _airReflectionArguments] : @[];
+    if (_isOpenCL) { // Kernels without images keep the reflection they work with
+        if (NMV2ComputePipelineReflection *cl = nm_v2_opencl_image_reflection([_function name], baseArgs)) return cl;
+    }
     if (_isOpenCL && baseArgs.count < 3) {
         NSMutableArray<NMV2Argument *> *padded = [baseArgs mutableCopy];
         while (padded.count < 3) {
