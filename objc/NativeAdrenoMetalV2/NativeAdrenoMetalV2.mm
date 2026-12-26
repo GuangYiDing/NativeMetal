@@ -40649,7 +40649,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     (void)backFillMode;
     [self setTriangleFillMode:frontFillMode];
 }
-// Not in Metal's headers: Apple's OpenGL renderer sets glLineWidth and glPointSize with them, on every device.
+// Not in Metal's headers: Apple's OpenGL renderer sets glLineWidth and glPointSize with them, on every device. They count only for
+// pipelines and passes in OpenGL mode.
 - (void)setLineWidth:(float)width {
     if (_ended) return;
     const uint32_t bits = nm_gl_line_bits(width);
@@ -41907,7 +41908,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
-            _passOpenGLModeEnabled || !_viewportTransformEnabled || (_glLineBits | _glPointBits) != 0u) {
+            _passOpenGLModeEnabled || !_viewportTransformEnabled || (_pipeline->_openGLModeEnabled && (_glLineBits | _glPointBits) != 0u)) {
             needDepthBias = YES;
         }
     }
@@ -41975,7 +41976,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (!_viewportTransformEnabled) {
             dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
         }
-        dbFlags |= _glLineBits | _glPointBits;
+        if (effectiveOpenGLMode) dbFlags |= _glLineBits | _glPointBits;  // Metal has no wide lines, and the size of a point only from its function
         bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
         bnd.depth_bias = _depthBias;
         bnd.depth_slope_scale = _depthSlopeScale;
