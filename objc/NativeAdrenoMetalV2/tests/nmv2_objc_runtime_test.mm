@@ -3199,6 +3199,11 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(((BOOL (*)(id, SEL))objc_msgSend)(q, sel_registerName("isOpenGLQueue")));
     ((void (*)(id, SEL, BOOL))objc_msgSend)(q, sel_registerName("setOpenGLModeEnabled:"), YES);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(q, sel_registerName("openGLModeEnabled")));
+    // The OpenGL renderer asks this before glGenerateMipmap. After a YES it sends a message that no texture here has, and the program stops.
+    id<MTLTexture> chain = [dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                                             width:64 height:64 mipmapped:YES]];
+    assert(chain.mipmapLevelCount == 7 && ![chain respondsToSelector:sel_registerName("generateMipmapLevel:slice:")]);
+    assert(!((BOOL (*)(id, SEL))objc_msgSend)(chain, sel_registerName("canGenerateMipmapLevels")));
 
     MTLTextureDescriptor *dsDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                       width:64 height:64 mipmapped:NO];

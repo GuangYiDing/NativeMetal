@@ -19033,7 +19033,12 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
                                         _res.token_kind, _res.token_flags);
     }
 }
+// Apple's own textures answer NO. YES means "generateMipmapLevel:slice: of this texture works on the CPU": Apple's OpenGL renderer asks
+// before glGenerateMipmap of a small texture, sends that message when the answer is YES and stops the program when it is not there. With NO
+// it uses the blit encoder's generateMipmapsForTexture:. The finding is juniorWee's (y700-gen5-macos, patches/nm/0005-opengl-mipmaps.patch).
 - (BOOL)canGenerateMipmapLevels {
+    static const bool fixed = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_GL_MIPMAPS", "nm-gl-mipmaps=0");
+    if (fixed) return NO;
     const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
     return (mips > 1 && (_layout == NM_LAYOUT_LINEAR || _layout == NM_LAYOUT_TILED_6_3) && _hasMipLayout &&
             !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
