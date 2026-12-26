@@ -7,3 +7,16 @@ Mainline native **Metal -> Adreno 740/750** GPU driver for UniXNU on macOS 27 an
 - **Adreno 829/830/840 (A8XX)**: the same pipeline with its own command emitter, texture descriptors and UBWC layouts in `cpp/pm4-a8xx`; every place that differs asks for the chip.
 
 Build and interface details: [documentation](https://unixnu.com/drivers/native-metal). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
+
+## Build for the Adreno 829 (branch `opd2515`)
+
+On a Mac with Apple silicon, the Command Line Tools and a macOS 27 SDK; nothing else has to be installed, and nothing is:
+
+```sh
+tools/build-bundle build/out              # build/out/NMAdrenoMetal.bundle, and build/out/build.txt says what it was made from
+tools/compare-bundles build/out/NMAdrenoMetal.bundle <another one>
+```
+
+Every input is pinned: Mesa by commit and tree (`manifests/mesa_pin_a8xx.json`), the tools and Rust by SHA-256 (`manifests/bundle_downloads.txt`).
+`tools/build-bundle --help` lists the steps. The bundle is signed ad hoc; the system that loads it has to trust its CDHash. This branch is kept for the
+[OPPO Pad Mini port](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release), which pins a commit of it. Origins and licences: [NOTICE](NOTICE).

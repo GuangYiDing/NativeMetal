@@ -1,0 +1,16 @@
+# Files that tools/build-bundle downloads: name, SHA-256, address. A second address for the same name is tried when the first one fails.
+# Not in this list: Mesa (a git commit whose tree is checked, manifests/mesa_pin_a8xx.json).
+python.tar.gz d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8 https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz
+meson.whl 82c6818dc81743c96de3a458f06175776ebfde4081195ea31ea6971838f25e38 https://files.pythonhosted.org/packages/e5/2b/46bda4ef5a7ae4135dbfe27fc0368c44e5a349a897a54fdf2cedb8dcb66e/meson-1.7.2-py3-none-any.whl
+mako.whl baef24a52fc4fc514a0887ac600f9f1cff3d82c61d4d700a1fa84d597b88db59 https://files.pythonhosted.org/packages/87/fb/99f81ac72ae23375f22b7afdb7642aba97c00a713c217124420147681a2f/mako-1.3.10-py3-none-any.whl
+packaging.whl 81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2 https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl
+markupsafe.tar.gz 2e9ad7dd851bf45fab9f75cbff4cb493fee9979e8d8c7c9c3ee119022518edd6 https://files.pythonhosted.org/packages/38/9b/e422a865e1d5d57d0e509b4e0bf1c1a70a7f6382c29a5aa428df994c8bc8/markupsafe-3.0.4.tar.gz
+pyyaml.tar.gz 0a4ff1cc504d5eb9d6b29df2b701379809d9a98a6d30c09a0ae135feb9b3b5f4 https://files.pythonhosted.org/packages/e8/84/61687654a726c5a28b92f74c70745ee9bf769167e0222135399fe183abbe/pyyaml-6.0.5.tar.gz
+ninja.whl fd82e26c0706ad4ab88e5fdd26f3fab0a987a90f810160f6c322e752c6af298b https://files.pythonhosted.org/packages/b5/b8/90a9518f2264637084d6199bc20c2f3fb97fefc4c474d277720150c3bd6d/ninja-1.13.2-py3-none-macosx_10_9_universal2.whl
+bison.tar.xz 9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2 https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz
+bison.tar.xz 9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2 https://ftpmirror.gnu.org/gnu/bison/bison-3.8.2.tar.xz
+rustc.tar.xz 287edbc2e285b9c23ef7b085413b90cb8539909eda9c4b49f2a55ec0b52819d4 https://static.rust-lang.org/dist/2026-08-20/rustc-1.98.0-aarch64-apple-darwin.tar.xz
+cargo.tar.xz 2c2a8bbf3cba4353c0ca2cf1ba8280603f3ca82ceebb538fee4a1a987147f743 https://static.rust-lang.org/dist/2026-08-20/cargo-1.98.0-aarch64-apple-darwin.tar.xz
+rust-std.tar.xz 48c05269ed36fb5f0a8438065156891fe59fcb868d90cfed9b7209540d54b2ce https://static.rust-lang.org/dist/2026-08-20/rust-std-1.98.0-aarch64-apple-darwin.tar.xz
+rust-src.tar.xz 0e977492aed5ff137815bf9b4b796e8a85b80fb2367ed64e82d5c5839870f2bf https://static.rust-lang.org/dist/2026-08-20/rust-src-1.98.0.tar.xz
+rust-pac-rewrite.py a138b706f0738124472322643ec55738d980bbeef5a65f2f73465e9ea21ec48a https://raw.githubusercontent.com/UniXNU/UniXNU/c7c6964d4ec5d4a2d7d9291b32cfa7e3ace31e3e/scripts/rust-pac-rewrite.py

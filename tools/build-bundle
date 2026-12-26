@@ -1,0 +1,328 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+# Build NMAdrenoMetal.bundle (macOS 27, arm64e) from a clean checkout, on any Mac with Apple silicon.
+#
+#   tools/build-bundle <folder>             everything that is not done yet; the result is <folder>/NMAdrenoMetal.bundle
+#   tools/build-bundle <folder> <step>...   only these steps, again if they were done before
+#
+#   check     is this Mac able to build it?
+#   fetch     downloads, each compared with its pinned hash (about 210 MB)
+#   tools     Python, Meson, Ninja, Bison and Rust, unpacked or built below <folder>/tools
+#   mesa      Mesa's shader compiler libraries
+#   rust      planner and kernel interface
+#   objects   command emitters, shader compiler and the Metal front end
+#   link      the library, and the pointer signing of the Rust part
+#   bundle    Info.plist, checks and an ad hoc signature
+#
+# It needs the Command Line Tools with a macOS 27 SDK (xcode-select --install) and nothing else: no Xcode, no Homebrew, no rustup, no root.
+# Everything it downloads or makes stays in <folder> (about 2 GB); delete the folder and nothing is left. It installs nothing.
+# Is the result the same as another one? tools/compare-bundles <bundle> <bundle>
+#
+#   NM_DOWNLOADS=<folder>   where the downloads are kept (default <folder>/downloads), to use them for the next build again
+#   MESA_REMOTE=<address>   where Mesa's pinned commit comes from first, for example a local clone
+#   NM_JOBS=<number>        compilers at the same time (default: one for each core, and at most one for each 1.5 GB of memory)
+#   NM_BUNDLE_ID=<name>     another bundle identifier
+#   NM_ALLOW_DIRTY=1        build a checkout with changes that are not committed
+#
+# Origin: the steps and the flags are those of our own scripts for the Adreno 829. The list of Mesa's libraries, the renamed imports of the Rust
+# archive and the checks of the finished library follow tools/build-bundle-a829, tools/a830-build-config and tools/a830-pac of
+# github.com/Weverses/NativeMetal-A829 (MIT), which are derived from tools/native-bundle/build-native-bundle.sh of
+# github.com/deanu/onepluspad-2pro-macos 9d203a7 (MIT). The text of the MIT licence is in NOTICE.
+set -euo pipefail
+export LC_ALL=C
+SELF="$0"; ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+STEPS="check fetch tools mesa rust objects link bundle"
+TARGET=arm64e-apple-macos27.0
+RUST_HOST=aarch64-apple-darwin
+RUST_TARGET=arm64e-apple-darwin
+RUST_VERSION=1.98.0
+NAME=NMAdrenoMetal
+BUNDLE_ID=${NM_BUNDLE_ID:-io.github.songyt1110.$NAME}
+MESA_MIRRORS="https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa https://gitlab.freedesktop.org/mesa/mesa.git"
+MESA_OPTIONS=(--wrap-mode=nodownload -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dfreedreno-kmds= -Dplatforms= -Dglx=disabled
+    -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dxmlconfig=disabled -Dshader-cache=enabled
+    -Dtools=freedreno -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dzstd=disabled -Dlibunwind=disabled -Dspirv-tools=disabled
+    -Db_staticpic=true)
+MESA_LIBS=(src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a
+    src/freedreno/common/libfreedreno_common.a src/compiler/nir/libnir.a src/compiler/isaspec/libisaspec.a src/compiler/libcompiler.a
+    src/util/libmesa_util.a src/c11/impl/libmesa_util_c11.a src/util/libmesa_util_simd.a src/util/blake3/libblake3.a)
+# rustc signs no pointers: what the system calls back goes through objc/NativeAdrenoMetalV2/RustPacBoundary.c
+PAC_IMPORTS="_pthread_create __tlv_atexit _atexit ___cxa_atexit __dyld_register_func_for_add_image __Unwind_Backtrace _dlsym"
+
+say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() { printf 'build-bundle: %s\n' "$1" >&2; shift; for l in "$@"; do printf '  %s\n' "$l" >&2; done; exit 1; }
+hash_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+# run <log> <command>...: quiet; the end of the log when it fails
+run() {
+    local name="$1" log="$OUT/logs/$1.log"; shift
+    "$@" > "$log" 2>&1 && return 0
+    grep -nE '(^|[ :])(error:|ERROR:|FAILED|fatal|ld: )' "$log" | head -20 >&2 || true
+    echo "  ..." >&2; tail -25 "$log" >&2; die "failed: $name (complete log: $log)"
+}
+pin() { sed -n "s/^  \"$1\": \"\([^\"]*\)\".*/\1/p" "$ROOT/manifests/mesa_pin_a8xx.json"; }
+
+usage() { sed -n '3,26s/^# \{0,1\}//p' "$SELF"; exit "$1"; }
+case "${1:-}" in -h|--help) usage 0;; ""|-*) usage 2 >&2;; esac
+OUT=$1; shift
+WANT="$*"; for s in $WANT; do case " $STEPS " in *" $s "*) ;; *) die "no such step: $s" "steps: $STEPS";; esac; done
+no_spaces() { case "$OUT$ROOT" in *[[:space:]]*) die "neither the folder nor the checkout may have spaces in its path" "folder: $OUT" "checkout: $ROOT";; esac; }
+no_spaces
+if [ -e "$OUT" ] && [ ! -f "$OUT/.nm-build" ] && [ -n "$(ls -A "$OUT" 2> /dev/null)" ]; then die "$OUT exists, is not empty and was not made by this script"; fi
+mkdir -p "$OUT/logs"; OUT=$(cd "$OUT" && pwd -P); no_spaces; : > "$OUT/.nm-build"
+echo '*' > "$OUT/.gitignore" # a folder inside the checkout is no change of it
+DL=${NM_DOWNLOADS:-$OUT/downloads}; mkdir -p "$DL"; DL=$(cd "$DL" && pwd -P)
+T="$OUT/tools"
+# Only Apple's tools and our own: what Homebrew or a virtual environment has installed must not change the result.
+PATH="$T/bin:$T/rust/bin:${NM_SYSTEM_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"; export PATH
+unset PYTHONPATH PYTHONHOME CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CPATH LIBRARY_PATH RUSTFLAGS CARGO_BUILD_TARGET CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER \
+    PKG_CONFIG_PATH PKG_CONFIG_LIBDIR MACOSX_DEPLOYMENT_TARGET TOOLCHAINS || true
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+cd "$ROOT"
+
+need_mac() {
+    [ "$(uname -s)" = Darwin ] || die "this runs on macOS only (here: $(uname -s))"
+    [ "$(uname -m)" = arm64 ] || die "this needs a Mac with Apple silicon: the pinned tools are for arm64 (here: $(uname -m))"
+    xcrun --find clang > /dev/null 2>&1 || die "Apple's Command Line Tools are missing" "install them with: xcode-select --install"
+    SDK=$(xcrun --sdk macosx --show-sdk-path 2> /dev/null) || die "xcrun finds no macOS SDK" "xcode-select -p says: $(xcode-select -p 2>&1)"
+    CC=$(xcrun --find clang); CXX=$(xcrun --find clang++)
+}
+jobs_max() {
+    local n m; n=$(sysctl -n hw.ncpu 2> /dev/null || echo 4); m=$(( $(sysctl -n hw.memsize 2> /dev/null || echo 8589934592) / 1610612736 ))
+    [ "$m" -lt 1 ] && m=1; [ "$n" -gt "$m" ] && n=$m; echo "${NM_JOBS:-$n}"
+}
+source_id() { git rev-parse HEAD 2> /dev/null || echo unknown; }
+
+step_check() {
+    need_mac
+    local v missing="" t free
+    v=$(xcrun --sdk macosx --show-sdk-version)
+    [ "${v%%.*}" -ge 27 ] || die "the macOS SDK is $v, 27.0 or later is needed" "update the Command Line Tools, or choose others with xcode-select"
+    [ -e "$SDK/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd" ] || die "this SDK has no IOGPU.framework: $SDK"
+    for t in git curl tar make flex codesign shasum lipo otool nm vtool ar perl; do xcrun --find "$t" > /dev/null 2>&1 || command -v "$t" > /dev/null || missing="$missing $t"; done
+    xcrun --find gm4 > /dev/null 2>&1 || xcrun --find m4 > /dev/null 2>&1 || command -v m4 > /dev/null || missing="$missing m4"
+    [ -z "$missing" ] || die "missing:$missing" "all of them belong to the Command Line Tools: xcode-select --install"
+    git rev-parse HEAD > /dev/null 2> "$OUT/logs/git.log" || die "git does not know $ROOT: the build names the commit it was made from" "$(head -1 "$OUT/logs/git.log")"
+    [ -n "${NM_ALLOW_DIRTY:-}" ] || [ -z "$(git status --porcelain --untracked-files=normal | head -1)" ] ||
+        die "commit the changes first: the build names the commit it was made from" "$(git status --porcelain | head -5 | tr '\n' ' ')" "or set NM_ALLOW_DIRTY=1"
+    free=$(( $(df -Pk "$OUT" | awk 'NR == 2 { print $4 }') / 1048576 ))
+    [ "$free" -ge 4 ] || die "only $free GB are free at $OUT, 4 GB are needed (the build takes 2)"
+    echo "source   $(source_id)"
+    echo "system   macOS $(sw_vers -productVersion), SDK $v, $($CC --version | head -1)"
+    echo "machine  $(sysctl -n hw.ncpu) cores, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB memory, $free GB free, $(jobs_max) compilers at a time"
+}
+
+step_fetch() {
+    local name hash url done_=" "
+    while read -r name hash url; do
+        case "$name" in ''|'#'*) continue;; esac
+        case "$done_" in *" $name "*) continue;; esac
+        if [ -f "$DL/$name" ] && [ "$(hash_of "$DL/$name")" = "$hash" ]; then done_="$done_$name "; continue; fi
+        rm -f "$DL/$name.part"
+        if curl -fsSL --retry 4 --connect-timeout 20 -o "$DL/$name.part" "$url" 2> "$OUT/logs/fetch-$name.log"; then
+            [ "$(hash_of "$DL/$name.part")" = "$hash" ] || die "$url is not the pinned file" "expected $hash" "got      $(hash_of "$DL/$name.part")"
+            mv -f "$DL/$name.part" "$DL/$name"; done_="$done_$name "; echo "   $name"
+        else echo "   $url: $(tail -1 "$OUT/logs/fetch-$name.log")" >&2; fi
+    done < manifests/bundle_downloads.txt
+    while read -r name hash url; do
+        case "$name" in ''|'#'*) continue;; esac
+        case "$done_" in *" $name "*) ;; *) die "$name could not be downloaded" "$url" "is there an internet connection? Files that are complete are kept: start again";; esac
+    done < manifests/bundle_downloads.txt
+    local commit tree remote; commit=$(pin mesa_commit); tree=$(pin mesa_tree); [ ${#commit} = 40 ] && [ ${#tree} = 40 ] || die "no pin of Mesa in manifests/mesa_pin_a8xx.json"
+    [ -d "$DL/mesa.git" ] || git init -q --bare "$DL/mesa.git"
+    if [ "$(git -C "$DL/mesa.git" rev-parse -q --verify "$commit^{tree}" 2> /dev/null || true)" != "$tree" ]; then
+        for remote in ${MESA_REMOTE:-} $MESA_MIRRORS; do
+            git -C "$DL/mesa.git" fetch -q --depth 1 "$remote" "$commit" > "$OUT/logs/fetch-mesa.log" 2>&1 && break
+            echo "   $remote: $(tail -1 "$OUT/logs/fetch-mesa.log")" >&2
+        done
+        [ "$(git -C "$DL/mesa.git" rev-parse -q --verify "$commit^{tree}" 2> /dev/null || true)" = "$tree" ] || die "Mesa $commit could not be downloaded, or it is not the pinned tree"
+        git -C "$DL/mesa.git" update-ref refs/heads/pin "$commit"; echo "   mesa $commit"
+    fi
+}
+
+step_tools() {
+    need_mac; rm -rf "$T"; mkdir -p "$T/bin" "$T/src"
+    local lib d l
+    tar -xzf "$DL/python.tar.gz" -C "$T"; ln -s ../python/bin/python3 "$T/bin/python3"
+    ln -s ../python/bin/python3 "$T/bin/python3.13" # Mesa asks for names with a version first
+    python3 -c 'import sys; assert sys.version_info >= (3, 10)' || die "the unpacked Python does not run"
+    # the pure Python forms: nothing is compiled or loaded that a newer system could refuse
+    lib=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+    for d in meson mako packaging ninja; do python3 -m zipfile -e "$DL/$d.whl" "$T/src/$d"; done
+    tar -xzf "$DL/markupsafe.tar.gz" -C "$T/src"; tar -xzf "$DL/pyyaml.tar.gz" -C "$T/src"
+    cp -R "$T/src/meson/mesonbuild" "$T/src/mako/mako" "$T/src/packaging/packaging" "$T"/src/markupsafe-*/src/markupsafe "$T"/src/pyyaml-*/lib/yaml "$lib/"
+    python3 -c 'import mako.template, yaml, packaging.version, mesonbuild' || die "the Python modules do not load"
+    printf '#!%s/bin/python3\nimport sys\nfrom mesonbuild.mesonmain import main\nsys.exit(main())\n' "$T" > "$T/bin/meson"
+    cp "$(find "$T/src/ninja" -type f -name ninja | head -1)" "$T/bin/ninja"; chmod +x "$T/bin/meson" "$T/bin/ninja"
+    [ "$(meson --version)" = 1.7.2 ] || die "Meson does not run"
+    ninja --version > /dev/null || die "Ninja does not run"
+    # Apple's Bison is 2.3, ir3's assembler needs 3.7
+    tar -xJf "$DL/bison.tar.xz" -C "$T/src"; d=$(echo "$T"/src/bison-*)
+    bison_build() { cd "$d" && ./configure --prefix="$T/bison" --disable-nls --disable-dependency-tracking --disable-yacc && make -j"$(jobs_max)" MAKEINFO=true && make install MAKEINFO=true; }
+    run tools-bison bison_build; cd "$ROOT"; ln -s ../bison/bin/bison "$T/bin/bison"
+    bison --version > /dev/null || die "Bison does not run"
+    # Rust as published, without rustup: the compiler, the host's standard library (for build scripts) and the source of the target's
+    mkdir -p "$T/rust"
+    for d in "rustc.tar.xz rustc-$RUST_VERSION-$RUST_HOST/rustc" "cargo.tar.xz cargo-$RUST_VERSION-$RUST_HOST/cargo" \
+             "rust-std.tar.xz rust-std-$RUST_VERSION-$RUST_HOST/rust-std-$RUST_HOST" "rust-src.tar.xz rust-src-$RUST_VERSION/rust-src"; do
+        tar -xJf "$DL/${d%% *}" -C "$T/rust" --strip-components 2 "${d##* }"
+    done
+    [ "$(rustc --version | cut -d' ' -f2)" = "$RUST_VERSION" ] || die "Rust does not run"
+    cargo --version > /dev/null || die "Cargo does not run"
+    # rust-objcopy looks for the compiler's LLVM library in a place that only rustup's llvm-tools fill
+    for l in "$T"/rust/lib/libLLVM*; do [ -e "$T/rust/lib/rustlib/$RUST_HOST/lib/${l##*/}" ] || ln -s "../../../${l##*/}" "$T/rust/lib/rustlib/$RUST_HOST/lib/"; done
+    "$T/rust/lib/rustlib/$RUST_HOST/bin/rust-objcopy" --version > /dev/null 2>&1 || die "rust-objcopy does not run"
+    rm -rf "$T/src"
+}
+
+step_mesa() {
+    need_mac; [ -x "$T/bin/meson" ] || die "the step tools comes first"
+    local commit p l; commit=$(pin mesa_commit); rm -rf "$OUT/mesa" "$OUT/mesa-build"; mkdir "$OUT/mesa"
+    git -C "$DL/mesa.git" archive "$commit" | tar -xf - -C "$OUT/mesa"
+    # Mesa asks git for its version; without a repository of its own it would find the one around it
+    git init -q "$OUT/mesa"
+    for p in patches/*.patch; do git -C "$OUT/mesa" apply "$ROOT/$p" || die "$p does not apply to Mesa $commit"; done
+    {
+        echo '[binaries]'
+        echo "c = ['$CC', '-target', '$TARGET', '-isysroot', '$SDK']"
+        echo "cpp = ['$CXX', '-target', '$TARGET', '-isysroot', '$SDK']"
+        echo "objc = ['$CC', '-target', '$TARGET', '-isysroot', '$SDK']"
+        echo "objcpp = ['$CXX', '-target', '$TARGET', '-isysroot', '$SDK']"
+        echo "ar = ['$(xcrun --find ar)']"
+        echo "strip = ['$(xcrun --find strip)']"
+        printf '%s\n' '[built-in options]' "c_args = ['-ffile-prefix-map=$OUT/=']" "cpp_args = ['-ffile-prefix-map=$OUT/=']"
+        printf '%s\n' '[host_machine]' "system = 'darwin'" "cpu_family = 'aarch64'" "cpu = 'arm64e'" "endian = 'little'"
+        printf '%s\n' '[properties]' 'needs_exe_wrapper = true'
+    } > "$OUT/arm64e.ini"
+    run mesa-setup meson setup "$OUT/mesa-build" "$OUT/mesa" --cross-file "$OUT/arm64e.ini" "${MESA_OPTIONS[@]}"
+    run mesa ninja -C "$OUT/mesa-build" -j"$(jobs_max)" "${MESA_LIBS[@]}"
+    for l in "${MESA_LIBS[@]}"; do [ -s "$OUT/mesa-build/$l" ] || die "Mesa made no $l"; done
+}
+
+step_rust() {
+    need_mac; [ -x "$T/rust/bin/cargo" ] || die "the step tools comes first"
+    local a s p r="" vendor="$T/rust/lib/rustlib/src/rust/library/vendor"
+    # The workspace has no dependencies of its own; those of the standard library are in Rust's source package, so nothing is downloaded here.
+    run rust env RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0 SDKROOT="$SDK" CARGO_HOME="$OUT/cargo-home" CARGO_TARGET_DIR="$OUT/cargo" \
+        RUSTFLAGS="--remap-path-prefix=$ROOT/= --remap-path-prefix=$OUT/=" \
+        cargo build --offline --locked --release -j "$(jobs_max)" --target "$RUST_TARGET" -p native-metal-v2-ffi -Z build-std=std,panic_unwind \
+        --config 'source.crates-io.replace-with="rust-src"' --config "source.rust-src.directory=\"$vendor\""
+    a="$OUT/cargo/$RUST_TARGET/release/libnative_metal_v2_ffi.a"; mkdir -p "$OUT/lib"
+    for s in $PAC_IMPORTS; do p=${s#_}; p=${p#_}; p=${p#_}; r="$r --redefine-sym=$s=_nmb_pac_$p"; done
+    # shellcheck disable=SC2086
+    "$T/rust/lib/rustlib/$RUST_HOST/bin/rust-objcopy" $r "$a" "$OUT/lib/libnative_metal_v2_ffi.a"
+    xcrun nm -u "$OUT/lib/libnative_metal_v2_ffi.a" 2> /dev/null | sed 's/^ *//' | sort -u > "$OUT/logs/rust-imports.txt"
+    grep -q '^_nmb_pac_' "$OUT/logs/rust-imports.txt" || die "the imports of the Rust archive were not renamed"
+    for s in $PAC_IMPORTS; do ! grep -qx -- "$s" "$OUT/logs/rust-imports.txt" || die "the Rust archive still imports $s"; done
+}
+
+# The key of the shader cache: everything of ours that can change a compiled shader. Mesa's commit is part of the revision anyway.
+build_tag() { { cat patches/*.patch; git ls-files cpp/air-to-nir/src cpp/air-to-nir/include | sort | tr '\n' '\0' | xargs -0 cat; } | shasum -a 256 | cut -c1-12; }
+
+step_objects() {
+    need_mac; [ -s "$OUT/mesa-build/src/freedreno/ir3/ir3_nir_trig.c" ] || die "the step mesa comes first"
+    local d f tag M="$OUT/mesa" B="$OUT/mesa-build" o="$OUT/objects"; rm -rf "$o"; mkdir -p "$o" "$OUT/lib"; tag=$(build_tag); echo "$tag" > "$OUT/build-tag.txt"
+    local cxx=("$CXX" -target "$TARGET" -isysroot "$SDK" -std=c++20 -O3 -DNDEBUG -Wall -Wno-unused-function -fno-exceptions -fno-cxx-exceptions -fno-rtti
+        -fvisibility-inlines-hidden "-ffile-prefix-map=$ROOT/=" "-ffile-prefix-map=$OUT/=")
+    local pm4=(-Ischema/include -Icpp/pm4-a740/include -Icpp/pm4-a740/third_party/mesa-registers/generated -Icpp/pm4-a8xx/include -Icpp/pm4-a830/include)
+    local air=("-DNM_AIR_BUILD_TAG=\"$tag\"" -DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DNM_AIR_HAS_MESA=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
+        -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1 -Icpp/air-to-nir/include -Icpp/air-to-nir/src)
+    for d in "$M"/include "$M"/src "$M"/src/compiler "$M"/src/compiler/nir "$M"/src/freedreno "$M"/src/freedreno/common "$M"/src/freedreno/ir3 \
+             "$B"/src "$B"/src/compiler "$B"/src/compiler/nir "$B"/src/freedreno/ir3 "$B"/src/freedreno/isa; do air+=(-isystem "$d"); done
+    # front end: Core Foundation's rules for exceptions, and plain calls of objc_msgSend, whose stubs the pointer signing step does not know
+    local objc=(-fobjc-arc -fno-objc-exceptions -fno-objc-arc-exceptions -fno-objc-msgsend-selector-stubs "-DNM_V2_BUNDLE_NAME=$NAME" -Wno-deprecated-declarations
+        -Iobjc/NativeAdrenoMetalV2 -Icpp/air-to-nir/include)
+    { # one script for each source, so that xargs can run them side by side
+        for f in cpp/pm4-a740/src/*.cpp; do quoted "$o/pm4_$(basename "$f" .cpp).o" "${cxx[@]}" "${pm4[@]}" -c "$f"; done
+        for f in cpp/pm4-a8xx/src/*.cpp cpp/pm4-a830/src/*.cpp; do quoted "$o/pm4a8_$(basename "$f" .cpp).o" "${cxx[@]}" "${pm4[@]}" -c "$f"; done
+        f=cpp/compiler-shim/src/compiler_shim.cpp; quoted "$o/shim_compiler_shim.o" "${cxx[@]}" "${pm4[@]}" -Icpp/compiler-shim/include -c "$f"
+        for f in cpp/air-to-nir/src/*.cpp; do quoted "$o/air_$(basename "$f" .cpp).o" "${cxx[@]}" "${air[@]}" -c "$f"; done
+        quoted "$o/front_nmv2.o" "${cxx[@]}" "${objc[@]}" "${pm4[@]}" -c objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+        quoted "$o/front_pac.o" "$CC" -target "$TARGET" -isysroot "$SDK" -O2 -c objc/NativeAdrenoMetalV2/RustPacBoundary.c
+    } > "$OUT/logs/objects.txt"
+    run objects xargs -0 -n 1 -P "$(jobs_max)" /bin/bash -c < "$OUT/logs/objects.txt"
+    [ "$(find "$o" -name '*.o' | wc -l)" -eq "$(tr -dc '\0' < "$OUT/logs/objects.txt" | wc -c)" ] || die "an object is missing (log: $OUT/logs/objects.log)"
+    rm -f "$OUT/lib/libpm4_a740.a" "$OUT/lib/libair_to_nir.a"
+    run ar-pm4 xcrun ar -rcs "$OUT/lib/libpm4_a740.a" "$o"/pm4_*.o "$o"/pm4a8_*.o "$o"/shim_*.o; run ar-air xcrun ar -rcs "$OUT/lib/libair_to_nir.a" "$o"/air_*.o
+    echo "   build tag $tag"
+}
+quoted() { local out="$1"; shift; { printf '%q ' "$@"; printf -- '-o %q || { echo "FAILED %s"; exit 255; }' "$out" "${out##*/}"; } ; printf '\0'; }
+
+step_link() {
+    need_mac; [ -s "$OUT/objects/front_nmv2.o" ] && [ -s "$OUT/lib/libnative_metal_v2_ffi.a" ] || die "the steps rust and objects come first"
+    local l libs=()
+    for l in "${MESA_LIBS[@]}"; do libs+=("$OUT/mesa-build/$l"); done
+    run link "$CXX" -target "$TARGET" -isysroot "$SDK" -bundle -Wl,-undefined,error -Wl,-dead_strip "-Wl,-map,$OUT/link.map" "-F$SDK/System/Library/PrivateFrameworks" \
+        -framework IOGPU -framework Metal -framework IOSurface -framework IOKit -framework Foundation -lz "$OUT/objects/front_nmv2.o" "$OUT/objects/front_pac.o" \
+        "$OUT/lib/libpm4_a740.a" "$OUT/lib/libair_to_nir.a" "$OUT/lib/libnative_metal_v2_ffi.a" "${libs[@]}" -o "$OUT/$NAME.unsigned"
+    run pac python3 "$DL/rust-pac-rewrite.py" "$OUT/$NAME.unsigned" "$OUT/link.map" libnative_metal_v2_ffi.a
+    grep '^PASS' "$OUT/logs/pac.log" | cut -c1-160 | sed 's/^/   /' || die "rust-pac-rewrite.py did not say PASS (log: $OUT/logs/pac.log)"
+}
+
+step_bundle() {
+    need_mac; [ -s "$OUT/$NAME.unsigned" ] || die "the step link comes first"
+    local b="$OUT/$NAME.bundle" x; x="$b/Contents/MacOS/$NAME"; rm -rf "$b"; mkdir -p "$b/Contents/MacOS"; cp "$OUT/$NAME.unsigned" "$x"; chmod 755 "$x"
+    cat > "$b/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleExecutable</key><string>$NAME</string>
+<key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleName</key><string>$NAME</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>27.0</string>
+<key>MetalPluginClassName</key><string>${NAME}Device</string>
+<key>MetalPluginName</key><string>$NAME</string>
+<key>NSPrincipalClass</key><string>${NAME}Device</string>
+</dict></plist>
+PLIST
+    [ "$(xcrun lipo -archs "$x")" = arm64e ] || die "the library is not arm64e"
+    xcrun vtool -show-build "$x" > "$OUT/logs/version.txt"; grep -q 'minos 27.0' "$OUT/logs/version.txt" || die "the library is not for macOS 27.0"
+    xcrun otool -L "$x" | tail -n +2 > "$OUT/logs/libraries.txt"
+    ! grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)' "$OUT/logs/libraries.txt" >&2 || die "the library needs others than the system's"
+    xcrun nm -m "$x" > "$OUT/logs/symbols.txt"
+    ! grep -qE '(^|[ _])(vk[A-Z]|tu_|LLVM)' "$OUT/logs/symbols.txt" || die "the library has symbols of a Vulkan driver or of LLVM (list: $OUT/logs/symbols.txt)"
+    grep -q "_OBJC_CLASS_\$_${NAME}Device" "$OUT/logs/symbols.txt" || die "the class ${NAME}Device is missing"
+    # pages of 4 KB: the kernel of the tablets cannot check signatures over 16 KB pages
+    run sign codesign --force --sign - --pagesize 4096 --identifier "$BUNDLE_ID" "$b"
+    codesign --verify --strict "$b" || die "the signature does not verify"
+    {
+        echo "source=$(source_id)$([ -z "$(git status --porcelain --untracked-files=no | head -1)" ] || echo ' with changes')"
+        echo "build_tag=$(cat "$OUT/build-tag.txt")"
+        echo "mesa=$(pin mesa_commit)"
+        echo "rust=$RUST_VERSION"
+        echo "clang=$($CC --version | head -1)"
+        echo "sdk=$(xcrun --sdk macosx --show-sdk-version)"
+        echo "identifier=$BUNDLE_ID"
+        echo "sha256=$(hash_of "$x")"
+        echo "cdhash=$(codesign -dvvv "$b" 2>&1 | sed -n 's/^CDHash=//p')"
+    } > "$OUT/build.txt"
+    sed 's/^/   /' "$OUT/build.txt"
+}
+
+# A step counts as done for the inputs it was made from; when they change, it and the steps that need it run again.
+key() {
+    {
+        declare -f "step_$1"; echo "$TARGET $RUST_HOST $RUST_VERSION $APPLE"
+        case "$1" in
+            fetch|tools) cat manifests/bundle_downloads.txt manifests/mesa_pin_a8xx.json;;
+            mesa) key tools; echo "${MESA_OPTIONS[@]}" "${MESA_LIBS[@]}"; cat patches/*.patch;;
+            rust) key tools; echo "$PAC_IMPORTS"; cat Cargo.toml Cargo.lock; git ls-files -s rust schema; git diff HEAD -- rust schema;;
+            objects) key mesa; git ls-files -s cpp objc schema; git diff HEAD -- cpp objc schema;;
+            link) key objects; key rust;;
+            bundle) key link; echo "$BUNDLE_ID";;
+        esac
+    } | shasum -a 256 | cut -c1-16
+}
+APPLE=$({ xcrun --sdk macosx --show-sdk-version; xcrun clang --version; } 2> /dev/null | tr '\n' ' ' || true)
+trap 'r=$?; [ $r = 0 ] || echo "build-bundle: stopped in the step $s; start again with the same command to go on from there" >&2' EXIT
+for s in ${WANT:-$STEPS}; do
+    k=$(key "$s"); done_file="$OUT/.done-$s"
+    if [ -z "$WANT" ] && [ "$s" != check ] && [ "$(cat "$done_file" 2> /dev/null || true)" = "$k" ]; then say "$s: done before"; continue; fi
+    case "$s" in check|fetch) rm -f "$done_file";; *) l=""; for x in $STEPS; do [ "$x" != "$s" ] || l=1; [ -z "$l" ] || rm -f "$OUT/.done-$x"; done;; esac # what is made of it is old now
+    t0=$(date +%s); say "$s"; "step_$s"; echo "$k" > "$done_file"; say "$s: $(( $(date +%s) - t0 )) s"
+done
+[ ! -d "$OUT/$NAME.bundle" ] || [ ! -f "$OUT/.done-bundle" ] || say "OK $OUT/$NAME.bundle"
