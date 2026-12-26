@@ -3080,6 +3080,16 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                     }
                 }
             }
+#ifdef NM_AIR_HAS_MESA
+            // [[primitive_id]] behind a geometry shader of OpenGL is the number that shader wrote, not the hardware's.
+            if (in.slot == VARYING_SLOT_PRIMITIVE_ID) {
+                for (uint32_t k = 0; k < vs->output_count; ++k) {
+                    if (std::strcmp(vs->outputs[k].name, "air.primitive_id") != 0) continue;
+                    vs_reg = vs->outputs[k].regid;
+                    out_link->primid_loc = 0xFFu;
+                }
+            }
+#endif
             // B2-P0.5 / v8: Never fall back to numeric slot or silently link an unmatched explicit user(...)/generated(...) varying!
             if ((has_user_tag || has_gen_tag) && (vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
                 return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;

@@ -10275,6 +10275,8 @@ private:
                         if (starts_with(om.stage_io_tag, "user(") || starts_with(om.stage_io_tag, "generated(")) {
                             meta_.output_name_by_slot[idx.io_semantics.location] = om.stage_io_tag;
                         }
+                        // A varying like the others; its name tells nm_air_link_vs_fs() that the hardware's number is not wanted.
+                        if (om.kind == AirOutputKind::PrimitiveId) meta_.output_name_by_slot[idx.io_semantics.location] = "air.primitive_id";
                     }
                 }
                 idx.io_semantics.num_slots = 1;

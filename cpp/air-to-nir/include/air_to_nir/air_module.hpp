@@ -334,6 +334,7 @@ enum class AirOutputKind : uint8_t {
     ViewportIndex,
     ClipDistance,
     OfIntersection,  // stage_io_tag has the word for it, as "air.accept_intersection"
+    PrimitiveId,     // Of a vertex function that stands for a geometry shader of OpenGL (gl_PrimitiveID); not in Metal
 };
 
 struct AirOutputMeta {

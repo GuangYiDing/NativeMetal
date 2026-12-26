@@ -472,6 +472,8 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
             out.kind = AirOutputKind::Layer;
         } else if (key == "air.viewport_array_index") {
             out.kind = AirOutputKind::ViewportIndex;
+        } else if (key == "air.primitive_id") {
+            out.kind = AirOutputKind::PrimitiveId;
         } else if (key == "air.clip_distance") {
             out.kind = AirOutputKind::ClipDistance;
         } else if (key == "air.arg_type_name") {
