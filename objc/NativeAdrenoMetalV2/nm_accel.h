@@ -45,6 +45,7 @@ struct NmAccelPrimitive {
     uint32_t geometry;
     bool opaque;
     bool box = false;
+    uint32_t table_offset = 0; // of the geometry
 };
 
 struct NmAccelBox {
@@ -103,6 +104,7 @@ struct NmAccelGeometry {
     bool opaque = false;
     bool boxes = false;     // `vertices` holds MTLAxisAlignedBoundingBox: 24 bytes, the lower corner and the upper one
     uint64_t count = 0;     // of triangles or boxes
+    uint32_t table_offset = 0; // intersectionFunctionTableOffset
 };
 
 // Twelve floats: 4 columns of 3, or 3 rows of 4
@@ -118,7 +120,7 @@ static inline bool nm_accel_read(const NmAccelGeometry &g, uint32_t number, std:
     if (g.boxes) {
         const uint64_t stride = g.stride ? g.stride : 24;
         for (uint64_t i = 0; i < g.count; ++i) {
-            NmAccelPrimitive r{{{NAN}}, static_cast<uint32_t>(i), number, g.opaque, true};
+            NmAccelPrimitive r{{{NAN}}, static_cast<uint32_t>(i), number, g.opaque, true, g.table_offset};
             if (i <= g.vertex_bytes / stride && i * stride + 24 <= g.vertex_bytes) std::memcpy(r.v, g.vertices + i * stride, 24);
             out->push_back(r);
         }
@@ -132,7 +134,7 @@ static inline bool nm_accel_read(const NmAccelGeometry &g, uint32_t number, std:
     if (g.matrix) nm_accel_read_matrix(g.matrix, g.row_major, m);
     const uint32_t index_size = g.index32 ? 4 : 2;
     for (uint64_t t = 0; t < g.count; ++t) {
-        NmAccelPrimitive r{{}, static_cast<uint32_t>(t), number, g.opaque};
+        NmAccelPrimitive r{{}, static_cast<uint32_t>(t), number, g.opaque, false, g.table_offset};
         for (uint64_t k = 0; k < 3; ++k) {
             uint64_t vertex = 3 * t + k;
             bool there = true;
@@ -299,6 +301,7 @@ static inline void encode_leaf(NmAccelLeaf *node, const NmAccelPrimitive &t) {
     node->id = t.primitive;
     std::memcpy(node->vertices, t.v, t.box ? 24 : 36);
     node->geometry = t.geometry;
+    node->table_offset = t.table_offset;
     node->type = NM_ACCEL_NODE_LEAF | (t.opaque ? 0u : static_cast<uint32_t>(NM_ACCEL_NODE_NON_OPAQUE)) | (t.box ? static_cast<uint32_t>(NM_ACCEL_NODE_BOX) : 0u);
 }
 

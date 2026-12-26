@@ -656,6 +656,25 @@ public:
         }
         in_static_init_ = false;
 
+        // Here, because the calls of intersection functions are in loops and branches
+        for (const IntersectionFunctionTarget &f : opts_.intersection_functions) {
+            const auto *constants = cur_func_constants_;
+            const AirModule *mod = cur_mod_;
+            const AirFunction *fn = cur_fn_;
+            cur_func_constants_ = &f.function.func_constants;
+            cur_mod_ = f.function.module.get();
+            const bool ok = initialize_module(*cur_mod_);
+            cur_func_constants_ = constants;
+            cur_mod_ = mod;
+            cur_fn_ = fn;
+            if (!ok) {
+                ralloc_free(b_.shader);
+                out.status = status_;
+                out.error_detail = err_;
+                return out;
+            }
+        }
+
         scan_entry_uses_sgm(*entry_fn);
         if (func_uses_sgm_) {
             meta_.uses_subgroups = true;
@@ -1289,6 +1308,8 @@ private:
         const std::string &n = callee->name;
         if (!starts_with(n, "air.") && !starts_with(n, "llvm.")) return true;
         if (n.find("atomic") != std::string::npos) return true;
+        if (starts_with(n, "air.intersect") && !opts_.intersection_functions.empty()) return true; // What they write
+        if (n.find("set_buffer_intersection_function_table") != std::string::npos) return true;
         const bool copies = starts_with(n, "llvm.memcpy") || starts_with(n, "llvm.memmove") || starts_with(n, "llvm.memset");
         const size_t to = copies ? 0u : starts_with(n, "air.simdgroup_async_copy") ? 2u : SIZE_MAX;
         if (to >= call.operands.size()) return false;
@@ -2258,7 +2279,7 @@ private:
     std::unordered_set<uint32_t> written_ssbo_slots_;
     bool has_global_store_ = false;
     std::unique_ptr<RayQueries> rays_;    // air_ray_call.inc
-    uint32_t intersector_[2] = {UINT32_MAX, UINT32_MAX}; // The one of rays_ that all calls of intersector share, and the one of those with instances
+    uint32_t intersector_[2][2] = {{UINT32_MAX, UINT32_MAX}, {UINT32_MAX, UINT32_MAX}}; // Those of rays_ that all calls of intersector share: [with instances][with a table of functions]
     void note_device_write(const PointerRef &p) { written_ssbo_slots_.insert(p.desc_slot); }
     void note_global_write() { has_global_store_ = true; }
 
@@ -3994,6 +4015,7 @@ private:
                 record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, arg, arg.location_index);
                 break;
             }
+            case AirArgKind::IntersectionFunctionTable:
             case AirArgKind::AccelerationStructure: { // Only its address counts
                 if (!opts_.ray_tracing || !opts_.bindless || arg.location_index >= 31u)
                     return fail_unsupported_arg(arg);
@@ -11348,6 +11370,23 @@ private:
         }
     }
 
+    // Runs the constructors (air.static_init) of a module that a linked function is in, once. cur_mod_ and cur_func_constants_ are its own.
+    bool initialize_module(const AirModule &target_mod) {
+        if (!initialized_mods_.insert(&target_mod).second) return true;
+        const bool saved_init = in_static_init_;
+        in_static_init_ = true;
+        bool ok = true;
+        for (const auto &sfn : target_mod.functions) {
+            const bool is_ctor = (sfn.section == "air.static_init") || starts_with(sfn.name, "_GLOBAL__sub_I_");
+            if (!ok || sfn.is_declaration || !is_ctor || !sfn.arg_value_ids.empty()) continue;
+            std::unordered_map<uint32_t, AirVal> init_vals;
+            AirVal init_ret;
+            ok = lower_function(sfn, init_vals, false, init_ret);
+        }
+        in_static_init_ = saved_init;
+        return ok;
+    }
+
     bool inline_call_target(const AirModule &target_mod,
                             const AirFunction &target_fn,
                             const std::vector<AirVal> &cargs,
@@ -11379,25 +11418,11 @@ private:
             }
         }
 
-        // Run any unexecuted air.static_init constructors in cross-module linked targets once.
-        if (initialized_mods_.insert(&target_mod).second) {
-            const bool saved_init = in_static_init_;
-            in_static_init_ = true;
-            for (const auto &sfn : target_mod.functions) {
-                const bool is_ctor = (sfn.section == "air.static_init") || starts_with(sfn.name, "_GLOBAL__sub_I_");
-                if (!sfn.is_declaration && is_ctor && sfn.arg_value_ids.empty()) {
-                    std::unordered_map<uint32_t, AirVal> init_vals;
-                    AirVal init_ret;
-                    if (!lower_function(sfn, init_vals, false, init_ret)) {
-                        in_static_init_ = saved_init;
-                        cur_mod_ = saved_mod;
-                        cur_fn_ = saved_fn;
-                        cur_func_constants_ = saved_fcs;
-                        return false;
-                    }
-                }
-            }
-            in_static_init_ = saved_init;
+        if (!initialize_module(target_mod)) {
+            cur_mod_ = saved_mod;
+            cur_fn_ = saved_fn;
+            cur_func_constants_ = saved_fcs;
+            return false;
         }
 
         // If a stitch graph passed an aggregate struct where the callee ABI flattened struct fields,

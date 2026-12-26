@@ -29,6 +29,11 @@ struct LinkedFunctionTarget {
     bool is_empty_slot = false;  // True for sparse nil VFT slots
 };
 
+struct IntersectionFunctionTarget {
+    uint32_t number = 0; // NmAirLinkedFunction.intersection_function
+    LinkedFunctionTarget function;
+};
+
 struct StitchArgDef {
     bool is_input = false;
     uint32_t index = 0;
@@ -76,6 +81,7 @@ struct LoweringOptions {
     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
+    std::vector<IntersectionFunctionTarget> intersection_functions;
     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
     std::string standalone_stitch_symbol;
     uint32_t mtlb_function_count = 0; // Functions in the caller's MTLB (diagnostics only)

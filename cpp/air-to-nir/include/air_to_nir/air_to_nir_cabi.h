@@ -31,6 +31,7 @@ typedef enum NmAirShaderStage {
     NM_AIR_STAGE_COMPUTE  = 2,
     NM_AIR_STAGE_VISIBLE  = 4,
     NM_AIR_STAGE_EXTERN   = 5,
+    NM_AIR_STAGE_INTERSECTION = 6,
     NM_AIR_STAGE_UNKNOWN  = 255,
 } NmAirShaderStage;
 
@@ -203,6 +204,9 @@ typedef struct NmAirLinkedFunction {
     /* Optional per-linked-function Metal function constants (zero-init safe). */
     const NmAirFuncConstValue *func_constants;
     uint32_t                   func_constant_count;
+    /* Of an [[intersection(...)]] function the number that a table (NmAccelTable, native_metal/accel_layout.h) has where this
+     * function is, not 0 and not twice in a pipeline; symbol_name means nothing then. 0: a function that is called by its name. */
+    uint32_t                   intersection_function;
 } NmAirLinkedFunction;
 
 typedef struct NmAirVisibleFunctionTable {

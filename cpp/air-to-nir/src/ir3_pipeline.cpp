@@ -54,6 +54,7 @@ uint32_t stage_to_cabi(AirStage st) {
         case AirStage::Fragment: return NM_AIR_STAGE_FRAGMENT;
         case AirStage::Compute:  return NM_AIR_STAGE_COMPUTE;
         case AirStage::Visible:  return NM_AIR_STAGE_VISIBLE;
+        case AirStage::Intersection: return NM_AIR_STAGE_INTERSECTION;
         default:                 return NM_AIR_STAGE_UNKNOWN;
     }
 }

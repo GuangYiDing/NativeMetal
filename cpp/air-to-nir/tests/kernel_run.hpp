@@ -3,6 +3,7 @@
 // run on the CPU just before ir3 takes over (nir_exec.hpp).
 #pragma once
 
+#include "air_to_nir/bitcode_reader.hpp"
 #include "air_to_nir_internal.hpp"
 #include "mod_builder.hpp"
 #include "nir_exec.hpp"
@@ -100,6 +101,9 @@ public:
     uint32_t global_buffers = 0;      // LoweringOptions::global_addr_buffer_mask
     std::vector<uint32_t> structures; // Arguments primitive_acceleration_structure [[buffer(n)]], whose bytes are in memory
     std::set<uint32_t> of_instances;  // and those of them that are instance_acceleration_structure
+    std::vector<uint32_t> tables;     // Arguments intersection_function_table [[buffer(n)]], behind the structures, whose bytes are in memory
+    std::vector<IntersectionFunctionTarget> functions; // LoweringOptions::intersection_functions
+    std::map<uint32_t, Bytes> memory_after; // What the last run has made of memory
     bool ray_tracing = false;         // LoweringOptions::ray_tracing
     uint64_t rays_tested = 0, leaves_again = 0; // NirExec's, of the last run
     struct TextureArg { Texture texture; uint32_t access = 1; bool shader_write = true; }; // access: 0 sample, 1 read, 2 write, 3 read_write; shader_write: MTLTextureUsageShaderWrite
@@ -187,12 +191,13 @@ public:
         if (it == pairs_.end()) it = pairs_.emplace(key, mb_->t_struct({type(first), type(second)})).first;
         return call(name, it->second, args, arg_types, 0);
     }
-    uint32_t extract(uint32_t pair, uint32_t field, Type t) {
+    uint32_t extract(uint32_t pair, uint32_t field, Type t) { return extract_at(pair, {field}, t); }
+    uint32_t extract_at(uint32_t from, const Values &fields, Type t) {
         AirInst e{};
         e.kind = InstKind::ExtractValue;
         e.type_id = type(t);
-        e.operands = {pair};
-        e.indices = {field};
+        e.operands = {from};
+        e.indices = fields;
         return emit(e);
     }
     uint32_t op(InstKind kind, uint32_t opcode, Type ret, const Values &args, uint32_t flags = 0) {
@@ -322,7 +327,8 @@ public:
         for (AirBasicBlock &b : mb_->mod.functions[fidx_].blocks)
             for (AirInst &i : b.insts) if (i.kind == InstKind::Phi && i.value_id == phi) i.phi[n].val_id = v;
     }
-    uint32_t structure(uint32_t n) const { return params_[params_.size() - (textures_in_heap ? 0 : textures.size()) - structures.size() + n]; }
+    uint32_t structure(uint32_t n) const { return params_[params_.size() - (textures_in_heap ? 0 : textures.size()) - tables.size() - structures.size() + n]; }
+    uint32_t table(uint32_t n) const { return structure(static_cast<uint32_t>(structures.size()) + n); }
     uint32_t texture(uint32_t n) const { return params_[params_.size() - textures.size() + n]; }
     uint32_t thread() const { return thread_; } // Its number, in a kernel
     uint32_t buffer(uint32_t n) const { return params_[n]; } // Pointer to element 0 of input n, then of output n - inputs
@@ -330,15 +336,7 @@ public:
     // Runs the body for count threads. Throws std::runtime_error when the front end refuses it.
     std::vector<Bytes> run(const std::vector<Type> &in, const std::vector<Bytes> &data, const std::vector<Type> &out, uint32_t count, const Body &body,
                            std::vector<Bytes> *inputs_after = nullptr) {
-        mb_ = std::make_unique<ModBuilder>();
-        types_.clear();
-        pointers_.clear();
-        constants_.clear();
-        callees_.clear();
-        pairs_.clear();
-        structs_.clear();
-        nulls_.clear();
-        void_ = mb_->t_void();
+        start_module();
         build(in, out, body); // Constants and callees are numbered before the kernel's own values: the first pass only finds them
         build(in, out, body);
         NirExec exec;
@@ -372,6 +370,7 @@ public:
         opts.global_addr_buffer_mask = global_buffers;
         opts.ray_tracing = ray_tracing;
         opts.fs_desc_set_1 = fragment; // As the driver
+        opts.intersection_functions = functions;
         exec.set_of_buffers = fragment;
         opts.capture_disasm = std::getenv("NM_AIR_TEST_ASM") != nullptr;
         opts.inspect_nir = [&](const nir_shader *n) {
@@ -401,6 +400,7 @@ public:
         constant_buffers = exec.constant_buffers;
         rays_tested = exec.rays_tested;
         leaves_again = exec.leaves_again;
+        for (const auto &[slot, bytes] : memory) memory_after[slot] = exec.buffers[slot];
         if (!finished) throw std::runtime_error("not run: " + exec.error + "\n" + text(nir.get()));
         std::vector<Bytes> r;
         if (vertex || fragment) {
@@ -413,6 +413,53 @@ public:
             r.back().resize(size_t(count) * out[i].bytes());
         }
         if (inputs_after) for (size_t i = 0; i < in.size(); ++i) inputs_after->push_back(exec.buffers[i]);
+        return r;
+    }
+
+    // An [[intersection(...)]] function in a module of its own, with the metadata of Metal's compiler. The body gets the arguments.
+    struct FunctionArg {
+        std::string word;    // "air.origin"; "air.buffer" and "air.payload" are pointers to `type`, a "..._transform" is an array of columns in a structure
+        Type type;
+        uint32_t number = 0; // The buffer's, or the size of the payload
+    };
+    using FunctionResults = std::vector<std::pair<std::string, Type>>; // "air.accept_intersection", ...
+    static LinkedFunctionTarget intersection_function(const std::string &name, const std::vector<std::string> &tags, const std::vector<FunctionArg> &args,
+                                                      const FunctionResults &results, const Body &body) {
+        Kernel k;
+        k.start_module();
+        k.build_function(name + ".first", args, results, body); // As in run(): constants come before the values of a function
+        for (uint32_t i = 0; i < args.size(); ++i) k.constant(I32, i), k.constant(I32, args[i].number);
+        k.constant(I32, 1), k.constant(I32, 4);
+        k.build_function(name, args, results, body);
+        AirModule &m = k.mb_->mod;
+        const auto add = [&](AirMetadata d) {
+            if (m.metadata.empty()) m.metadata.emplace_back(); // 0 is null
+            m.metadata.push_back(std::move(d));
+            return static_cast<uint32_t>(m.metadata.size()) - 1;
+        };
+        const auto text = [&](const std::string &s) { AirMetadata d; d.kind = MdKind::String; d.str = s; return add(d); };
+        const auto value = [&](uint32_t id) { AirMetadata d; d.kind = MdKind::Value; d.val_id = id; return add(d); };
+        const auto number = [&](uint32_t n) { return value(k.constant(I32, n)); };
+        const auto node = [&](const Values &of) { AirMetadata d; d.kind = MdKind::Node; d.operands = of; return add(d); };
+        Values outs, ins;
+        for (const auto &r : results) outs.push_back(node({text(r.first), text("air.arg_type_name"), text("bool"), text("air.arg_name"), text("r")}));
+        for (uint32_t i = 0; i < args.size(); ++i) {
+            const FunctionArg &a = args[i];
+            Values w{number(i), text(a.word)};
+            if (a.word == "air.buffer") for (uint32_t x : {text("air.location_index"), number(a.number), number(1), text("air.read_write"), text("air.address_space"), number(1)}) w.push_back(x);
+            if (a.word == "air.payload") for (uint32_t x : {text("air.arg_type_size"), number(a.number), text("air.arg_type_align_size"), number(4)}) w.push_back(x);
+            for (const char *x : {"air.arg_type_name", "uint", "air.arg_name", "air.distance"}) w.push_back(text(x)); // The name that the program gives it means nothing
+            ins.push_back(node(w));
+        }
+        Values entry{value(m.functions[k.fidx_].value_id), node(outs), node(ins)};
+        for (const std::string &t : tags) entry.push_back(text(t));
+        m.named_metadata["air.intersection"] = {node(entry)};
+        std::string error;
+        if (!parse_air_metadata(m, error)) throw std::runtime_error("metadata: " + error);
+        m.precompute_type_layouts();
+        LinkedFunctionTarget r;
+        r.module = std::make_shared<AirModule>(std::move(m));
+        r.entry_name = name;
         return r;
     }
 
@@ -449,12 +496,54 @@ private:
         mb_->emit(fidx_, block_, std::move(i), false);
     }
 
+    void start_module() {
+        mb_ = std::make_unique<ModBuilder>();
+        types_.clear();
+        pointers_.clear();
+        constants_.clear();
+        callees_.clear();
+        pairs_.clear();
+        structs_.clear();
+        nulls_.clear();
+        void_ = mb_->t_void();
+    }
+
+    void build_function(const std::string &name, const std::vector<FunctionArg> &args, const FunctionResults &results, const Body &body) {
+        Values params, fields;
+        for (const FunctionArg &a : args) params.push_back(a.word == "air.buffer" ? pointer(a.type, 1) : a.word == "air.payload" ? pointer(a.type, 5) : a.word.find("_transform") != std::string::npos ? mb_->t_struct({mb_->t_arr(type(F32.of(3)), 4)}) : type(a.type));
+        for (const auto &r : results) fields.push_back(type(r.second));
+        const uint32_t result = fields.size() == 1 ? fields[0] : mb_->t_struct(fields); // One alone is returned as it is
+        fidx_ = mb_->add_func(name, mb_->t_fn(result, params), false);
+        const uint32_t undef = mb_->add_const_undef(result);
+        mb_->begin_func_body(fidx_, 1);
+        block_ = 0;
+        params_ = mb_->mod.functions[fidx_].arg_value_ids;
+        const Values r = body(*this, params_);
+        AirInst ret{};
+        ret.kind = InstKind::Ret;
+        ret.type_id = result;
+        ret.operands = {fields.size() == 1 ? r[0] : undef};
+        for (uint32_t i = 0; fields.size() != 1 && i < fields.size(); ++i) {
+            AirInst put{};
+            put.kind = InstKind::InsertValue;
+            put.type_id = result;
+            put.operands = {ret.operands[0], r[i]};
+            put.indices = {i};
+            ret.operands = {emit(put)};
+        }
+        mb_->emit(fidx_, block_, ret, false);
+    }
+
     void add_structures(uint32_t n) {
         for (uint32_t number : structures) {
             entry_.inputs.push_back(make_buf_arg(n++, number, 1, 0, 0));
             entry_.inputs.back().kind = AirArgKind::AccelerationStructure;
             entry_.inputs.back().of_instances = of_instances.count(number) != 0;
             entry_.inputs.back().access = 1;
+        }
+        for (uint32_t number : tables) {
+            entry_.inputs.push_back(make_buf_arg(n++, number, 1, 0, 0));
+            entry_.inputs.back().kind = AirArgKind::IntersectionFunctionTable;
         }
     }
 
@@ -464,7 +553,7 @@ private:
         const uint32_t result = mb_->t_struct(fields);
         Values params;
         if (vertex) params.push_back(type(I32));
-        params.resize(params.size() + structures.size(), pointer(I8, 1));
+        params.resize(params.size() + structures.size() + tables.size(), pointer(I8, 1));
         fidx_ = mb_->add_func("k", mb_->t_fn(result, params), false);
         mb_->mod.fast_math_enabled = fast_math;
         const uint32_t undef = mb_->add_const_undef(result);
@@ -513,7 +602,7 @@ private:
         for (size_t i = 0; i < builtins.size(); ++i) params.push_back(type(I32));
         for (size_t i = 0; i < builtins3.size(); ++i) params.push_back(type(I32.of(3)));
         for (const StageInArg &a : stage_in) params.push_back(type(a.type));
-        for (size_t i = 0; i < structures.size() + (textures_in_heap ? 0 : textures.size()); ++i) params.push_back(pointer(I8, 1));
+        for (size_t i = 0; i < structures.size() + tables.size() + (textures_in_heap ? 0 : textures.size()); ++i) params.push_back(pointer(I8, 1));
         fidx_ = mb_->add_func("k", mb_->t_fn(void_, params), false);
         mb_->mod.fast_math_enabled = fast_math;
         mb_->begin_func_body(fidx_, 1);
@@ -563,7 +652,7 @@ private:
             entry_.inputs.back().type_name = a.type_name;
         }
         add_structures(n);
-        n += static_cast<uint32_t>(structures.size());
+        n += static_cast<uint32_t>(structures.size() + tables.size());
         for (uint32_t i = 0; i < textures.size() && !textures_in_heap; ++i) {
             AirArgMeta a = make_sys_arg(n++, AirArgKind::Texture);
             a.location_index = i;

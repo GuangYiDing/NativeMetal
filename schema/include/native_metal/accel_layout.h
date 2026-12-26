@@ -82,10 +82,21 @@ typedef struct NmAccelInstance {
 typedef struct NmAccelLeaf {
     uint32_t id; /* number of the primitive in its geometry, or of the instance */
     float vertices[3][3]; /* A box: the lower corner, the upper one. An instance: then flags (bits 0 to 7) and mask (8 to 15) */
-    uint32_t geometry; /* not looked at by the hardware */
-    uint32_t reserved[4];
+    uint32_t geometry; /* from here to type not looked at by the hardware */
+    uint32_t table_offset; /* of the geometry, into a table of intersection functions */
+    uint32_t reserved[3];
     uint32_t type;
 } NmAccelLeaf;
+
+/* A table of intersection functions. Its handle in a shader is the GPU address of this, 0 for none. Behind it follows a uint32_t for
+ * each of its places: the NmAirLinkedFunction.intersection_function of the function there, or 0 for none. Without a function a
+ * triangle counts, as an opaque one does, and a bounding box does not. */
+#define NM_ACCEL_TABLE_BUFFERS 31u
+typedef struct NmAccelTable {
+    uint32_t count;
+    uint32_t reserved;
+    uint64_t buffers[NM_ACCEL_TABLE_BUFFERS]; /* GPU address of [[buffer(n)]] of the functions, 0: none */
+} NmAccelTable;
 
 /* A bound of child c is base + mantissa * 2^(exponent - 134); a base is the upper half of a float. */
 typedef struct NmAccelInternal {
@@ -101,7 +112,8 @@ typedef struct NmAccelInternal {
 }
 static_assert(sizeof(NmAccelHeader) == 128 && offsetof(NmAccelHeader, nodes) == 24 && offsetof(NmAccelHeader, flags) == 32, "NmAccelHeader");
 static_assert(sizeof(NmAccelInstance) == 128 && offsetof(NmAccelInstance, mask) == 64 && offsetof(NmAccelInstance, object_to_world) == 80, "NmAccelInstance");
-static_assert(sizeof(NmAccelLeaf) == 64 && offsetof(NmAccelLeaf, geometry) == 40 && offsetof(NmAccelLeaf, type) == 60, "NmAccelLeaf");
+static_assert(sizeof(NmAccelLeaf) == 64 && offsetof(NmAccelLeaf, geometry) == 40 && offsetof(NmAccelLeaf, table_offset) == 44 && offsetof(NmAccelLeaf, type) == 60, "NmAccelLeaf");
+static_assert(sizeof(NmAccelTable) == 256 && offsetof(NmAccelTable, buffers) == 8, "NmAccelTable");
 static_assert(sizeof(NmAccelInternal) == 64 && offsetof(NmAccelInternal, exponents) == 58 && offsetof(NmAccelInternal, type) == 62, "NmAccelInternal");
 #endif
 

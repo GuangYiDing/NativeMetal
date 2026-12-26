@@ -827,6 +827,7 @@ constexpr uint32_t kMtlArgSampler              = 3u;
 constexpr uint32_t kMtlArgVisibleFunctionTable = 24u;
 constexpr uint32_t kMtlArgPrimitiveAccelerationStructure = 25u;
 constexpr uint32_t kMtlArgInstanceAccelerationStructure  = 26u;
+constexpr uint32_t kMtlArgIntersectionFunctionTable      = 27u;
 
 constexpr uint32_t kMtlAccessReadOnly  = 0u;
 constexpr uint32_t kMtlAccessReadWrite = 1u;
@@ -1503,7 +1504,8 @@ struct ArgBufLayoutBuilder {
                             kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
                             kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
-                        } else if (ik == "air.visible_function_table" || ik == "air.command_buffer" ||
+                        } else if (ik == "air.visible_function_table" || ik == "air.intersection_function_table" || ik == "air.command_buffer" ||
+                                   ik == "air.primitive_acceleration_structure" || ik == "air.instance_acceleration_structure" ||
                                    ik == "air.render_pipeline_state" || ik == "air.compute_pipeline_state" ||
                                    ik == "air.depth_stencil_state") {  // handles of 8 bytes, all of the same kind
                             kind = NM_AIR_ARGBUF_VFT; have_kind = true;
@@ -1787,6 +1789,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             raw_a.kind != nm::air::AirArgKind::Texture &&
             raw_a.kind != nm::air::AirArgKind::Sampler &&
             raw_a.kind != nm::air::AirArgKind::AccelerationStructure &&
+            raw_a.kind != nm::air::AirArgKind::IntersectionFunctionTable &&
             raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable) {
             continue;
         }
@@ -1893,6 +1896,9 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         } else if (raw_a.kind == nm::air::AirArgKind::AccelerationStructure) {
             ra.type = raw_a.of_instances ? kMtlArgInstanceAccelerationStructure : kMtlArgPrimitiveAccelerationStructure;
             ra.access = kMtlAccessReadOnly;
+        } else if (raw_a.kind == nm::air::AirArgKind::IntersectionFunctionTable) {
+            ra.type = kMtlArgIntersectionFunctionTable;
+            ra.access = kMtlAccessReadOnly;
         }
 
         args_out.push_back(ra);
@@ -1902,6 +1908,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         case nm::air::AirStage::Vertex:   out_refl->stage = NM_AIR_STAGE_VERTEX; break;
         case nm::air::AirStage::Fragment: out_refl->stage = NM_AIR_STAGE_FRAGMENT; break;
         case nm::air::AirStage::Compute:  out_refl->stage = NM_AIR_STAGE_COMPUTE; break;
+        case nm::air::AirStage::Intersection: out_refl->stage = NM_AIR_STAGE_INTERSECTION; break;
         default:                          out_refl->stage = NM_AIR_STAGE_UNKNOWN; break;
     }
 
@@ -2365,6 +2372,10 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
             if (!parse_linked_target(lf, true, false, target, fst, fmsg)) {
                 out_shader->error_detail_utf8 = dup_string(fmsg);
                 return fst;
+            }
+            if (lf.intersection_function != 0u) {
+                lopts.intersection_functions.push_back({lf.intersection_function, std::move(target)});
+                continue;
             }
             const std::string sym = (lf.symbol_name && lf.symbol_name[0]) ? lf.symbol_name : target.entry_name;
             lopts.linked_functions[sym] = target;

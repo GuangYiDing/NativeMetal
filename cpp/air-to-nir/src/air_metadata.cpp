@@ -160,6 +160,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool me
         } else if (key == "air.primitive_acceleration_structure" || key == "air.instance_acceleration_structure") {
             arg.kind = AirArgKind::AccelerationStructure;
             arg.of_instances = key == "air.instance_acceleration_structure";
+        } else if (key == "air.intersection_function_table") {
+            arg.kind = AirArgKind::IntersectionFunctionTable;
         } else if (key == "air.struct_type_info") {
             if (i < node.operands.size()) {
                 const uint32_t md_id = node.operands[i++];
@@ -489,6 +491,14 @@ AirOutputMeta parse_output_node(const AirModule &mod, const AirMetadata &node, u
     return out;
 }
 
+// The word for what an argument or result of an intersection function is: the first one but for a function constant, which can
+// come before it.
+std::string intersection_word(const AirModule &mod, const AirMetadata &node) {
+    std::string word;
+    for (uint32_t id : node.operands) if (md_is_string(mod, id, word) && word != "air.function_constant") return word;
+    return {};
+}
+
 void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage stage) {
     auto it = mod.named_metadata.find(named_key);
     if (it == mod.named_metadata.end()) return;
@@ -513,6 +523,10 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     const AirMetadata *om = get_md(mod, outs_md->operands[oi]);
                     if (om && om->kind == MdKind::Node) {
                         ep.outputs.push_back(parse_output_node(mod, *om, oi));
+                        if (stage == AirStage::Intersection) {
+                            ep.outputs.back().kind = AirOutputKind::OfIntersection;
+                            ep.outputs.back().stage_io_tag = intersection_word(mod, *om);
+                        }
                     }
                 }
             }
@@ -524,6 +538,11 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                     const AirMetadata *im = get_md(mod, iid);
                     if (im && im->kind == MdKind::Node) {
                         ep.inputs.push_back(parse_arg_node(mod, *im));
+                        AirArgMeta &arg = ep.inputs.back();
+                        if (stage == AirStage::Intersection && arg.kind != AirArgKind::Buffer && arg.kind != AirArgKind::ArgumentBuffer) {
+                            arg.kind = AirArgKind::OfIntersection;
+                            arg.stage_io_tag = intersection_word(mod, *im);
+                        }
                     }
                 }
             }
@@ -532,6 +551,7 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
         for (size_t k = 3; k < entry_md->operands.size(); ++k) {
             std::string word;
             if (md_is_string(mod, entry_md->operands[k], word) && word == "early_fragment_tests") ep.early_fragment_tests = true;
+            if (stage == AirStage::Intersection && !word.empty()) ep.intersection_tags.push_back(word);
             const AirMetadata *extra = get_md(mod, entry_md->operands[k]);
             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
             std::string tag;
@@ -686,6 +706,7 @@ bool parse_air_metadata(AirModule &mod, std::string &err) {
     parse_entry_list(mod, "air.fragment", AirStage::Fragment);
     parse_entry_list(mod, "air.kernel", AirStage::Compute);
     parse_entry_list(mod, "air.visible", AirStage::Visible);
+    parse_entry_list(mod, "air.intersection", AirStage::Intersection);
 
     return true;
 }

@@ -39,6 +39,9 @@ struct Answer {
 };
 static_assert(sizeof(Ray) == 32 && sizeof(Params) == 32 && sizeof(Answer) == 32);
 
+constexpr uint32_t kTable = 27, kLimits = 28, kCorners = 29; // Buffers behind those of the structures
+// The numbers of the intersection functions, as the driver would give them out: not the places in a table
+enum : uint32_t { kNone = 0, kOdd = 7, kSide = 9, kLimit = 12, kBall = 30, kSmallBall = 31, kWorldBall = 45, kFirst = 50, kNever = 51 };
 constexpr uint32_t kStructure = 20; // [[buffer(20)]]. The structures that it has instances of are the buffers behind it.
 
 static Bytes build(const Triangles &t, uint32_t buffer = kStructure, const nm_accel::Tree *tree = nullptr) {
@@ -60,11 +63,12 @@ struct Thing {
     uint32_t instance = 0, user = 0, options = 0, mask = ~0u;
     Matrix to_world{};
     bool mirrored = false;
+    uint32_t offset = 0; // into a table of functions: that of the geometry and, in an instance, its own
 };
 using Things = std::vector<Thing>;
 static Things things(const Triangles &t) {
     Things r;
-    for (const NmAccelPrimitive &x : t) if (nm_accel_is_active(x) && !x.box) r.push_back({{corner(x, 0), corner(x, 1), corner(x, 2)}, x.primitive, x.geometry, x.opaque});
+    for (const NmAccelPrimitive &x : t) if (nm_accel_is_active(x) && !x.box) r.push_back({{corner(x, 0), corner(x, 1), corner(x, 2)}, x.primitive, x.geometry, x.opaque, 0, 0, 0, ~0u, {}, false, x.table_offset});
     return r;
 }
 
@@ -164,12 +168,13 @@ static uint32_t pair(Kernel &k, uint32_t a, uint32_t b) {
 }
 
 // intersector<triangle_data>::intersect or, `instanced`, intersector<instancing, triangle_data, world_space_data>
-static Values intersect(Kernel &k, const Lanes &l, uint32_t structure, uint32_t table = 0, bool instanced = false) {
+struct Payload { uint32_t pointer = 0, bytes = 0; };
+static Values intersect(Kernel &k, const Lanes &l, uint32_t structure, uint32_t table = 0, bool instanced = false, const Payload &payload = {}, bool curves = false) {
     const uint32_t device = k.pointer(I8, 1), thread = k.pointer(I8, 0), v3 = k.type(F32.of(3)), f = k.type(F32), i = k.type(I32);
     if (!table) table = k.call_ids("air.get_null_intersection_function_table", device, {}, {});
     Values args{l.origin, l.direction, l.t_min, l.t_max, structure}, types{v3, v3, f, f, device};
     if (instanced) args.push_back(l.mask), types.push_back(i);
-    for (uint32_t v : {table, k.null(thread), k.constant(I64, 0)}) args.push_back(v);
+    for (uint32_t v : {table, payload.pointer ? payload.pointer : k.null(thread), k.constant(I64, payload.bytes)}) args.push_back(v);
     for (uint32_t t : {device, thread, k.type(I64)}) types.push_back(t);
     for (uint32_t w : l.words) args.push_back(w), types.push_back(i);
     if (instanced) args.push_back(k.constant(I1, 0)), types.push_back(k.type(I1));
@@ -177,14 +182,15 @@ static Values intersect(Kernel &k, const Lanes &l, uint32_t structure, uint32_t 
     Values fields{i, f, i, i, device};
     if (instanced) fields.insert(fields.end(), {i, i});
     fields.insert(fields.end(), {k.type(F32.of(2)), k.type(I1)});
+    if (curves) fields.push_back(f);
     if (instanced) fields.insert(fields.end(), 8, v3);
-    const uint32_t r = k.call_ids(instanced ? "air.intersect.instancing.triangle_data.world_space_data" : "air.intersect.triangle_data", k.structure_type(fields), args, types);
+    const uint32_t r = k.call_ids(std::string("air.intersect") + (instanced ? ".instancing" : "") + ".triangle_data" + (curves ? ".curve_data" : "") + (instanced ? ".world_space_data" : ""), k.structure_type(fields), args, types);
     const uint32_t at = instanced ? 7 : 5;
     Values rows = pack(k, k.extract(r, 0, I32), k.extract(r, 1, F32), k.extract(r, 2, I32), k.extract(r, 3, I32), k.extract(r, at, F32.of(2)), k.extract(r, at + 1, I1), k.constant(I1, 0));
     if (!instanced) return rows;
     rows.push_back(pair(k, k.extract(r, 5, I32), k.extract(r, 6, I32)));
     Values columns;
-    for (uint32_t c = 0; c < 8; ++c) columns.push_back(k.extract(r, 9 + c, F32.of(3)));
+    for (uint32_t c = 0; c < 8; ++c) columns.push_back(k.extract(r, 9 + curves + c, F32.of(3)));
     put_columns(k, rows, columns);
     return rows;
 }
@@ -207,7 +213,7 @@ struct Query {
         for (uint32_t b : {k.constant(I1, 0), l.accept_any}) args.push_back(b), types.push_back(k.type(I1));
         k.call_ids(name("reset"), k.void_type(), args, types);
     }
-    uint32_t of_instance(const std::string &call) const { return k.call_ids(name(call), k.type(I32), {handle, k.constant(I32, 0)}, {type(), k.type(I32)}); }
+    uint32_t of_instance(const std::string &call) const { return get(call, I32); } // Apple's compiler leaves out the level that the header names
     // The columns, as four values or in four places
     Values matrix(const std::string &which, bool places) const {
         Values columns, args{handle}, types{type()};
@@ -323,7 +329,7 @@ static Input rays(const Things &t, uint32_t count, float reach, std::mt19937 &ra
     return in;
 }
 
-static std::vector<Bytes> run(Kernel &k, const Input &in, const std::vector<Type> &out, const Kernel::Body &body) {
+static std::vector<Bytes> run(Kernel &k, const Input &in, const std::vector<Type> &out, const Kernel::Body &body, const std::vector<Bytes> &more = {}) { // more: buffers 4 and up
     k.ray_tracing = true;
     const Type v4 = F32.of(4), i4 = I32.of(4);
     std::vector<uint32_t> split[4];
@@ -332,7 +338,10 @@ static std::vector<Bytes> run(Kernel &k, const Input &in, const std::vector<Type
         std::memcpy(w, &in.rays[i], 32), std::memcpy(w + 8, &in.params[i], 32);
         for (int part = 0; part < 4; ++part) split[part].insert(split[part].end(), w + 4 * part, w + 4 * part + 4);
     }
-    return k.run({v4, v4, i4, i4}, {to_bytes(split[0]), to_bytes(split[1]), to_bytes(split[2]), to_bytes(split[3])}, out, static_cast<uint32_t>(in.rays.size()), body);
+    std::vector<Type> types{v4, v4, i4, i4};
+    std::vector<Bytes> data{to_bytes(split[0]), to_bytes(split[1]), to_bytes(split[2]), to_bytes(split[3])};
+    types.resize(4 + more.size(), I32), data.insert(data.end(), more.begin(), more.end());
+    return k.run(types, data, out, static_cast<uint32_t>(in.rays.size()), body);
 }
 static std::vector<Answer> answers(const std::vector<Bytes> &out) {
     std::vector<Answer> r(out[0].size() / 16);
@@ -372,7 +381,7 @@ static void test_scene(const std::string &name, const Triangles &t, float reach,
 
 // ---- Instances
 
-struct Place { Matrix to_world; uint32_t options, mask, user; int of; }; // of: which structure; -1: none
+struct Place { Matrix to_world; uint32_t options, mask, user; int of; uint32_t offset = 0; }; // of: which structure; -1: none. offset: into a table of functions
 struct Scene {
     std::vector<Triangles> of;
     std::vector<const nm_accel::Tree *> trees; // For those that do not get the usual one
@@ -384,6 +393,19 @@ struct Scene {
 static double determinant(const Matrix &m) {
     const Vec x{m[0][0], m[1][0], m[2][0]}, y{m[0][1], m[1][1], m[2][1]}, z{m[0][2], m[1][2], m[2][2]};
     return dot(cross(x, y), z);
+}
+// The ray in the space of an object, by Cramer's rule
+static std::pair<Vec, Vec> into_object(const Matrix &m, const Ray &r) {
+    const auto solve = [&](const Vec &b) {
+        Vec x;
+        for (size_t c = 0; c < 3; ++c) {
+            Matrix n = m;
+            for (size_t row = 0; row < 3; ++row) n[row][c] = b[row];
+            x[c] = determinant(n) / determinant(m);
+        }
+        return x;
+    };
+    return {solve({r.origin[0] - m[0][3], r.origin[1] - m[1][3], r.origin[2] - m[2][3]}), solve({r.direction[0], r.direction[1], r.direction[2]})};
 }
 static Matrix some_matrix(std::mt19937 &random, float reach) { // Turned, stretched and in half of the cases mirrored
     std::uniform_real_distribution<float> u(-1, 1);
@@ -400,7 +422,7 @@ static Things things(const Scene &s) {
         for (Thing t : things(s.of[static_cast<size_t>(p.of)])) {
             for (Vec &v : t.v) v = apply(p.to_world, v, 1);
             t.instance = i, t.user = p.user, t.options = p.options, t.mask = s.wide_masks ? p.mask : p.mask & 0xff;
-            t.to_world = p.to_world, t.mirrored = determinant(p.to_world) < 0;
+            t.to_world = p.to_world, t.mirrored = determinant(p.to_world) < 0, t.offset += p.offset;
             r.push_back(t);
         }
     }
@@ -414,7 +436,7 @@ static void put(Kernel &k, const Scene &s) {
     for (const Place &p : s.places) {
         NmAccelInstanceOf n{};
         for (int c = 0; c < 12; ++c) n.object_to_world[c / 4][c % 4] = static_cast<float>(p.to_world[static_cast<size_t>(c / 4)][static_cast<size_t>(c % 4)]);
-        n.options = p.options, n.mask = p.mask, n.user_id = p.user;
+        n.options = p.options, n.mask = p.mask, n.user_id = p.user, n.table_offset = p.offset;
         n.structure = p.of < 0 ? nullptr : k.memory[kStructure + 1 + static_cast<uint32_t>(p.of)].data();
         in.push_back(n);
     }
@@ -603,19 +625,8 @@ static void test_boxes_in_instances(std::mt19937 &random) {
         uint32_t count = 0, sum = 0;
         for (uint32_t i = 0; i < s.places.size(); ++i) {
             const Place &place = s.places[i];
-            const double det = determinant(place.to_world);
-            if (place.of < 0 || det == 0 || !(place.mask & p.mask & 0xff) || p.geometry_cull == 2) continue;
-            // The ray in the object by Cramer's rule
-            const auto solve = [&](const Vec &b) {
-                Vec x;
-                for (size_t c = 0; c < 3; ++c) {
-                    Matrix m = place.to_world;
-                    for (size_t row = 0; row < 3; ++row) m[row][c] = b[row];
-                    x[c] = determinant(m) / det;
-                }
-                return x;
-            };
-            const Vec o = solve({r.origin[0] - place.to_world[0][3], r.origin[1] - place.to_world[1][3], r.origin[2] - place.to_world[2][3]}), d = solve({r.direction[0], r.direction[1], r.direction[2]});
+            if (place.of < 0 || determinant(place.to_world) == 0 || !(place.mask & p.mask & 0xff) || p.geometry_cull == 2) continue;
+            const auto [o, d] = into_object(place.to_world, r);
             for (const NmAccelPrimitive &b : s.of[static_cast<size_t>(place.of)]) {
                 const bool opaque = p.forced_opacity ? p.forced_opacity == 1 : place.options & 12 ? (place.options & 4) != 0 : b.opaque;
                 if (!b.box || (p.opacity_cull == 1 && opaque) || (p.opacity_cull == 2 && !opaque)) continue;
@@ -629,16 +640,21 @@ static void test_boxes_in_instances(std::mt19937 &random) {
     done("bounding boxes in instances: " + std::to_string(all_boxes) + " candidates", before);
 }
 
+static std::vector<IntersectionFunctionTarget> make_functions(bool instanced);
+static Bytes make_table(const std::vector<uint32_t> &numbers);
+
 // The same rays in vertex and fragment functions, one for each vertex; a fragment function gets one ray only
 static void test_stages(std::mt19937 &random) {
     const Scene s = some_scene(random, 20, 6, false);
     const Things world = things(s);
-    for (const bool fragment : {false, true}) for (const bool query : {false, true}) {
+    for (const bool fragment : {false, true}) for (const int way : {0, 1, 2}) { // intersector, intersection_query, intersector with a function
+        const bool query = way == 1, function = way == 2;
         const int before = g_failed;
         Kernel k;
         k.ray_tracing = true;
         (fragment ? k.fragment : k.vertex) = true;
         put(k, s);
+        if (function) k.functions = make_functions(true), k.tables = {kTable}, k.memory[kTable] = make_table({kOdd});
         const Input in = rays(world, 16, 6, random, true);
         const uint32_t count = fragment ? 1 : 16;
         const std::vector<Bytes> out = k.run({}, {}, {F32.of(4), F32.of(4), F32.of(4)}, count, [&](Kernel &k, const Values &v) {
@@ -664,18 +680,18 @@ static void test_stages(std::mt19937 &random) {
                 walk(k, q, [&] { return keep_odd(k, q); });
                 rows = q.committed();
                 q.add_instance(rows, "committed", false);
-            } else rows = intersect(k, l, k.structure(0), 0, true);
+            } else rows = intersect(k, l, k.structure(0), function ? k.table(0) : 0, true);
             for (uint32_t i = 0; i < 3; ++i) rows[i] = k.cast(11, F32.of(4), rows[i]);
             rows.resize(3);
             return rows;
         });
         const std::vector<Answer> a = answers(out);
         uint32_t hits = 0;
-        const std::string how = std::string(fragment ? "fragment" : "vertex") + " function, " + (query ? "intersection_query" : "intersector");
+        const std::string how = std::string(fragment ? "fragment" : "vertex") + " function, " + (query ? "intersection_query" : function ? "intersector with a table" : "intersector");
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t instance;
             std::memcpy(&instance, &out[2][16 * i], 4);
-            judge(how, i, world, in.rays[i], in.params[i], a[i], query ? odd : all, instance, 1e-4);
+            judge(how, i, world, in.rays[i], in.params[i], a[i], query || function ? odd : all, instance, 1e-4);
             hits += a[i].type;
         }
         check(fragment || hits > 3, how + ": enough rays that hit something");
@@ -910,6 +926,480 @@ static void test_handles_in_memory() {
     done("structures from memory and argument buffers", before);
 }
 
+// ---- Intersection functions
+
+static uint64_t address_of(uint32_t buffer) { return (buffer + 1) * NirExec::kVaStep; }
+static Bytes make_table(const std::vector<uint32_t> &numbers) {
+    NmAccelTable t{};
+    t.count = static_cast<uint32_t>(numbers.size());
+    t.buffers[5] = address_of(kLimits), t.buffers[30] = address_of(kCorners);
+    Bytes b(sizeof t + 4 * numbers.size());
+    std::memcpy(b.data(), &t, sizeof t);
+    if (!numbers.empty()) std::memcpy(b.data() + sizeof t, numbers.data(), 4 * numbers.size());
+    return b;
+}
+static uint32_t corners_at(uint32_t instance, uint32_t geometry, uint32_t primitive) { return instance * 512 + geometry * 64 + primitive; }
+
+// Float arithmetic in a function's body
+struct Math {
+    Kernel &k;
+    uint32_t c(float v) const { return k.constant(F32, std::bit_cast<uint32_t>(v)); }
+    uint32_t add(uint32_t a, uint32_t b) const { return k.bin(0, F32, a, b); }
+    uint32_t sub(uint32_t a, uint32_t b) const { return k.bin(1, F32, a, b); }
+    uint32_t mul(uint32_t a, uint32_t b) const { return k.bin(2, F32, a, b); }
+    uint32_t part(uint32_t v, uint32_t n, Type t = F32) const { return k.op(InstKind::ExtractElement, 0, t, {v, k.constant(I32, n)}); }
+    uint32_t dot(const Values &a, const Values &b) const { return add(add(mul(a[0], b[0]), mul(a[1], b[1])), mul(a[2], b[2])); }
+    Values parts(uint32_t v) const { return {part(v, 0), part(v, 1), part(v, 2)}; }
+    uint32_t less(uint32_t a, uint32_t b, bool or_equal = false) const { return k.op(InstKind::Cmp, or_equal ? 5 : 4, I1, {a, b}); }
+    uint32_t both(uint32_t a, uint32_t b) const { return k.bin(10, I1, a, b); }
+    uint32_t choose(uint32_t c, Type t, uint32_t a, uint32_t b) const { return k.op(InstKind::Select, 0, t, {c, a, b}); }
+};
+
+// {accepted, distance} for the ball in the middle of a box, whose corners are number `index` of the buffer
+static Values ball(Kernel &k, const Values &o, const Values &d, uint32_t t_min, uint32_t t_max, uint32_t corners, uint32_t index, uint32_t scale) {
+    const Math m{k};
+    Values middle, half;
+    for (uint32_t c = 0; c < 3; ++c) {
+        const auto corner = [&](uint32_t n) { return k.load(F32, k.gep(F32, corners, k.bin(0, I32, k.bin(2, I32, index, k.constant(I32, 24)), k.constant(I32, 4 * (3 * n + c))), 1), 4); };
+        const uint32_t low = corner(0), high = corner(1);
+        middle.push_back(m.mul(m.add(low, high), m.c(0.5f))), half.push_back(m.mul(m.sub(high, low), m.c(0.5f)));
+    }
+    uint32_t radius = m.choose(m.less(half[0], half[1]), F32, half[0], half[1]);
+    radius = m.mul(m.choose(m.less(radius, half[2]), F32, radius, half[2]), scale);
+    const Values from{m.sub(o[0], middle[0]), m.sub(o[1], middle[1]), m.sub(o[2], middle[2])};
+    const uint32_t a = m.dot(d, d), b = m.dot(from, d), c = m.sub(m.dot(from, from), m.mul(radius, radius)), inside = m.sub(m.mul(b, b), m.mul(a, c));
+    const uint32_t root = k.call("air.sqrt.f32", F32, {m.choose(m.less(inside, m.c(0)), F32, m.c(0), inside)}, {F32});
+    const uint32_t t = k.bin(4, F32, m.sub(m.sub(m.c(0), b), root), a);
+    return {m.both(m.less(m.c(0), inside), m.both(m.less(t_min, t, true), m.less(t, t_max, true))), t};
+}
+
+static std::vector<IntersectionFunctionTarget> make_functions(bool instanced) {
+    using Arg = Kernel::FunctionArg;
+    std::vector<IntersectionFunctionTarget> r;
+    std::vector<std::string> tags{"air.triangle_data"};
+    if (instanced) tags = {"air.instancing", "air.triangle_data", "air.world_space_data"};
+    const auto add = [&](uint32_t number, const char *kind, std::vector<Arg> args, const Kernel::FunctionResults &results, const Kernel::Body &body) {
+        std::vector<std::string> all{kind};
+        all.insert(all.end(), tags.begin(), tags.end());
+        r.push_back({number, Kernel::intersection_function("f" + std::to_string(number), all, args, results, body)});
+    };
+    const Arg payload{"air.payload", I8, 8}, primitive{"air.primitive_id", I32}, geometry{"air.geometry_id", I32};
+    const Arg instance = instanced ? Arg{"air.instance_id", I32} : Arg{"air.instance_intersection_function_table_offset", I32}; // 0 without instances
+    const Kernel::FunctionResults accept{{"air.accept_intersection", I1}}, and_distance{{"air.accept_intersection", I1}, {"air.distance", F32}}, and_search{{"air.continue_search", I1}, {"air.accept_intersection", I1}};
+    // The payload counts how often a function was asked and has the last one that was accepted
+    const auto tell = [](Kernel &k, uint32_t payload, uint32_t primitive, uint32_t geometry, uint32_t accepted) {
+        const uint32_t count = k.gep(I32, payload, k.constant(I32, 0), 5), last = k.gep(I32, payload, k.constant(I32, 4), 5);
+        k.store(count, k.bin(0, I32, k.load(I32, count, 4), k.constant(I32, 1)), 4);
+        const uint32_t name = k.bin(11, I32, k.bin(11, I32, primitive, k.bin(7, I32, geometry, k.constant(I32, 16))), k.constant(I32, 1u << 31));
+        k.store(last, k.op(InstKind::Select, 0, I32, {accepted, name, k.load(I32, last, 4)}), 4);
+    };
+    // Accepts an odd sum of numbers. Two of them are ushort, and nothing but a bool comes back
+    add(kOdd, "air.triangle", {{"air.geometry_id", I16}, {"air.primitive_id", I16}, instance}, accept, [](Kernel &k, const Values &v) {
+        const uint32_t sum = k.bin(0, I32, k.bin(0, I32, k.cast(1, I32, v[0]), k.cast(1, I32, v[1])), v[2]);
+        return Values{k.op(InstKind::Cmp, 33, I1, {k.bin(10, I32, sum, k.constant(I32, 1)), k.constant(I32, 0)})};
+    });
+    // One part of the front of a triangle and the other one of its back
+    add(kSide, "air.triangle", {{"air.barycentric_coord", F32.of(2)}, {"air.front_facing", I1}, payload, primitive, geometry}, accept, [&](Kernel &k, const Values &v) {
+        const Math m{k};
+        const uint32_t yes = k.bin(12, I1, m.less(m.c(0.25f), m.part(v[0], 0)), v[1]);
+        tell(k, v[2], v[3], v[4], yes);
+        return Values{yes};
+    });
+    // Not farther than the buffer says for the primitive
+    add(kLimit, "air.triangle", {{"air.buffer", I8, 5}, {"air.distance", F32}, primitive, geometry, payload}, and_search, [&](Kernel &k, const Values &v) {
+        const uint32_t yes = Math{k}.less(v[1], k.load(F32, k.gep(F32, v[0], k.bin(2, I32, v[2], k.constant(I32, 4)), 1), 4));
+        tell(k, v[4], v[2], v[3], yes);
+        return Values{k.constant(I1, 1), yes};
+    });
+    const auto index = [](Kernel &k, uint32_t instance, uint32_t geometry, uint32_t primitive) {
+        return k.bin(0, I32, k.bin(0, I32, k.bin(2, I32, instance, k.constant(I32, 512)), k.bin(2, I32, geometry, k.constant(I32, 64))), primitive);
+    };
+    std::vector<Arg> of_ball{{"air.origin", F32.of(3)}, {"air.direction", F32.of(3)}, {"air.min_distance", F32}, {"air.max_distance", F32}, primitive, geometry, instance, payload, {"air.buffer", I8, 30}};
+    add(kBall, "air.bounding_box", of_ball, and_distance, [&](Kernel &k, const Values &v) {
+        const Math m{k};
+        const Values r = ball(k, m.parts(v[0]), m.parts(v[1]), v[2], v[3], v[8], index(k, v[6], v[5], v[4]), m.c(1));
+        tell(k, v[7], v[4], v[5], r[0]);
+        return r;
+    });
+    // Smaller by what the function is told about the place in the table and opacity
+    std::vector<Arg> of_small = of_ball;
+    of_small.insert(of_small.end(), {{"air.geometry_intersection_function_table_offset", I32}, {"air.instance_intersection_function_table_offset", I16}, {"air.opaque_primitive", I1}});
+    add(kSmallBall, "air.bounding_box", of_small, and_distance, [&](Kernel &k, const Values &v) {
+        const Math m{k};
+        const uint32_t offsets = k.bin(0, I32, k.bin(2, I32, v[9], k.constant(I32, 3)), k.cast(1, I32, v[10]));
+        const uint32_t scale = m.mul(m.sub(m.c(1), m.mul(k.cast(5, F32, offsets), m.c(0.02f))), m.choose(v[11], F32, m.c(1), m.c(0.75f)));
+        const Values r = ball(k, m.parts(v[0]), m.parts(v[1]), v[2], v[3], v[8], index(k, v[6], v[5], v[4]), scale);
+        tell(k, v[7], v[4], v[5], r[0]);
+        return r;
+    });
+    if (instanced) { // kBall with the ray in the world and the way from there into the object
+        std::vector<Arg> of_world = of_ball;
+        of_world[0].word = "air.world_space_origin", of_world[1].word = "air.world_space_direction";
+        of_world.push_back({"air.world_to_object_transform", {}, 0}), of_world.push_back({"air.user_instance_id", I32});
+        add(kWorldBall, "air.bounding_box", of_world, and_distance, [&](Kernel &k, const Values &v) {
+            const Math m{k};
+            Values columns[4], o, d;
+            for (uint32_t c = 0; c < 4; ++c) columns[c] = m.parts(k.extract_at(v[9], {0, c}, F32.of(3)));
+            const Values from = m.parts(v[0]), along = m.parts(v[1]);
+            for (uint32_t c = 0; c < 3; ++c) {
+                const Values row{columns[0][c], columns[1][c], columns[2][c]};
+                o.push_back(m.add(m.dot(row, from), columns[3][c])), d.push_back(m.dot(row, along));
+            }
+            const Values r = ball(k, o, d, v[2], v[3], v[8], index(k, v[6], v[5], v[4]), m.c(1));
+            const uint32_t right = k.op(InstKind::Cmp, 32, I1, {v[10], k.bin(2, I32, v[6], k.constant(I32, 1000003))}); // As the scene has them
+            tell(k, v[7], v[4], v[5], m.both(r[0], right));
+            return Values{m.both(r[0], right), r[1]};
+        });
+    }
+    // Ends the search with the first one
+    add(kFirst, "air.triangle", {payload, primitive, geometry}, and_search, [&](Kernel &k, const Values &v) { return tell(k, v[0], v[1], v[2], k.constant(I1, 1)), Values{k.constant(I1, 0), k.constant(I1, 1)}; });
+    // Only counts
+    add(kNever, "air.triangle", {payload, primitive, geometry}, and_search, [&](Kernel &k, const Values &v) { return tell(k, v[0], v[1], v[2], k.constant(I1, 0)), Values{k.constant(I1, 0), k.constant(I1, 0)}; });
+    return r;
+}
+
+// What a function decides about a thing that a ray meets, from what the function above is meant to do
+struct Decision { double t = -1; bool accepted = false, unsure = false, has_payload = false; };
+struct Shape { Thing thing; bool box = false; uint32_t function = kNone, geometry_offset = 0, instance_offset = 0; };
+static Decision decide(const Shape &s, const Ray &r, const Params &p, const std::vector<float> &limits) {
+    Decision d;
+    const Thing &x = s.thing;
+    if (!s.box) {
+        const Meets m = meets(x, r, p);
+        if (m.t < 0) return d;
+        d.t = m.t;
+        if (m.opaque) return d.accepted = true, d;
+        d.has_payload = s.function == kSide || s.function == kLimit;
+        if (s.function == kOdd) d.accepted = odd(x);
+        else if (s.function == kSide) {
+            const Vec e1 = x.v[1] - x.v[0], e2 = x.v[2] - x.v[0], n = cross(e1, e2);
+            const Vec at{r.origin[0] + m.t * r.direction[0] - x.v[0][0], r.origin[1] + m.t * r.direction[1] - x.v[0][1], r.origin[2] + m.t * r.direction[2] - x.v[0][2]};
+            const double first = dot(cross(at, e2), n) / dot(n, n);
+            d.accepted = (first > 0.25) != m.front, d.unsure = std::fabs(first - 0.25) < 1e-3;
+        } else if (s.function == kLimit) d.accepted = m.t < limits[x.primitive], d.unsure = std::fabs(m.t - limits[x.primitive]) < 1e-3;
+        else d.accepted = true;
+        return d;
+    }
+    const bool instance_opaque = x.options & 4 ? true : x.options & 8 ? false : x.opaque, opaque = p.forced_opacity ? p.forced_opacity == 1 : instance_opaque;
+    if (!(x.mask & p.mask) || p.geometry_cull == 2 || (p.opacity_cull == 1 && opaque) || (p.opacity_cull == 2 && !opaque)) return d;
+    if (s.function != kBall && s.function != kSmallBall && s.function != kWorldBall) return d;
+    d.has_payload = true;
+    const auto [o, along] = into_object(x.to_world, r);
+    Vec middle;
+    double radius = INFINITY;
+    for (size_t c = 0; c < 3; ++c) middle[c] = (x.v[0][c] + x.v[1][c]) / 2, radius = std::min(radius, (x.v[1][c] - x.v[0][c]) / 2);
+    if (s.function == kSmallBall) radius *= (1 - 0.02 * (3 * s.geometry_offset + s.instance_offset)) * (opaque ? 1 : 0.75);
+    // The place of the ray that is next to the middle, and from there back to the surface
+    const Vec to = middle - o;
+    const double length2 = dot(along, along), next = dot(to, along) / length2;
+    const Vec off{o[0] + next * along[0] - middle[0], o[1] + next * along[1] - middle[1], o[2] + next * along[2] - middle[2]};
+    const double left = radius * radius - dot(off, off);
+    d.unsure = std::fabs(left) < 0.01 * radius * radius;
+    if (left < 0) return d;
+    d.t = next - std::sqrt(left / length2);
+    d.unsure |= std::fabs(d.t - r.t_min) < 1e-3 || std::fabs(d.t - r.t_max) < 1e-3;
+    d.accepted = d.t >= r.t_min && d.t <= r.t_max;
+    return d;
+}
+
+static void judge_functions(const std::string &how, const std::vector<Shape> &world, const Input &in, const std::vector<Bytes> &out, const std::vector<float> &limits, bool lost_payload = false) {
+    const std::vector<Answer> a = answers(out);
+    uint32_t hits[3] = {}, skipped = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const std::string ray = how + ": ray " + std::to_string(i);
+        uint32_t more[4]; // instance, its user's number, payload
+        std::memcpy(more, &out[2][16 * i], 16);
+        double nearest = -1;
+        const Shape *named = nullptr;
+        bool unsure = false;
+        for (const Shape &s : world) {
+            const Decision d = decide(s, in.rays[i], in.params[i], limits);
+            unsure |= d.unsure;
+            if (s.box == (a[i].type == 2) && s.thing.primitive == a[i].primitive && s.thing.geometry == a[i].geometry && s.thing.instance == more[0]) named = &s;
+            if (d.accepted && (nearest < 0 || d.t < nearest)) nearest = d.t;
+        }
+        if (unsure) { ++skipped; continue; }
+        if (!check(a[i].type <= 2 && (a[i].type != 0) == (nearest >= 0), ray + ": type " + std::to_string(a[i].type) + ", nearest " + std::to_string(nearest))) continue;
+        ++hits[a[i].type];
+        if (a[i].type == 0) { check(more[3] == 0, ray + ": nothing was accepted"); continue; }
+        if (!check(named != nullptr, ray + ": names something")) continue;
+        const Decision d = decide(*named, in.rays[i], in.params[i], limits);
+        check(d.accepted, ray + ": what it names counts");
+        const double error = 2e-3 * (1 + d.t);
+        check(std::fabs(d.t - a[i].distance) < error && (in.params[i].accept_any || std::fabs(nearest - a[i].distance) < error),
+              ray + ": distance " + std::to_string(a[i].distance) + " of something at " + std::to_string(d.t) + ", nearest " + std::to_string(nearest));
+        if (d.has_payload && !lost_payload) check(more[2] > 0 && more[3] == (named->thing.primitive | named->thing.geometry << 16 | 1u << 31), ray + ": the payload is that of the last one accepted");
+    }
+    check(hits[1] * 20 > a.size() && hits[2] * 20 > a.size(), how + ": enough rays that hit something: " + std::to_string(hits[1]) + " triangles, " + std::to_string(hits[2]) + " boxes");
+    check(skipped * 4 < a.size(), how + ": few rays are undecided: " + std::to_string(skipped));
+}
+
+static uint32_t new_payload(Kernel &k) {
+    const uint32_t p = k.local(I32.of(2));
+    k.store(p, k.constant(I32.of(2), 0), 8);
+    return p;
+}
+static Values with_payload(Kernel &k, Values rows, uint32_t payload, bool instanced) {
+    const Math m{k};
+    const uint32_t p = k.load(I32.of(2), payload, 8);
+    uint32_t row = k.constant(I32.of(4), 0);
+    for (uint32_t c = 0; c < 4; ++c) if (c > 1 || instanced) row = k.op(InstKind::InsertElement, 0, I32.of(4), {row, c > 1 ? m.part(p, c - 2, I32) : m.part(rows[2], c, I32), k.constant(I32, c)});
+    return {rows[0], rows[1], row};
+}
+static std::vector<Shape> shapes(const Things &triangles, const Scene &s, bool instanced, const std::vector<uint32_t> &table, std::vector<float> &corners) {
+    std::vector<Shape> r;
+    const auto function_at = [&](uint32_t place) { return place < table.size() ? table[place] : +kNone; };
+    for (const Thing &t : triangles) r.push_back({t, false, function_at(t.offset), 0, 0});
+    corners.assign(6 * corners_at(static_cast<uint32_t>(s.places.size()) + 1, 0, 0), 0);
+    for (uint32_t i = 0; i < s.places.size(); ++i) {
+        const Place &p = s.places[i];
+        if (p.of < 0 || determinant(p.to_world) == 0) continue;
+        for (const NmAccelPrimitive &b : s.of[static_cast<size_t>(p.of)]) {
+            if (!b.box) continue;
+            Shape x{{{corner(b, 0), corner(b, 1), {}}, b.primitive, b.geometry, b.opaque, i, p.user, p.options, instanced ? p.mask & 0xff : ~0u, p.to_world, false, b.table_offset + p.offset}, true, 0, b.table_offset, p.offset};
+            x.function = function_at(x.thing.offset);
+            r.push_back(x);
+            for (uint32_t c = 0; c < 6; ++c) corners[6 * corners_at(i, b.geometry, b.primitive) + c] = b.v[c / 3][c % 3];
+        }
+    }
+    return r;
+}
+
+static void test_functions(std::mt19937 &random) {
+    std::uniform_real_distribution<float> u(0, 1);
+    std::vector<float> limits(64);
+    for (float &l : limits) l = 0.3f + 1.2f * u(random);
+    for (const bool instanced : {false, true}) {
+        // Everything can be at every place: also a function for the other kind of primitive, none, and a place behind the end
+        const std::vector<uint32_t> table{kOdd, kBall, kSide, kSmallBall, kNone, kLimit, instanced ? kWorldBall : kBall};
+        Scene s = instanced ? some_scene(random, 24, 5, false) : Scene{};
+        if (!instanced) {
+            s.of = {soup(120, random, 5, 2)};
+            for (const NmAccelPrimitive &b : boxes(120, random, 5, 3)) s.of[0].push_back(b);
+            s.places = {{{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}}, 0, ~0u, 0, 0}};
+        }
+        for (size_t n = 0; n < s.of.size(); ++n) for (NmAccelPrimitive &x : s.of[n]) x.table_offset = static_cast<uint32_t>((x.geometry * 5 + n) % (instanced ? 5 : 8));
+        for (uint32_t i = 0; instanced && i < s.places.size(); ++i) s.places[i].offset = i * 7 % 4, s.places[i].user = i * 1000003;
+        std::vector<float> corners;
+        const Things triangles = instanced ? things(s) : things(s.of[0]);
+        const std::vector<Shape> world = shapes(triangles, s, instanced, table, corners);
+        Things goals = triangles; // Half of the rays go to the middle of a box
+        for (const Shape &b : world) if (b.box) {
+            Thing t = b.thing;
+            Vec middle;
+            for (size_t c = 0; c < 3; ++c) middle[c] = (t.v[0][c] + t.v[1][c]) / 2;
+            t.v[0] = t.v[1] = t.v[2] = apply(t.to_world, middle, 1);
+            goals.push_back(t);
+        }
+        for (const bool defaults : {true, false}) for (const bool from_memory : {false, true}) {
+            const int before = g_failed;
+            const std::string how = std::string("intersection functions") + (instanced ? ", instances" : "") + (defaults ? "" : ", all parameters") + (from_memory ? ", table from an argument buffer" : "");
+            Kernel k;
+            if (instanced) put(k, s);
+            else k.structures = {kStructure}, k.memory[kStructure] = build(s.of[0]);
+            k.functions = make_functions(instanced);
+            k.tables = {kTable};
+            k.memory[kTable] = make_table(table), k.memory[kLimits] = to_bytes(limits), k.memory[kCorners] = to_bytes(corners);
+            if (from_memory) k.memory[kTable + 3] = to_bytes(std::vector<uint64_t>{0, address_of(kTable)}); // Argument 27 then is the memory that has the handle
+            if (from_memory) k.tables = {kTable + 3};
+            const Input in = rays(goals, defaults ? 256 : 640, instanced ? 10 : 8, random, defaults);
+            const std::vector<Bytes> out = run(k, in, {I32.of(4), I32.of(4), I32.of(4)}, [&](Kernel &k, const Values &v) {
+                const uint32_t payload = new_payload(k);
+                const uint32_t handle = !from_memory ? k.table(0) : k.load_pointer(k.pointer(I8, 1), k.gep(I64, k.table(0), k.constant(I32, 8), 1));
+                return with_payload(k, intersect(k, take_apart(k, v), k.structure(0), handle, instanced, {payload, 8}, defaults), payload, instanced);
+            });
+            judge_functions(how, world, in, out, limits);
+            check(k.leaves_again == 0, how + ": nothing is tested twice for a ray, but " + std::to_string(k.leaves_again));
+            done(how, before);
+        }
+    }
+}
+
+// How often functions are called, and tables that are not there
+static void test_single_functions(std::mt19937 &random) {
+    const int before = g_failed;
+    Triangles t = soup(200, random, 5, 3);
+    for (NmAccelPrimitive &x : t) x.opaque = false, x.table_offset = 1;
+    const Things world = things(t);
+    const Input in = rays(world, 256, 8, random, true);
+    const auto ask = [&](uint32_t function, uint32_t count, const std::function<void(Kernel &)> &change = {}, uint32_t payload_bytes = 8) {
+        Kernel k;
+        k.structures = {kStructure}, k.tables = {kTable};
+        k.memory[kStructure] = build(t);
+        std::vector<uint32_t> table(count, kNone);
+        if (count > 1) table[1] = function;
+        k.memory[kTable] = make_table(table);
+        k.functions = make_functions(false);
+        if (change) change(k);
+        return run(k, in, {I32.of(4), I32.of(4), I32.of(4)}, [=](Kernel &k, const Values &v) {
+            const uint32_t payload = new_payload(k);
+            return with_payload(k, intersect(k, take_apart(k, v), k.structure(0), k.table(0), false, {payload, payload_bytes}), payload, false);
+        });
+    };
+    const std::vector<Bytes> never = ask(kNever, 2), first = ask(kFirst, 2);
+    uint32_t several = 0;
+    for (size_t i = 0; i < in.rays.size(); ++i) {
+        uint32_t met = 0;
+        bool named = false;
+        const Answer a = answers(first)[i];
+        for (const Thing &x : world) {
+            const Meets m = meets(x, in.rays[i], in.params[i]);
+            if (m.t < 0) continue;
+            ++met;
+            named |= x.primitive == a.primitive && x.geometry == a.geometry && std::fabs(m.t - a.distance) < 1e-3 * (1 + m.t);
+        }
+        uint32_t payload[4], payload_of_first[4];
+        std::memcpy(payload, &never[2][16 * i], 16), std::memcpy(payload_of_first, &first[2][16 * i], 16);
+        check(answers(never)[i].type == 0 && payload[2] == met, "a function that never accepts is called for each of the " + std::to_string(met) + " triangles, not " + std::to_string(payload[2]) + ", ray " + std::to_string(i));
+        check(met ? a.type == 1 && named && payload_of_first[2] == 1 : a.type == 0 && payload_of_first[2] == 0, "a function that ends the search is called once, ray " + std::to_string(i));
+        several += met > 1;
+    }
+    check(several > 20, "enough rays that meet several triangles");
+    // No table, one without places, one without functions, functions that do not fit: every triangle counts
+    const auto all_count = [&](const std::string &how, const std::vector<Bytes> &out) {
+        const std::vector<Answer> a = answers(out);
+        for (size_t i = 0; i < a.size(); ++i) judge(how, i, world, in.rays[i], in.params[i], a[i], all);
+    };
+    all_count("nothing bound as table", ask(kNever, 2, [](Kernel &k) {
+        std::vector<uint64_t> addresses(32);
+        for (uint32_t i = 0; i < 31; ++i) addresses[i] = i == kTable ? 0 : address_of(i);
+        k.memory[31] = to_bytes(addresses);
+    }));
+    all_count("a table without places", ask(kNever, 0));
+    all_count("a table of one place", ask(kNever, 1));
+    all_count("no function at this place", ask(kNone, 2));
+    all_count("a function for boxes", ask(kBall, 2));
+    all_count("a pipeline without functions", ask(kNever, 2, [](Kernel &k) { k.functions.clear(); }));
+    all_count("a function that wants a larger payload than there is", ask(kNever, 2, {}, 4));
+    all_count("functions for instances", ask(kNever, 2, [](Kernel &k) { k.functions = make_functions(true); }));
+    done("functions one by one, and without them", before);
+}
+
+// Which structure and which table a ray uses, or none, is known when the shader runs. A wrong one gives another answer.
+static void test_chosen_when_it_runs() {
+    const int before = g_failed;
+    Triangles walls = two_walls();
+    walls[1].geometry = 5; // The sum of the numbers is even for the near wall, 5 + 3, and odd for the far one, 6 + 5
+    const Triangles far{{{{-1, -1, 3}, {0, 2, 3}, {1, -1, 3}}, 9, 2, false}};
+    static constexpr uint32_t kSecondStructure = 26, kSecondTable = 25;
+    enum Way { kMemory, kUsedMemory, kSelect, kPhi }; // kUsedMemory: the place held the address of another one before, that of a buffer
+    for (const Way way : {kMemory, kUsedMemory, kSelect, kPhi}) {
+        Kernel k;
+        k.structures = {kStructure, kSecondStructure}, k.tables = {kTable, kSecondTable};
+        k.memory[kStructure] = build(walls), k.memory[kSecondStructure] = build(far, kSecondStructure);
+        k.memory[kTable] = make_table({kNever}), k.memory[kSecondTable] = make_table({kOdd});
+        k.functions = make_functions(false);
+        const std::vector<Answer> a = answers(run(k, ahead(9), {I32.of(4), I32.of(4)}, [way](Kernel &k, const Values &v) {
+            const uint32_t type = k.pointer(I8, 1);
+            const bool in_memory = way <= kUsedMemory;
+            uint32_t now = 0; // The block
+            Values places; // In the first block, as LLVM has them
+            for (uint32_t i = 0; in_memory && i < 2; ++i) places.push_back(k.local_pointers(type, 1));
+            const auto is = [&](uint32_t number, uint32_t n) { return k.op(InstKind::Cmp, 32, I1, {number, k.constant(I32, n)}); };
+            const auto one_of = [&](uint32_t n, uint32_t number, uint32_t none, uint32_t first, uint32_t second) {
+                if (way == kSelect) return k.choose(is(number, 0), none, k.choose(is(number, 1), first, second, type), type);
+                const uint32_t place = in_memory ? places[n] : 0;
+                if (way == kUsedMemory) k.store(place, k.buffer(4 + n), 8);
+                if (in_memory) k.store(place, none, 8);
+                const uint32_t some = k.block(), one = k.block(), two = k.block(), end = k.block(), start = now;
+                k.branch(is(number, 0), end, some);
+                k.at(some), k.branch(is(number, 1), one, two);
+                for (const auto &[block, what] : {std::pair{one, first}, std::pair{two, second}}) {
+                    k.at(block);
+                    if (in_memory) k.store(place, what, 8);
+                    k.branch(end);
+                }
+                k.at(now = end);
+                return in_memory ? k.load_pointer(type, place) : k.phi(type, {{none, start}, {first, one}, {second, two}});
+            };
+            const uint32_t three = k.constant(I32, 3), none = k.null(type), no_table = k.call_ids("air.get_null_intersection_function_table", type, {}, {});
+            const uint32_t structure = one_of(0, k.bin(5, I32, k.thread(), three), none, k.structure(0), k.structure(1));
+            const uint32_t table = one_of(1, k.bin(3, I32, k.thread(), three), no_table, k.table(0), k.table(1));
+            return intersect(k, take_apart(k, v), structure, table, false, {new_payload(k), 8});
+        }, {build(walls, 4), make_table({kNever})}));
+        // By table: none, never, an odd sum. By structure: none, the walls at 1 and 2, the one at 3. 0: nothing is hit.
+        static constexpr float distance[3][3] = {{0, 1, 3}, {0, 0, 0}, {0, 2, 3}};
+        static constexpr uint32_t primitive[3][3] = {{0, 5, 9}, {0, 0, 0}, {0, 6, 9}};
+        for (uint32_t i = 0; i < 9; ++i) {
+            const float d = distance[i / 3][i % 3];
+            check(a[i].type == (d != 0) && a[i].distance == d && a[i].primitive == primitive[i / 3][i % 3],
+                  "way " + std::to_string(way) + ", table " + std::to_string(i / 3) + ", structure " + std::to_string(i % 3) + ": primitive " + std::to_string(a[i].primitive) + " at " + std::to_string(a[i].distance));
+        }
+    }
+    done("structures and tables that are chosen when the shader runs", before);
+}
+
+// Functions of the shader that look into a table and change it
+static void test_table_functions() {
+    const int before = g_failed;
+    Kernel k;
+    k.structures = {kStructure}, k.tables = {kTable};
+    k.memory[kStructure] = build(two_walls());
+    k.memory[kTable] = make_table({1, 2, 3});
+    k.memory[kLimits] = to_bytes(std::vector<uint32_t>{11, 12, 13, 14});
+    k.memory[kCorners] = to_bytes(std::vector<uint32_t>{21, 22, 23, 24});
+    const std::vector<Bytes> out = run(k, ahead(), {I32.of(4)}, [](Kernel &k, const Values &) {
+        const uint32_t p = k.pointer(I8, 1), i = k.type(I32), t = k.table(0);
+        const uint32_t size = k.call_ids("air.get_size_intersection_function_table", i, {t}, {p});
+        const auto buffer = [&](uint32_t n) { return k.call_ids("air.get_buffer_intersection_function_table.p1i8", p, {t, k.constant(I32, n)}, {p, i}); };
+        const uint32_t before = k.load(I32, k.gep(I32, buffer(5), k.constant(I32, 4), 1), 4);
+        k.call_ids("air.set_buffer_intersection_function_table.p1i8", k.void_type(), {t, buffer(30), k.constant(I32, 5)}, {p, p, i});
+        const uint32_t after = k.load(I32, k.gep(I32, buffer(5), k.constant(I32, 4), 1), 4);
+        const uint32_t null = k.call_ids("air.is_null_intersection_function_table", k.type(I1), {t}, {p});
+        return Values{k.op(InstKind::InsertElement, 0, I32.of(4), {k.op(InstKind::InsertElement, 0, I32.of(4), {pair(k, size, before), after, k.constant(I32, 2)}), k.cast(1, I32, null), k.constant(I32, 3)})};
+    });
+    const std::vector<uint32_t> got = from_bytes<uint32_t>(out[0]);
+    check(got[0] == 3 && got[1] == 12 && got[2] == 22 && got[3] == 0, "size and buffers of a table: " + std::to_string(got[0]) + ", " + std::to_string(got[1]) + ", " + std::to_string(got[2]));
+    NmAccelTable t;
+    std::memcpy(&t, k.memory_after[kTable].data(), sizeof t);
+    check(t.count == 3 && t.buffers[5] == address_of(kCorners) && t.buffers[4] == 0 && t.buffers[6] == 0, "what the shader wrote into the table");
+    done("functions that look into a table", before);
+}
+
+// What an intersection_query says about itself, and about what there cannot be here
+static void test_other_functions() {
+    const int before = g_failed;
+    Kernel k;
+    k.structures = {kStructure};
+    k.memory[kStructure] = build(two_walls());
+    Input in = ahead(2);
+    in.params[1].winding = 1, in.params[1].triangle_cull = 2, in.params[1].geometry_cull = 1, in.params[1].opacity_cull = 2, in.params[1].forced_opacity = 1, in.params[1].accept_any = 1;
+    const std::vector<Bytes> out = run(k, in, {I32.of(4), I32.of(4), I32.of(4), I32.of(4)}, [](Kernel &k, const Values &v) {
+        Query q(k);
+        q.reset(take_apart(k, v), k.structure(0));
+        const uint32_t p = q.type(), word = k.pointer(I32, 0), flag = k.pointer(I8, 0);
+        Values args{q.handle}, types{p}, values;
+        for (uint32_t i = 0; i < 11; ++i) args.push_back(k.local(i < 9 ? I32 : I8)), types.push_back(i < 9 ? word : flag);
+        k.call_ids(q.name("get_intersection_params"), k.void_type(), args, types);
+        for (uint32_t i = 0; i < 9; ++i) values.push_back(k.load(I32, args[i + 1], 4));
+        for (uint32_t i = 9; i < 11; ++i) values.push_back(k.cast(1, I32, k.load(I8, args[i + 1], 1)));
+        q.tell("commit_curve_intersection");
+        const uint32_t nothing = k.cast(9, I64, k.call_ids(q.name("get_committed_primitive_data"), k.pointer(I8, 1), {q.handle}, {p}));
+        values.push_back(k.cast(0, I32, nothing));
+        const uint32_t none = k.bin(0, F32, q.get("get_candidate_curve_distance", F32), k.bin(0, F32, q.get("get_candidate_curve_parameter", F32), q.get("get_committed_curve_parameter", F32)));
+        values.push_back(k.cast(11, I32, none));
+        const uint32_t id = k.call_ids("air.get_resource_id_primitive_acceleration_structure", k.type(I64), {k.structure(0)}, {k.pointer(I8, 1)});
+        values.push_back(k.cast(0, I32, id)), values.push_back(k.cast(0, I32, k.bin(8, I64, id, k.constant(I64, 32)))), values.push_back(q.get("get_committed_intersection_type", I32));
+        Values rows;
+        for (uint32_t r = 0; r < 4; ++r) {
+            rows.push_back(k.constant(I32.of(4), 0));
+            for (uint32_t c = 0; c < 4; ++c) rows[r] = k.op(InstKind::InsertElement, 0, I32.of(4), {rows[r], values[4 * r + c], k.constant(I32, c)});
+        }
+        return rows;
+    });
+    const uint64_t id = address_of(kStructure);
+    for (size_t i = 0; i < 2; ++i) {
+        const Params &p = in.params[i];
+        const std::vector<uint32_t> want{p.winding, p.triangle_cull, p.geometry_cull, p.opacity_cull, p.forced_opacity, 3, ~0u, ~0u, 0, 0, p.accept_any, 0, 0, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), 0};
+        for (size_t n = 0; n < 16; ++n) {
+            uint32_t got;
+            std::memcpy(&got, &out[n / 4][16 * i + 4 * (n % 4)], 4);
+            check(got == want[n], "parameters and handles, value " + std::to_string(n) + ": " + std::to_string(got) + ", not " + std::to_string(want[n]));
+        }
+    }
+    done("parameters of a query, handles, curves and data that there are none of", before);
+}
+
 static void test_refusals() {
     const int before = g_failed;
     const auto refused = [](Kernel &k, const Kernel::Body &body, const std::string &why, bool on = true) {
@@ -930,7 +1420,7 @@ static void test_refusals() {
     Kernel k;
     refused(k, plain, "refused", false);
     refused(k, [](Kernel &k, const Values &v) { return intersect(k, take_apart(k, v), k.null(k.pointer(I8, 1))); }, "refused", false);
-    refused(k, [](Kernel &k, const Values &v) { return intersect(k, take_apart(k, v), k.structure(0), k.structure(0)); }, "tables of intersection functions");
+    refused(k, [&](Kernel &k, const Values &) { return Query(k, ".triangle_data.user_data"), nothing(k); }, "only instancing with one level");
     refused(k, [&](Kernel &k, const Values &) { return Query(k, ".instancing.triangle_data.max_levels"), nothing(k); }, "only instancing with one level");
     refused(k, [&](Kernel &k, const Values &) { return Query(k, ".primitive_motion"), nothing(k); }, "only instancing with one level");
     refused(k, [&](Kernel &k, const Values &) {
@@ -940,7 +1430,7 @@ static void test_refusals() {
         return nothing(k);
     }, "an object of another type");
     refused(k, [&](Kernel &k, const Values &) { return k.call_ids("air.get_data_pointer_instance_acceleration_structure", k.pointer(I8, 1), {k.structure(0)}, {k.pointer(I8, 1)}), nothing(k); }, "not supported");
-    refused(k, [&](Kernel &k, const Values &) { return Query(k).get("get_committed_primitive_data", I32), nothing(k); }, "not supported");
+    refused(k, [&](Kernel &k, const Values &) { return Query(k).get("get_committed_curve_direction", I32), nothing(k); }, "not supported");
     refused(k, [&](Kernel &k, const Values &) {
         Query q(k);
         k.call_ids(q.name("reset"), k.void_type(), {q.handle, k.structure(0)}, {q.type(), k.pointer(I8, 1)});
@@ -982,6 +1472,11 @@ int main() {
         test_handle_in_memory();
         test_several(random);
         test_refusals();
+        test_other_functions();
+        test_table_functions();
+        test_chosen_when_it_runs();
+        test_single_functions(random);
+        test_functions(random);
         test_scene("one triangle", soup(1, random, 1, 3), 6, random);
         test_scene("9 triangles", soup(9, random, 3, 3), 8, random);
         test_scene("400 triangles", soup(400, random, 6, 1.5f), 12, random);

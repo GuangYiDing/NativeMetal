@@ -363,6 +363,7 @@ bool put_json_linked(std::string &out, const NmAirLinkedFunction *fns, uint32_t 
 
 // "" when the request has something the description has no word for.
 std::string describe_request(const NmAirCompileRequest &req) {
+    for (uint32_t i = 0; req.linked_functions && i < req.linked_function_count; ++i) if (req.linked_functions[i].intersection_function != 0u) return {};
     if (req.missing_linked_function_count > 0u || req.visible_function_table_count > 0u ||
         (req.linked_function_count > 0u && !req.linked_functions) ||
         (req.stitched_function_count > 0u && !req.stitched_functions) || req.stage_in) {
@@ -842,6 +843,14 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
             hash_linked_func(lf, lc.hash, lc.entry);
             lc.fcs = lf.func_constants;
             lc.fc_count = lf.func_constant_count;
+            if (lf.intersection_function != 0u) { // Two of them may have the same name. The numbers are in the program
+                put_lstr(buf, "intersection-function");
+                put_u32(buf, lf.intersection_function);
+                put_lstr(buf, lc.entry);
+                put_bytes(buf, lc.hash, 32);
+                if (!append_canon_fcs(buf, lc.fcs, lc.fc_count)) return NM_AIR_ERR_INVALID_ARGUMENT;
+                continue;
+            }
             std::string sym = strip_vis_suffix(
                 (lf.symbol_name && lf.symbol_name[0]) ? std::string(lf.symbol_name) : lc.entry);
             lf_map[sym] = std::move(lc);

@@ -199,6 +199,7 @@ enum class AirStage : uint8_t {
     Fragment,
     Compute,
     Visible,
+    Intersection,
 };
 
 enum class AirArgKind : uint8_t {
@@ -252,6 +253,8 @@ enum class AirArgKind : uint8_t {
     BarycentricCoord,
     Imageblock,
     AccelerationStructure,
+    IntersectionFunctionTable,
+    OfIntersection,  // What an intersection function is told; stage_io_tag has the word for it, as "air.origin"
 };
 
 enum class AirInterpMode : uint8_t {
@@ -330,6 +333,7 @@ enum class AirOutputKind : uint8_t {
     Layer,
     ViewportIndex,
     ClipDistance,
+    OfIntersection,  // stage_io_tag has the word for it, as "air.accept_intersection"
 };
 
 struct AirOutputMeta {
@@ -371,6 +375,7 @@ struct AirEntryPointMeta {
     uint32_t max_total_threads_per_threadgroup = 0;
     bool early_fragment_tests = false; // [[early_fragment_tests]]
     AirPatchMeta patch;
+    std::vector<std::string> intersection_tags; // [[intersection(...)]], as "air.triangle", "air.instancing"
 };
 
 struct AirModule {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Rays through an acceleration structure (native_metal/accel_layout.h): intersection_query and, without a table of intersection
-// functions, intersector of the Metal Shading Language. The hardware tests one node at a time with the ray_intersection
+// Rays through an acceleration structure (native_metal/accel_layout.h): intersection_query and intersector of the Metal Shading
+// Language, the latter without the calls of intersection functions (air_ray_call.inc). The hardware tests one node at a time with the ray_intersection
 // instruction; the loop around it, the stack and the way into an instance are code of the shader.
 //
 // The loop is that of Mesa's turnip, src/freedreno/vulkan/tu_nir_lower_ray_query.cc:
@@ -27,6 +27,7 @@
 
 #ifdef NM_AIR_HAS_MESA
 
+#include <array>
 #include <cstddef>
 #include <vector>
 
@@ -43,13 +44,14 @@ public:
         nir_def *geometry_cull = nullptr;  // 1 triangles, 2 bounding boxes
         nir_def *opacity_cull = nullptr;   // 1 opaque, 2 non-opaque
         nir_def *forced_opacity = nullptr; // 1 opaque, 2 non-opaque
+        nir_def *others[4] = {};           // Geometry type and three for curves. They change nothing here, param() hands them out again
         nir_def *accept_any = nullptr;     // bool
         nir_def *mask = nullptr;           // for instances
         bool no_boxes = false;
     };
 
-    // of_instances: for an instance_acceleration_structure, whose instances are primitive ones
-    uint32_t allocate(bool of_instances) {
+    // of_instances: for an instance_acceleration_structure, whose instances are primitive ones. with_table: table_offset() is asked for
+    uint32_t allocate(bool of_instances, bool with_table = false) {
         Query q{};
         q.of_instances = of_instances;
         const auto var = [&](const glsl_type *t, const char *name) { return nir_local_variable_create(b_->impl, t, name); };
@@ -73,6 +75,8 @@ public:
             h->coord = var(glsl_vec_type(2), "rq_hit_coord");
             if (of_instances) h->instance = var(word, "rq_hit_instance");
         }
+        if (with_table) q.geometry_table_offset = var(word, "rq_table_offset");
+        for (nir_variable *&p : q.params) p = var(word, "rq_param");
         if (of_instances) {
             q.structure = var(glsl_uint64_t_type(), "rq_structure");
             q.top_nodes = var(glsl_uint64_t_type(), "rq_top_nodes");
@@ -94,6 +98,8 @@ public:
 
     void reset(uint32_t n, nir_def *origin, nir_def *direction, nir_def *t_min, nir_def *t_max, nir_def *structure, const Params &p) {
         const Query &q = queries_[n];
+        nir_def *const given[] = {p.winding, p.triangle_cull, p.geometry_cull, p.opacity_cull, p.forced_opacity, p.others[0], p.others[1], p.others[2], p.others[3]};
+        for (size_t i = 0; i < q.params.size(); ++i) set(q.params[i], given[i] ? given[i] : nir_imm_int(b_, 0));
         // The instruction takes the flags of SPIR-V's rays in bits 4 to 15, a mask for instances in 16 to 23, the flags of the
         // instance in 24 to 31, and in 0 to 3 which primitives of a compressed leaf are left.
         nir_def *flags = nir_imm_int(b_, q.of_instances ? 0xf : 0x00ff000f);
@@ -212,6 +218,7 @@ public:
         nir_def *t = get(hit(n, committed).type);
         return nir_bcsel(b_, nir_test_mask(b_, t, kNothing), nir_imm_int(b_, 0), nir_bcsel(b_, nir_test_mask(b_, t, kBox), nir_imm_int(b_, 2), nir_imm_int(b_, 1)));
     }
+    nir_def *is_opaque(uint32_t n) { return nir_inot(b_, nir_test_mask(b_, get(hit(n, false).type), kNonOpaque)); }
     nir_def *is_non_opaque_box(uint32_t n) { return nir_ieq_imm(b_, nir_iand_imm(b_, get(hit(n, false).type), kNothing | kBox | kNonOpaque), kBox | kNonOpaque); }
     nir_def *front_facing(uint32_t n, bool committed) { return nir_ieq_imm(b_, nir_iand_imm(b_, get(hit(n, committed).type), kNothing | kBack), 0); }
     nir_def *distance(uint32_t n, bool committed) { return get(hit(n, committed).t); }
@@ -262,6 +269,33 @@ public:
         nir_pop_if(b_, nullptr);
         return nir_if_phi(b_, handle, null);
     }
+    // Which place of a table of intersection functions a candidate has: what its geometry says and what its instance does
+    nir_def *geometry_table_offset(uint32_t n) { return get(queries_[n].geometry_table_offset); }
+    nir_def *instance_table_offset(uint32_t n) {
+        const Query &q = queries_[n];
+        return load_global(nir_iadd_imm(b_, record(q, get(q.candidate.instance)), offsetof(NmAccelInstance, table_offset)), 1, 32);
+    }
+    // Number i of what Params begins with, as it came
+    static constexpr uint32_t kParams = 9;
+    nir_def *param(uint32_t n, uint32_t i) { return get(queries_[n].params[i]); }
+    // A table of intersection functions, NmAccelTable. The program may write to it, so these loads stay where they are.
+    nir_def *table_count(nir_def *table) { // 0 without a table
+        nir_def *zero = nir_imm_int(b_, 0);
+        nir_push_if(b_, nir_ine_imm(b_, table, 0));
+        nir_def *count = load_global(nir_iadd_imm(b_, table, offsetof(NmAccelTable, count)), 1, 32, 0, false);
+        nir_pop_if(b_, nullptr);
+        return nir_if_phi(b_, count, zero);
+    }
+    nir_def *table_function(nir_def *table, nir_def *place) { // Its number, 0 where there is none
+        nir_def *zero = nir_imm_int(b_, 0);
+        nir_push_if(b_, nir_ult(b_, place, table_count(table)));
+        nir_def *number = load_global(nir_iadd(b_, nir_iadd_imm(b_, table, sizeof(NmAccelTable)), nir_u2u64(b_, nir_ishl_imm(b_, place, 2))), 1, 32, 0, false);
+        nir_pop_if(b_, nullptr);
+        return nir_if_phi(b_, number, zero);
+    }
+    nir_def *table_buffer_place(nir_def *table, nir_def *buffer) { return nir_iadd(b_, nir_iadd_imm(b_, table, offsetof(NmAccelTable, buffers)), nir_u2u64(b_, nir_ishl_imm(b_, buffer, 3))); }
+    nir_def *table_buffer(nir_def *table, nir_def *buffer) { return load_global(table_buffer_place(table, buffer), 1, 64, 0, false); }
+    nir_def *accepts_any(uint32_t n) { return accepts_any(queries_[n]); }
     nir_def *t_min(uint32_t n) { return get(queries_[n].t_min); }
 
 private:
@@ -280,6 +314,8 @@ private:
         nir_variable *depth;     // Entries of the stack, which holds the last kStack of them
         nir_variable *lost;      // Entries below this one were overwritten
         Hit candidate, committed;
+        std::array<nir_variable *, kParams> params;
+        nir_variable *geometry_table_offset; // Of the candidate; null without a table
 
         // With instances. The nodes, the origin and the direction above are those of the instance that the ray is in.
         bool of_instances;
@@ -298,10 +334,10 @@ private:
     nir_def *none() { return nir_imm_int(b_, static_cast<int>(NM_ACCEL_NO_NODE)); }
     const Hit &hit(uint32_t n, bool committed) const { return committed ? queries_[n].committed : queries_[n].candidate; }
     nir_def *accepts_any(const Query &q) { return nir_test_mask(b_, get(q.flags), 1u << kTerminateBit); }
-    nir_def *load_global(nir_def *address, uint32_t components, uint32_t bits, uint32_t align = 0) {
+    nir_def *load_global(nir_def *address, uint32_t components, uint32_t bits, uint32_t align = 0, bool constant = true) {
         struct _nir_load_global_indices i{};
         i.align_mul = align ? align : bits / 8;
-        i.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+        if (constant) i.access = static_cast<gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
         return _nir_build_load_global(b_, components, bits, address, i);
     }
     nir_def *is_hit(uint32_t n, bool committed) { return nir_inot(b_, nir_test_mask(b_, get(hit(n, committed).type), kNothing)); }
@@ -408,7 +444,10 @@ private:
             set(q.candidate.type, nir_iand_imm(b_, word, kBox | kNonOpaque | kBack));
             set(q.candidate.primitive, nir_channel(b_, r, 1));
             nir_def *offset = nir_ior_imm(b_, nir_imul_imm(b_, nir_u2u64(b_, node), NM_ACCEL_NODE_BYTES), offsetof(NmAccelLeaf, geometry));
-            set(q.candidate.geometry, load_global(nir_iadd(b_, nodes, offset), 1, 32));
+            static_assert(offsetof(NmAccelLeaf, table_offset) == offsetof(NmAccelLeaf, geometry) + 4);
+            nir_def *geometry = load_global(nir_iadd(b_, nodes, offset), q.geometry_table_offset ? 2 : 1, 32, 8);
+            set(q.candidate.geometry, nir_channel(b_, geometry, 0));
+            if (q.geometry_table_offset) set(q.geometry_table_offset, nir_channel(b_, geometry, 1));
             nir_push_if(b_, nir_test_mask(b_, word, kBox));
             nir_jump(b_, nir_jump_break);
             nir_pop_if(b_, nullptr);
