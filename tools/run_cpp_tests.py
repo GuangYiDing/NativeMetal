@@ -90,6 +90,28 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
         subprocess.run([str(Path(td) / "c11_cabi_check")], check=True)
 
 
+def run_accel_tests(repo_root: Path) -> None:
+    """The builder of acceleration structures, a part of the Objective-C++ front end that is plain C++."""
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "nm_accel_test"
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{repo_root / 'schema/include'}",
+            str(repo_root / "objc/NativeAdrenoMetalV2/tests/nm_accel_test.cpp"),
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(bin_path)], check=True)
+
+
 def run_pm4_a740_tests(repo_root: Path) -> None:
     pm4_dir = repo_root / "cpp/pm4-a740"
     with tempfile.TemporaryDirectory() as td:
@@ -714,6 +736,7 @@ def main() -> int:
     run_pm4_a740_tests(repo_root)
     run_a8xx_tests(repo_root)
     run_compiler_shim_tests(repo_root)
+    run_accel_tests(repo_root)
     return 0
 
 
