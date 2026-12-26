@@ -456,9 +456,11 @@ static id<MTLBuffer> boxes_of(const std::vector<Sphere> &spheres) {
     return buffer(boxes);
 }
 
+static id<MTLHeap> gHeap;  // Not nil: the structures come from there
 static void structure_for(Built &b) {
     const MTLAccelerationStructureSizes sizes = [gDevice accelerationStructureSizesWithDescriptor:b.descriptor];
-    b.structure = sizes.accelerationStructureSize ? [gDevice newAccelerationStructureWithSize:sizes.accelerationStructureSize] : nil;
+    b.structure = !sizes.accelerationStructureSize ? nil : gHeap ? [gHeap newAccelerationStructureWithSize:sizes.accelerationStructureSize]
+                                                                 : [gDevice newAccelerationStructureWithSize:sizes.accelerationStructureSize];
     if (!b.structure) stop("acceleration structure", nil);
 }
 static void encode_build(id<MTLCommandBuffer> cb, Built &b) {
@@ -1190,6 +1192,109 @@ static void test_calls() {
     result(!refused && compiled, [NSString stringWithFormat:@"calls of the header for queries: %d compiled, %d refused, %d not in this Metal", compiled, refused, unknown].UTF8String);
 }
 
+// ---- Structures in a heap and in a residency set, and a function that writes to a buffer
+
+static void test_heap(std::mt19937 &random) {
+    const World w{{soup(2, 60, 3, 1.2f, random, 30), soup(1, 80, 3, 1, random)}, places(20, 2, 10, random)};
+    MTLAccelerationStructureDescriptor *one = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    const MTLSizeAndAlign some = [gDevice heapAccelerationStructureSizeAndAlignWithSize:100000];
+    const MTLSizeAndAlign by = [gDevice heapAccelerationStructureSizeAndAlignWithDescriptor:one];
+    result(some.size >= 100000 && some.align && !(some.align & (some.align - 1)) && by.size >= [gDevice accelerationStructureSizesWithDescriptor:one].accelerationStructureSize, "sizes for a heap");
+    MTLHeapDescriptor *d = [[MTLHeapDescriptor alloc] init];
+    d.size = 1 << 20;
+    d.storageMode = MTLStorageModePrivate;
+    d.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    gHeap = [gDevice newHeapWithDescriptor:d];
+    if (!gHeap) return result(false, "a heap");
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    const std::vector<Built> parts = build_parts(cb, w);
+    const Built scene = build_instances(cb, w, parts);
+    finish(cb, "build in a heap");
+    bool inside = true;
+    for (const Built &p : parts) inside &= p.structure.heap == gHeap && p.structure.heapOffset + p.structure.size <= gHeap.size;
+    result(inside && scene.structure.heap == gHeap && scene.structure.heapOffset != parts[0].structure.heapOffset, "the structures are in the heap");
+    result(![gHeap newAccelerationStructureWithSize:gHeap.size], "no structure in a heap without room");
+    gHeap = nil;
+    both("structures in a heap", w, scene, parts, rays_for(w, 2048, random), kFew);
+
+    NSError *e = nil;
+    id<MTLResidencySet> set = [gDevice newResidencySetWithDescriptor:[[MTLResidencySetDescriptor alloc] init] error:&e];
+    if (!set) return result(false, "a residency set");
+    const id<MTLAllocation> all[] = {scene.structure, parts[0].structure, parts[1].structure, parts[0].data[0]};
+    [set addAllocations:all count:4];
+    [set commit];
+    bool in = set.allocationCount == 4;
+    for (id<MTLAllocation> a : all) in &= [set containsAllocation:a];
+    [set removeAllocations:all count:2];
+    [set commit];
+    result(in && set.allocationCount == 2 && ![set containsAllocation:all[0]] && ![set containsAllocation:all[1]] && [set containsAllocation:all[2]] && [set containsAllocation:all[3]],
+           "structures go into a residency set and out of it");
+}
+
+static NSString *const kWriting = @R"(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+struct Load { uint ray; };
+[[intersection(triangle, triangle_data)]] bool mark(uint primitive [[primitive_id]], ray_data Load &load [[payload]], device uint *seen [[buffer(2)]]) {
+    seen[load.ray] += 100 + primitive;
+    return true;
+}
+kernel void send(device const float *places [[buffer(0)]], primitive_acceleration_structure scene [[buffer(1)]], intersection_function_table<triangle_data> table [[buffer(2)]],
+                 device uint *hits [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    intersector<triangle_data> with;
+    Load load = {i};
+    hits[i] = with.intersect(ray(float3(places[i], 0, 0), float3(0, 0, 1)), scene, table, load).type == intersection_type::triangle;
+}
+kernel void add(device const uint *seen [[buffer(0)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = seen[i] + 1; }
+)";
+// Each of three dispatches of one encoder needs what the one before it has written
+static void test_writing() {
+    NSError *e = nil;
+    id<MTLLibrary> library = [gDevice newLibraryWithSource:kWriting options:nil error:&e];
+    id<MTLFunction> mark = [library newFunctionWithName:@"mark"];
+    MTLComputePipelineDescriptor *d = [[MTLComputePipelineDescriptor alloc] init];
+    d.computeFunction = [library newFunctionWithName:@"send"];
+    d.linkedFunctions = [[MTLLinkedFunctions alloc] init];
+    if (mark) d.linkedFunctions.functions = @[mark];
+    save(library, @"writing");
+    id<MTLComputePipelineState> send = library ? [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e] : nil;
+    id<MTLComputePipelineState> add = send ? [gDevice newComputePipelineStateWithFunction:[library newFunctionWithName:@"add"] error:&e] : nil;
+    if (!add) return result(false, [NSString stringWithFormat:@"a function that writes to a buffer: %@", e].UTF8String);
+    const uint32_t count = 4096;
+    std::vector<float> places(count);
+    for (uint32_t i = 0; i < count; ++i) places[i] = (i + 0.5f) * 4 / count - 2;
+    id<MTLBuffer> to = buffer(places), seen = buffer(std::vector<uint32_t>(count, 7)), hits = buffer(std::vector<uint32_t>(count, 7)), out = buffer(std::vector<uint32_t>(count, 7));
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    const Built scene = build_part(cb, {{{{{{-1, -1, 1}, {0, 2, 1}, {1, -1, 1}}}}, {}, false}});  // At y = 0 it reaches from -2/3 to 2/3
+    MTLIntersectionFunctionTableDescriptor *t = [MTLIntersectionFunctionTableDescriptor intersectionFunctionTableDescriptor];
+    t.functionCount = 1;
+    id<MTLIntersectionFunctionTable> table = [send newIntersectionFunctionTableWithDescriptor:t];
+    [table setFunction:[send functionHandleWithFunction:mark] atIndex:0];
+    [table setBuffer:seen offset:0 atIndex:2];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:send];
+    [enc setBuffer:to offset:0 atIndex:0];
+    [enc setAccelerationStructure:scene.structure atBufferIndex:1];
+    [enc setIntersectionFunctionTable:table atBufferIndex:2];
+    [enc setBuffer:hits offset:0 atIndex:3];
+    [enc useResource:seen usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    for (int i = 0; i < 2; ++i) [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc setComputePipelineState:add];
+    [enc setBuffer:seen offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    finish(cb, "a function that writes to a buffer");
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const bool hit = std::fabs(places[i]) < 2.0f / 3;
+        wrong += ((const uint32_t *)hits.contents)[i] != hit || ((const uint32_t *)seen.contents)[i] != (hit ? 207u : 7u) || ((const uint32_t *)out.contents)[i] != (hit ? 208u : 8u);
+    }
+    result(!wrong, [NSString stringWithFormat:@"a function that writes to a buffer, twice, and a kernel that reads it: %u of %u rays wrong", wrong, count].UTF8String);
+}
+
 // ---- Rays per second
 
 static double seconds(id<MTLCommandBuffer> cb, CFAbsoluteTime from, bool *gpu) {
@@ -1318,6 +1423,8 @@ int main() {
         test_together(random);
         test_calls();
         test_functions(random);
+        test_heap(random);
+        test_writing();
 
         // Other ways to the same structure
         const Rays rays = rays_for(w, 4096, random);
