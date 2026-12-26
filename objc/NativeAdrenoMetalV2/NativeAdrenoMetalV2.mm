@@ -181,6 +181,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
 #include "nm_accel.h"
 #include "nm_barrier_limit.h"
+#include "nm_border_color.h"
 #include "nm_format_places.h"
 #include "nm_gpu_times.h"
 #include "nm_icb.h"
@@ -4709,7 +4710,7 @@ struct NMV2AirInFlightCompile {
     NmV2DeviceInfo _devInfo;
     uint64_t _registryID;
     // NM_A840_BORDER: gen8 border-colour table (device-lifetime BO owned by the
-    // Rust device; guarded by _tier2HeapLock). Slots are handed out monotonically and never
+    // Rust device; guarded by _tier2HeapLock). Slots are handed out once per colour and never
     // freed (256 cap), so LOD clones sharing a slot stay valid.
     NmV2ResourceInfo _borderTableInfo;
     BOOL _borderTableReady;
@@ -4719,7 +4720,7 @@ struct NMV2AirInFlightCompile {
     NmV2ResourceInfo _timesInfo;
     uint32_t _timesTaken;
     NmGpuClock _gpuClock;
-    uint32_t _borderNextSlot;
+    std::vector<NmBorderColor> _borderColors;
     dispatch_queue_t _completionQueue;
     // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
@@ -4909,7 +4910,7 @@ struct NMV2AirInFlightCompile {
 - (void)_freeTier2TexSlots:(uint32_t)slot count:(uint32_t)count;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
-- (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot;
+- (BOOL)_borderSlotOfColor:(const NmBorderColor &)color outSlot:(uint32_t *)outSlot;
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
@@ -12155,8 +12156,8 @@ nmv2_ios_root_unlocked:
 // NM_A840_BORDER: hand out one custom border-colour slot (index >= 0 maps to
 // TPL1 table entry 6 + slot). The table BO is device-lifetime (owned by the Rust device; the
 // emitter points TPL1_GFX/CS_BORDER_COLOR_BASE at it on gen8). Slots are never freed.
-- (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot {
-    if (!rgba || !outSlot || !_dev) return NO;
+- (BOOL)_borderSlotOfColor:(const NmBorderColor &)color outSlot:(uint32_t *)outSlot {
+    if (!outSlot || !_dev) return NO;
     BOOL ok = NO;
     NMV2_LOCK_RAW(_tier2HeapLock) {
         if (!_borderTableReady) {
@@ -12183,16 +12184,20 @@ nmv2_ios_root_unlocked:
                                             info.token_flags);
             _borderTableInfo = info;
             _borderTableReady = YES;
-            _borderNextSlot = 0u;
         }
-        if (_borderNextSlot >= 256u) return NO;
-        const uint32_t slot = _borderNextSlot++;
-        uint32_t entry[32];
-        if (nm_a8xx_pack_border_color_entry(rgba, entry) != NM_EMIT_OK) return NO;
-        memcpy((uint8_t *)_borderTableInfo.cpu_ptr + (size_t)(6u + slot) * 128u, entry, 128u);
-        nm_v2_resource_mark_cpu_written(_dev, _borderTableInfo.token_id, _borderTableInfo.token_generation,
-                                        _borderTableInfo.token_kind, _borderTableInfo.token_flags);
-        *outSlot = slot;
+        bool fresh = false;
+        const int slot = nm_border_place(_borderColors, color, &fresh);
+        if (slot < 0) return NO;
+        if (fresh) {
+            float rgba[4];
+            uint32_t entry[32];
+            color.rgba(rgba);
+            if (nm_a8xx_pack_border_color_entry(rgba, entry) != NM_EMIT_OK) return NO;
+            memcpy((uint8_t *)_borderTableInfo.cpu_ptr + (size_t)(6 + slot) * 128u, entry, 128u);
+            nm_v2_resource_mark_cpu_written(_dev, _borderTableInfo.token_id, _borderTableInfo.token_generation,
+                                            _borderTableInfo.token_kind, _borderTableInfo.token_flags);
+        }
+        *outSlot = (uint32_t)slot;
         ok = YES;
     }
     return ok;
@@ -53645,21 +53650,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         sp.unnormalized_coords = descriptor.normalizedCoordinates ? 0u : 1u;
         sp.border_color = nm_v2_map_sampler_border(descriptor.borderColor);
-        // NM_A840_BORDER: a custom RGBA border colour (read dynamically, so this
-        // compiles against any SDK) takes a TPL1 table slot on gen8; the gen8 packer writes
-        // BCOLOR = slot + 6 with the fast path off. Any failure keeps the builtin fast colour.
-        if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(self)) &&
-            [descriptor respondsToSelector:@selector(customBorderColor)]) {
-            const MTLClearColor cc =
-                ((MTLClearColor (*)(id, SEL))objc_msgSend)(descriptor, @selector(customBorderColor));
-            const float rgba[4] = {(float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha};
-            if (NMV2DeviceState *st = nm_v2_state(self)) {
-                uint32_t slot = 0u;
-                if ([st _borderAllocSlotWithRGBA:rgba outSlot:&slot]) {
-                    sp.border_custom = 1u;
-                    sp.border_index = slot;
-                    for (int i = 0; i < 4; ++i) sp.border_rgba[i] = rgba[i];
-                }
+        // NM_A840_BORDER: a custom RGBA border colour (OpenGL's; nm_border_color.h) takes a
+        // TPL1 table slot on gen8; the gen8 packer writes BCOLOR = slot + 6 with the fast path
+        // off. Any failure keeps the builtin fast colour.
+        if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(self)) && nm_border_is_custom((uint64_t)descriptor.borderColor)) {
+            static const SEL parts[4] = {
+                sel_registerName("customBorderColorValue_0"), sel_registerName("customBorderColorValue_1"),
+                sel_registerName("customBorderColorValue_2"), sel_registerName("customBorderColorValue_3")};
+            NmBorderColor color{};
+            for (int i = 0; i < 4; ++i) {
+                if ([descriptor respondsToSelector:parts[i]]) color.bits[i] = ((uint32_t (*)(id, SEL))objc_msgSend)(descriptor, parts[i]);
+            }
+            NMV2DeviceState *st = nm_v2_state(self);
+            uint32_t slot = 0u;
+            if ([st _borderSlotOfColor:color outSlot:&slot]) {
+                sp.border_custom = 1u;
+                sp.border_index = slot;
+                color.rgba(sp.border_rgba);
             }
         }
         sp.lod_min_clamp = descriptor.lodMinClamp;
