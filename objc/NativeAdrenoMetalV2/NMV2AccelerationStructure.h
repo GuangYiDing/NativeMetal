@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
-// Ray tracing, as far as there is any: primitive acceleration structures of triangles, for intersector and intersection_query in
-// kernels. Part of NativeAdrenoMetalV2.mm, included behind the encoder classes; the other half is NMV2AccelerationStructure.inc.
+// Ray tracing, as far as there is any: acceleration structures of triangles and bounding boxes and one level of instances of them,
+// for intersection_query and for intersector without a table of intersection functions, in kernels, vertex and fragment functions.
+// Part of NativeAdrenoMetalV2.mm, included behind the encoder classes; the other half is NMV2AccelerationStructure.inc.
 //
 // Off, unless a process has NATIVE_METAL_RAYTRACING=1 in its environment and the GPU is a gen8. Then supportsRaytracing says YES,
-// although instances, refitting, compaction, tables of intersection functions, bounding boxes, motion, curves, argument buffers and
-// render stages are missing: that is a switch for testing. Each of the missing things fails with a message.
+// although tables of intersection functions, motion, curves, more levels of instances, data of primitives and structures in heaps
+// are missing: that is a switch for testing. Each of the missing things fails with a message.
 //
 // A structure is a shared buffer (native_metal/accel_layout.h) that the CPU fills (nm_accel.h) when the GPU has finished everything
-// before the build: a program may well compute its vertices on the GPU. Each build costs one round trip between CPU and GPU.
+// before the build: a program may well compute its vertices on the GPU. Each build, refit and copy costs one round trip between CPU
+// and GPU.
 
 static bool nm_v2_rt_on(void) {
     static const bool wanted = []() -> bool {
@@ -20,7 +22,7 @@ static bool nm_v2_rt_on(void) {
 @interface NMV2AccelerationStructure : NMV2Object <MTLAccelerationStructure> {
 @public
     __weak id<MTLDevice> _device;
-    NMV2Buffer *_store;
+    NMV2Buffer *_store;  // of instances: keeps the stores of their structures alive (nm_v2_rt_keep)
     NSUInteger _size;  // what the program asked for
 }
 @end

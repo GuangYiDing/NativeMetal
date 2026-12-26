@@ -22304,7 +22304,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                _res.token_kind, _res.token_flags);
     }
 }
-// No ray tracing (supportsRaytracing == NO): heaps hand out no acceleration structures.
+// Heaps hand out no acceleration structures.
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
     (void)size;
     return nil;
@@ -24003,7 +24003,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                       NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK));
         if (nm_v2_texture_levels_on()) req.flags |= NM_AIR_FLAG_TEXTURE_LEVELS;
         if (fn->_functionType == MTLFunctionTypeKernel && nm_v2_icb_on()) req.flags |= NM_AIR_FLAG_INDIRECT_COMMANDS;
-        if (fn->_functionType == MTLFunctionTypeKernel && nm_v2_rt_on()) req.flags |= NM_AIR_FLAG_RAY_TRACING;
+        if (nm_v2_rt_on()) req.flags |= NM_AIR_FLAG_RAY_TRACING;
         const NMV2ArgbufLowering argbufLowering = nm_v2_argbuf_lowering(chipId, fn->_device);
         // The same function once more, with further flags.
         const auto compileAgainWith = [&](uint32_t moreFlags) {
@@ -26336,6 +26336,10 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     }
 }
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atIndex:(NSUInteger)index {
+    if (accelerationStructure && nm_v2_rt_on()) {
+        [self _writeHandle:accelerationStructure.gpuResourceID._impl expectedKind:kNMV2ArgBufVft atIndex:index];
+        return;
+    }
     if (accelerationStructure) {
         nm_v2_oslog_err("argument encoder: setAccelerationStructure non-nil atIndex=%lu unsupported (null handle written)",
                         (unsigned long)index);
@@ -26882,7 +26886,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     return [_metallibData writeToURL:url options:NSDataWritingAtomic error:error];
 }
-// No ray tracing (supportsRaytracing == NO): no intersection functions.
+// No intersection functions.
 - (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
                                                    error:(NSError **)error {
     (void)descriptor;
@@ -45238,7 +45242,7 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
     return nm_v2_rt_create((id<MTLDevice>)self, nm_v2_rt_sizes(descriptor).accelerationStructureSize);
 }
-- (BOOL)supportsRaytracingFromRender { return NO; }
+- (BOOL)supportsRaytracingFromRender { return nm_v2_rt_on(); }
 - (BOOL)supportsFunctionPointers { return NO; }
 - (BOOL)supportsFunctionPointersFromRender { return NO; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }

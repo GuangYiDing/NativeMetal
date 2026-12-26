@@ -62,9 +62,10 @@ public:
     std::string error;
     uint64_t rays_tested = 0; // How often a ray met a node (ray_model.hpp)
     uint64_t leaves_again = 0; // How often a thread tested a triangle or box that it had tested before
-    std::map<uint32_t, std::vector<uint32_t>> outputs; // Of a vertex shader, 4 words for each vertex, by VARYING_SLOT. The vertices are the lanes
+    std::map<uint32_t, std::vector<uint32_t>> outputs; // Of a vertex or fragment shader, 4 words for each lane, by VARYING_SLOT or FRAG_RESULT
 
     static constexpr uint32_t kSetStep = 1u << 20; // Between the slots of two descriptor sets
+    uint32_t set_of_buffers = 0; // The one that has the descriptors of `buffers`
     static constexpr uint64_t kVaStep = 1ull << 40; // Address of buffers[n]: (n + 1) * kVaStep
 
     bool run(const nir_shader *s) {
@@ -105,7 +106,7 @@ private:
     std::vector<uint8_t> shared_;
     std::set<const Texture *> written_;
     std::vector<const nir_block *> came_from_;
-    std::set<std::array<uint64_t, 3>> leaves_seen_; // Workgroup, lane, address
+    std::set<std::array<uint64_t, 5>> leaves_seen_; // Workgroup, lane, address, two words of the ray
     struct Loop { Mask brk, cont; };
     std::vector<Loop> loops_;
 
@@ -466,7 +467,7 @@ private:
                 for (uint32_t l = 0; l < lanes_; ++l) if (m[l]) constant_buffers.insert(usrc(in->src[0], l));
                 [[fallthrough]];
             case nir_intrinsic_load_ssbo:
-                load(in, m, [&](uint32_t l, uint32_t o, uint32_t n) { return buffer_at(usrc(in->src[0], l), offset(1, l) + o, n); });
+                load(in, m, [&](uint32_t l, uint32_t o, uint32_t n) { return buffer_at(usrc(in->src[0], l) - uint64_t(set_of_buffers) * kSetStep, offset(1, l) + o, n); });
                 return;
             case nir_intrinsic_store_ssbo:
                 store(in, m, [&](uint32_t l, uint32_t o, uint32_t n) { return buffer_at(usrc(in->src[1], l), offset(2, l) + o, n); });
@@ -507,7 +508,8 @@ private:
                     float ray[8];
                     for (uint32_t c = 0; c < 8; ++c) ray[c] = src(in->src[2], l, c).f32;
                     if (base % 64 || RayNode{words}.extra_primitives()) { fail("node of rays"); return; }
-                    if (RayNode{words}.leaf()) leaves_again += !leaves_seen_.insert({group_[0], l, base + usrc(in->src[1], l) * 64}).second;
+                    // The same leaf once more is right only in another instance, where the ray is another one
+                    if (RayNode{words}.leaf()) leaves_again += !leaves_seen_.insert({group_[0], l, base + usrc(in->src[1], l) * 64, std::bit_cast<uint32_t>(ray[0]), std::bit_cast<uint32_t>(ray[5])}).second;
                     r[l] = ray_intersection({words}, ray, static_cast<uint32_t>(usrc(in->src[3], l)));
                 }
                 per_component(in, m, [&](uint32_t l, uint32_t c) { return r[l][c]; });

@@ -2258,7 +2258,7 @@ private:
     std::unordered_set<uint32_t> written_ssbo_slots_;
     bool has_global_store_ = false;
     std::unique_ptr<RayQueries> rays_;    // air_ray_call.inc
-    uint32_t intersector_ = UINT32_MAX;   // The one of rays_ that all calls of intersector share
+    uint32_t intersector_[2] = {UINT32_MAX, UINT32_MAX}; // The one of rays_ that all calls of intersector share, and the one of those with instances
     void note_device_write(const PointerRef &p) { written_ssbo_slots_.insert(p.desc_slot); }
     void note_global_write() { has_global_store_ = true; }
 
@@ -3995,7 +3995,7 @@ private:
                 break;
             }
             case AirArgKind::AccelerationStructure: { // Only its address counts
-                if (!opts_.ray_tracing || arg.of_instances || entry_.stage != AirStage::Compute || !opts_.bindless || arg.location_index >= 31u)
+                if (!opts_.ray_tracing || !opts_.bindless || arg.location_index >= 31u)
                     return fail_unsupported_arg(arg);
                 av.is_ptr = true;
                 av.ptr.kind = PtrKind::GlobalAddr;

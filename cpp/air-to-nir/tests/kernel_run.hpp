@@ -99,13 +99,15 @@ public:
     bool input_is_argbuf = false;     // Input 0 is a `device` argument buffer
     uint32_t global_buffers = 0;      // LoweringOptions::global_addr_buffer_mask
     std::vector<uint32_t> structures; // Arguments primitive_acceleration_structure [[buffer(n)]], whose bytes are in memory
+    std::set<uint32_t> of_instances;  // and those of them that are instance_acceleration_structure
     bool ray_tracing = false;         // LoweringOptions::ray_tracing
     uint64_t rays_tested = 0, leaves_again = 0; // NirExec's, of the last run
     struct TextureArg { Texture texture; uint32_t access = 1; bool shader_write = true; }; // access: 0 sample, 1 read, 2 write, 3 read_write; shader_write: MTLTextureUsageShaderWrite
     std::vector<TextureArg> textures; // [[texture(n)]]; run() writes to them
     bool texture_levels = true;       // LoweringOptions::texture_level_slots
     bool textures_in_heap = false;    // The textures are not arguments: they are in the heap, one right after the other, and heap_id(n) is their resource id
-    bool vertex = false;              // A vertex function: its argument is the number of the vertex, out[0] the position and the rest user(locn0), ...
+    bool vertex = false;              // A vertex function: its argument is the number of the vertex, then the structures; out[0] the position and the rest user(locn0), ...
+    bool fragment = false;            // A fragment function: its arguments are the structures, out its colors. Not together with `vertex`
     bool invariant = false;           // [[position, invariant]]
     uint32_t chip = default_chip();
     LoweringResult compiled;          // Of the last run
@@ -322,6 +324,7 @@ public:
     }
     uint32_t structure(uint32_t n) const { return params_[params_.size() - (textures_in_heap ? 0 : textures.size()) - structures.size() + n]; }
     uint32_t texture(uint32_t n) const { return params_[params_.size() - textures.size() + n]; }
+    uint32_t thread() const { return thread_; } // Its number, in a kernel
     uint32_t buffer(uint32_t n) const { return params_[n]; } // Pointer to element 0 of input n, then of output n - inputs
 
     // Runs the body for count threads. Throws std::runtime_error when the front end refuses it.
@@ -350,7 +353,7 @@ public:
             for (uint32_t c = 0; c < 3; ++c) exec.num_workgroups[c] = (grid[c] + grid_group[c] - 1) / grid_group[c];
             threads = grid[0] * grid[1] * grid[2];
         }
-        if (vertex) {
+        if (vertex || fragment) {
             exec.workgroup_size = {count, 1, 1};
             exec.num_workgroups = {1, 1, 1};
         }
@@ -368,6 +371,8 @@ public:
         opts.stage_in = stage_in_from;
         opts.global_addr_buffer_mask = global_buffers;
         opts.ray_tracing = ray_tracing;
+        opts.fs_desc_set_1 = fragment; // As the driver
+        exec.set_of_buffers = fragment;
         opts.capture_disasm = std::getenv("NM_AIR_TEST_ASM") != nullptr;
         opts.inspect_nir = [&](const nir_shader *n) {
             nir.reset(nir_shader_clone(nullptr, n));
@@ -398,8 +403,9 @@ public:
         leaves_again = exec.leaves_again;
         if (!finished) throw std::runtime_error("not run: " + exec.error + "\n" + text(nir.get()));
         std::vector<Bytes> r;
-        if (vertex) {
-            for (size_t i = 0; i < out.size(); ++i) r.push_back(to_bytes(exec.outputs[i ? static_cast<uint32_t>(VARYING_SLOT_VAR0 + i - 1) : uint32_t(VARYING_SLOT_POS)]));
+        if (vertex || fragment) {
+            const auto place = [&](uint32_t i) { return static_cast<uint32_t>(fragment ? FRAG_RESULT_DATA0 + i : i ? VARYING_SLOT_VAR0 + i - 1 : +VARYING_SLOT_POS); };
+            for (uint32_t i = 0; i < out.size(); ++i) r.push_back(to_bytes(exec.outputs[place(i)]));
             return r;
         }
         for (size_t i = 0; i < out.size(); ++i) {
@@ -426,7 +432,7 @@ private:
     std::map<uint32_t, uint32_t> nulls_;
     Values params_;
     AirEntryPointMeta entry_;
-    uint32_t fidx_ = 0, block_ = 0, void_ = 0;
+    uint32_t fidx_ = 0, block_ = 0, void_ = 0, thread_ = 0;
 
     static size_t whole_words(size_t bytes) { return (bytes + 15) & ~size_t(15); } // Bytes are read as parts of a word
 
@@ -443,26 +449,39 @@ private:
         mb_->emit(fidx_, block_, std::move(i), false);
     }
 
-    void build_vertex(const std::vector<Type> &out, const Body &body) {
+    void add_structures(uint32_t n) {
+        for (uint32_t number : structures) {
+            entry_.inputs.push_back(make_buf_arg(n++, number, 1, 0, 0));
+            entry_.inputs.back().kind = AirArgKind::AccelerationStructure;
+            entry_.inputs.back().of_instances = of_instances.count(number) != 0;
+            entry_.inputs.back().access = 1;
+        }
+    }
+
+    void build_stage(const std::vector<Type> &out, const Body &body) {
         Values fields;
         for (const Type &t : out) fields.push_back(type(t));
         const uint32_t result = mb_->t_struct(fields);
-        fidx_ = mb_->add_func("k", mb_->t_fn(result, {type(I32)}), false);
+        Values params;
+        if (vertex) params.push_back(type(I32));
+        params.resize(params.size() + structures.size(), pointer(I8, 1));
+        fidx_ = mb_->add_func("k", mb_->t_fn(result, params), false);
         mb_->mod.fast_math_enabled = fast_math;
         const uint32_t undef = mb_->add_const_undef(result);
         mb_->begin_func_body(fidx_, 1);
         block_ = 0;
         params_ = mb_->mod.functions[fidx_].arg_value_ids;
-        const Values r = body(*this, params_);
+        const Values r = body(*this, vertex ? Values{params_[0]} : Values{});
         AirInst ret{};
         ret.kind = InstKind::Ret;
         ret.type_id = result;
         ret.operands = {undef};
         entry_ = AirEntryPointMeta{};
-        entry_.stage = AirStage::Vertex;
+        entry_.stage = vertex ? AirStage::Vertex : AirStage::Fragment;
         entry_.func_val_id = mb_->mod.functions[fidx_].value_id;
         entry_.func_name = "k";
-        entry_.inputs = {make_sys_arg(0, AirArgKind::VertexId)};
+        if (vertex) entry_.inputs = {make_sys_arg(0, AirArgKind::VertexId)};
+        add_structures(vertex);
         for (uint32_t i = 0; i < out.size(); ++i) {
             AirInst put{};
             put.kind = InstKind::InsertValue;
@@ -472,9 +491,10 @@ private:
             ret.operands = {emit(put)};
             AirOutputMeta o;
             o.struct_elem_index = i;
-            o.kind = i ? AirOutputKind::VertexOutput : AirOutputKind::Position;
+            o.kind = fragment ? AirOutputKind::RenderTarget : i ? AirOutputKind::VertexOutput : AirOutputKind::Position;
             o.invariant = !i && invariant;
-            if (i) o.stage_io_tag = "user(locn" + std::to_string(i - 1) + ")";
+            if (fragment) o.rt_index = i;
+            else if (i) o.stage_io_tag = "user(locn" + std::to_string(i - 1) + ")";
             o.type_name = "float4";
             entry_.outputs.push_back(o);
         }
@@ -484,7 +504,7 @@ private:
     }
 
     void build(const std::vector<Type> &in, const std::vector<Type> &out, const Body &body) {
-        if (vertex) return build_vertex(out, body);
+        if (vertex || fragment) return build_stage(out, body);
         Values params;
         const uint32_t space0 = input_is_constant ? 2 : 1;
         for (size_t i = 0; i < in.size(); ++i) params.push_back(pointer(in[i], i ? 1 : space0));
@@ -504,6 +524,7 @@ private:
             const auto axis = [&](uint32_t c) { return op(InstKind::ExtractElement, 0, I32, {tid, constant(I32, c)}); };
             tid = bin(0, I32, axis(0), bin(2, I32, constant(I32, grid[0]), bin(0, I32, axis(1), bin(2, I32, constant(I32, grid[1]), axis(2)))));
         }
+        thread_ = tid;
         auto at = [&](uint32_t ptr, Type t, uint32_t space = 1) {
             AirInst g{};
             g.kind = InstKind::Gep;
@@ -541,11 +562,8 @@ private:
             entry_.inputs.back().has_location_index = a.kind == AirArgKind::VertexInput;
             entry_.inputs.back().type_name = a.type_name;
         }
-        for (uint32_t number : structures) {
-            entry_.inputs.push_back(make_buf_arg(n++, number, 1, 0, 0));
-            entry_.inputs.back().kind = AirArgKind::AccelerationStructure;
-            entry_.inputs.back().access = 1;
-        }
+        add_structures(n);
+        n += static_cast<uint32_t>(structures.size());
         for (uint32_t i = 0; i < textures.size() && !textures_in_heap; ++i) {
             AirArgMeta a = make_sys_arg(n++, AirArgKind::Texture);
             a.location_index = i;

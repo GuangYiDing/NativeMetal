@@ -3,7 +3,8 @@
 // makes the nodes or uses the answer: https://gitlab.freedesktop.org/freedreno/freedreno/-/wikis/a7xx-ray-tracing for the nodes
 // and the words, the Vulkan specification (chapter Ray Traversal) for the flags and for which side of a triangle is its front.
 // Distances are computed with doubles, which the hardware does not do. Bits that the description leaves open are ones here, so
-// that nothing can rely on them.
+// that nothing can rely on them. An instance is left out whenever its flags say that nothing in it can count, which the
+// description only calls likely: so wrong flags are noticed.
 #pragma once
 
 #include <algorithm>
@@ -60,7 +61,8 @@ inline double enters_box(const Vec &low, const Vec &high, const Vec &origin, con
     return from <= to * (1 + 1e-14) ? from : -1;
 }
 
-// ray: origin, t_min, direction, t_max. flags: bits 0 to 3 primitives to test, 4 to 15 SPIR-V ray flags, 24 to 31 instance flags.
+// ray: origin, t_min, direction, t_max. flags: bits 0 to 3 primitives to test, 4 to 15 SPIR-V ray flags, 16 to 23 the mask for
+// instances, 24 to 31 instance flags.
 inline std::array<uint32_t, 5> ray_intersection(const RayNode &n, const float ray[8], uint32_t flags) {
     enum { kOpaque = 1, kNoOpaque = 2, kCullBack = 16, kCullFront = 32, kCullOpaque = 64, kCullNoOpaque = 128, kSkipTriangles = 256, kSkipBoxes = 512 };
     enum { kNoFaceCulling = 1, kFlipFacing = 2, kForceOpaque = 4, kForceNoOpaque = 8 };
@@ -85,6 +87,15 @@ inline std::array<uint32_t, 5> ray_intersection(const RayNode &n, const float ra
     }
 
     const uint32_t ray_flags = flags >> 4 & 0xfff, instance_flags = flags >> 24;
+    if (n.instances()) {
+        const uint32_t of = n.word[7]; // Bits 2 and 3: all in it is opaque, not opaque; 6: these are boxes; 8 to 15: the mask
+        bool all_opaque = of & 4, all_non_opaque = of & 8;
+        if (ray_flags & (kOpaque | kNoOpaque)) all_opaque = ray_flags & kOpaque, all_non_opaque = !all_opaque;
+        const bool out = !(flags & 1) || !(of >> 8 & flags >> 16 & 0xff) || (all_opaque && ray_flags & kCullOpaque) || (all_non_opaque && ray_flags & kCullNoOpaque) ||
+                         ray_flags & (of & 64 ? kSkipBoxes : kSkipTriangles);
+        if (!out && enters_box(n.vertex(0), n.vertex(1), origin, direction, t_min, t_max) >= 0) r[0] |= 1u << 4;
+        return r;
+    }
     bool opaque = !n.non_opaque();
     if (instance_flags & kForceOpaque) opaque = true;
     if (instance_flags & kForceNoOpaque) opaque = false;
@@ -122,6 +133,14 @@ inline double hits_triangle(const Vec &a, const Vec &b, const Vec &c, const Vec 
     if ((u < 0 || v < 0 || w < 0) && (u > 0 || v > 0 || w > 0)) return -1;
     const double sum = u + v + w;
     return sum == 0 ? -1 : (u * dot(pa, direction) + v * dot(pb, direction) + w * dot(pc, direction)) / (sum * dot(direction, direction));
+}
+
+// A matrix of three rows of four, for places and, without its last column, for directions
+using Matrix = std::array<std::array<double, 4>, 3>;
+inline Vec apply(const Matrix &m, const Vec &v, double place) {
+    Vec r;
+    for (int i = 0; i < 3; ++i) r[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2] + m[i][3] * place;
+    return r;
 }
 
 } // namespace nm::air::test

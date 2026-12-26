@@ -7,6 +7,7 @@
 #include "../../../cpp/air-to-nir/tests/ray_model.hpp"
 
 #include <cstdio>
+#include <functional>
 #include <random>
 #include <set>
 #include <string>
@@ -19,8 +20,8 @@ static bool check(bool ok, const std::string &what) {
     return ok;
 }
 
-using Triangles = std::vector<NmAccelTriangle>;
-static Vec corner(const NmAccelTriangle &t, int k) { return {t.v[k][0], t.v[k][1], t.v[k][2]}; }
+using Triangles = std::vector<NmAccelPrimitive>; // and boxes
+static Vec corner(const NmAccelPrimitive &t, int k) { return {t.v[k][0], t.v[k][1], t.v[k][2]}; }
 
 struct Built {
     std::vector<uint64_t> memory; // With a guard behind what the structure may use
@@ -54,6 +55,7 @@ static Built build(const Triangles &t) {
 struct Box { Vec low{1e300, 1e300, 1e300}, high{-1e300, -1e300, -1e300}; };
 
 // Walks through all nodes below `n`; returns the box around their triangles.
+static void contain(Box &box, const Vec &p) { for (int c = 0; c < 3; ++c) box.low[c] = std::min(box.low[c], p[c]), box.high[c] = std::max(box.high[c], p[c]); }
 static Box walk(Built &b, const Triangles &t, uint32_t n, uint32_t nodes, std::set<uint32_t> &seen, std::set<uint32_t> &found, int depth, int &deepest) {
     Box box;
     deepest = std::max(deepest, depth);
@@ -65,11 +67,12 @@ static Box walk(Built &b, const Triangles &t, uint32_t n, uint32_t nodes, std::s
         while (i < t.size() && !(t[i].primitive == node.word[0] && t[i].geometry == node.word[10])) ++i;
         if (!check(i < t.size(), "a leaf is one of the triangles")) return box;
         check(found.insert(i).second, "each triangle once");
-        check(node.non_opaque() == !t[i].opaque && !node.box_primitive(), "opaque or not");
-        for (int k = 0; k < 3; ++k) {
-            check(node.vertex(static_cast<uint32_t>(k)) == corner(t[i], k), "the vertices of a leaf");
-            for (int c = 0; c < 3; ++c) box.low[c] = std::min(box.low[c], corner(t[i], k)[c]), box.high[c] = std::max(box.high[c], corner(t[i], k)[c]);
+        if (!nm_accel_is_active(t[i])) { // It could be hit once
+            check(!node.box_primitive() && node.vertex(0) == node.vertex(1) && node.vertex(0) == node.vertex(2), "a triangle that nothing hits any more");
+            return box;
         }
+        check(node.non_opaque() == !t[i].opaque && node.box_primitive() == t[i].box, "opaque or not, a box or not");
+        for (int k = 0; k < (t[i].box ? 2 : 3); ++k) check(node.vertex(static_cast<uint32_t>(k)) == corner(t[i], k), "the vertices of a leaf"), contain(box, corner(t[i], k));
         return box;
     }
     const uint32_t count = node.children();
@@ -79,12 +82,12 @@ static Box walk(Built &b, const Triangles &t, uint32_t n, uint32_t nodes, std::s
         const uint32_t child = node.word[0] + i;
         if (child < nodes) check(b.parent(child) == n, "the parent of a node");
         in[i] = walk(b, t, child, nodes, seen, found, depth + 1, deepest);
-        for (int c = 0; c < 3; ++c) box.low[c] = std::min(box.low[c], in[i].low[c]), box.high[c] = std::max(box.high[c], in[i].high[c]);
+        if (in[i].low[0] <= in[i].high[0]) contain(box, in[i].low), contain(box, in[i].high);
     }
     for (uint32_t i = 0; i < 8; ++i)
         for (uint32_t c = 0; c < 3; ++c) {
             const double low = node.bound(i, 0, c), high = node.bound(i, 1, c);
-            if (i >= count) {
+            if (i >= count || in[i].low[0] > in[i].high[0]) {
                 check(node.bits(80 + 8 * (6 * i + c), 8) > node.bits(80 + 8 * (6 * i + 3 + c), 8), "a child that is not there has no box");
                 continue;
             }
@@ -112,8 +115,10 @@ static Hit trace(Built &b, const float ray[8], uint64_t *tests) {
         const uint32_t count = a[0] >> 4 & 15;
         if (!count) continue;
         if (node.leaf()) {
-            hit = {std::bit_cast<float>(a[2]), a[1], node.word[10]};
-            r[7] = std::bit_cast<float>(a[2]);
+            // For a box the instruction says only that there is something: the test takes the place where the ray enters it
+            const double t = node.box_primitive() ? enters_box(node.vertex(0), node.vertex(1), {r[0], r[1], r[2]}, {r[4], r[5], r[6]}, r[3], r[7]) : std::bit_cast<float>(a[2]);
+            hit = {t, a[1], node.word[10]};
+            r[7] = static_cast<float>(t);
         } else {
             for (uint32_t i = 0; i < count; ++i) stack.push_back(a[1] + (a[3] >> (8 + 3 * i) & 7)); // The nearest comes last
         }
@@ -121,24 +126,27 @@ static Hit trace(Built &b, const float ray[8], uint64_t *tests) {
     return hit;
 }
 
-static double distance(const NmAccelTriangle &t, const float ray[8]) {
+static double distance(const NmAccelPrimitive &t, const float ray[8]) {
+    if (t.box) return enters_box(corner(t, 0), corner(t, 1), {ray[0], ray[1], ray[2]}, {ray[4], ray[5], ray[6]}, ray[3], ray[7]);
     const double d = hits_triangle(corner(t, 0), corner(t, 1), corner(t, 2), {ray[0], ray[1], ray[2]}, {ray[4], ray[5], ray[6]});
     return d >= ray[3] && d <= ray[7] ? d : -1;
 }
 
 // reach: how far from zero the rays start; 0: near the triangle that they go to, as far as fifty times its size
-static void test(const std::string &name, const Triangles &t, std::mt19937 &random, float reach, int rays) {
-    Built b = build(t);
-    uint32_t active = 0;
-    for (const NmAccelTriangle &x : t) active += nm_accel_is_active(x);
+static void test(const std::string &name, const Triangles &t, std::mt19937 &random, float reach, int rays, Built *made = nullptr, uint32_t gone = 0) {
+    Built b = made ? *made : build(t);
+    uint32_t active = 0, boxes = 0, opaque = 0;
+    for (const NmAccelPrimitive &x : t) if (nm_accel_is_active(x)) ++active, boxes += x.box, opaque += x.opaque;
     const NmAccelHeader h = b.header();
-    check(h.nodes % 64 == 0 && h.self == Built::kAddress && h.size == b.used, name + ": header");
+    check(h.nodes % 64 == 0 && h.self == Built::kAddress && h.size == b.used && h.compacted_size == b.used && h.instance_count == 0, name + ": header");
+    check(h.flags == ((opaque == active ? 4u : 0u) | (opaque == 0 ? 8u : 0u) | (boxes == active ? 64u : 0u)), name + ": what all primitives have in common");
     const uint32_t nodes = static_cast<uint32_t>((b.used - (h.nodes - Built::kAddress)) / 64);
+    check(h.node_count == nodes, name + ": number of nodes");
     std::set<uint32_t> seen, found;
     int deepest = 0;
     const Box box = walk(b, t, 0, nodes, seen, found, 0, deepest);
     check(seen.size() == nodes, name + ": every node is used");
-    check(found.size() == active, name + ": every triangle that can be hit is there");
+    check(found.size() == active + gone, name + ": every triangle that can be hit is there");
     check(b.parent(0) == 0xffffffffu, name + ": the root has no parent");
     for (int c = 0; c < 3 && active; ++c) check(h.bounds_min[c] == box.low[c] && h.bounds_max[c] == box.high[c], name + ": bounds");
 
@@ -155,7 +163,7 @@ static void test(const std::string &name, const Triangles &t, std::mt19937 &rand
                 uint32_t which;
                 do which = static_cast<uint32_t>(random() % t.size()); while (!nm_accel_is_active(t[which]));
                 const float a = std::fabs(u(random)), c = std::fabs(u(random)) * (1 - a);
-                for (int k = 0; k < 3; ++k) to[k] = t[which].v[0][k] * a + t[which].v[1][k] * c + t[which].v[2][k] * (1 - a - c);
+                for (int k = 0; k < 3; ++k) to[k] = t[which].box ? t[which].v[0][k] * a + t[which].v[1][k] * (1 - a) : t[which].v[0][k] * a + t[which].v[1][k] * c + t[which].v[2][k] * (1 - a - c);
                 const float size = std::fabs(t[which].v[1][0] - t[which].v[0][0]) * 50;
                 for (int k = 0; k < 3 && reach == 0; ++k) ray[k] = to[k] + u(random) * size;
             }
@@ -165,7 +173,7 @@ static void test(const std::string &name, const Triangles &t, std::mt19937 &rand
         if (i % 5 == 2) ray[3] = 0.5f + 0.4f * u(random);
         const Hit hit = trace(b, ray, &tests);
         double nearest = -1;
-        for (const NmAccelTriangle &x : t) {
+        for (const NmAccelPrimitive &x : t) {
             if (!nm_accel_is_active(x)) continue;
             const double d = distance(x, ray);
             if (d >= 0 && (nearest < 0 || d < nearest)) nearest = d;
@@ -173,7 +181,7 @@ static void test(const std::string &name, const Triangles &t, std::mt19937 &rand
         // At the edge of a triangle the two formulas may differ: the ray counts only when no neighbour decides it
         if ((hit.t < 0) != (nearest < 0) || std::fabs(hit.t - nearest) > 1e-4 * (1 + nearest)) {
             double closest_edge = 1e9;
-            for (const NmAccelTriangle &x : t) {
+            for (const NmAccelPrimitive &x : t) {
                 if (!nm_accel_is_active(x)) continue;
                 const Vec d{ray[4], ray[5], ray[6]}, o{ray[0], ray[1], ray[2]};
                 const Vec a = corner(x, 0) - o, bb = corner(x, 1) - o, c = corner(x, 2) - o;
@@ -184,12 +192,12 @@ static void test(const std::string &name, const Triangles &t, std::mt19937 &rand
         } else if (hit.t >= 0) {
             ++hits;
             bool there = false;
-            for (const NmAccelTriangle &x : t)
+            for (const NmAccelPrimitive &x : t)
                 there |= x.primitive == hit.primitive && x.geometry == hit.geometry && std::fabs(distance(x, ray) - hit.t) <= 1e-4 * (1 + hit.t);
             check(there, name + ": the triangle it names is there");
         }
     }
-    std::printf("%s: %u of %zu triangles, %u nodes of at most %llu, depth %d, %d of %d rays hit, %.1f nodes tested for a ray\n", name.c_str(), active, t.size(),
+    std::printf("%s: %u of %zu primitives, %u nodes of at most %llu, depth %d, %d of %d rays hit, %.1f nodes tested for a ray\n", name.c_str(), active, t.size(),
                 nodes, (unsigned long long)nm_accel_max_nodes(t.size()), deepest, hits, rays, rays ? double(tests) / rays : 0.0);
 }
 
@@ -213,7 +221,7 @@ static void test_read() {
         NmAccelGeometry g;
         g.vertices = bytes(v), g.vertex_bytes = sizeof v, g.stride = 16, g.opaque = true;
         g.indices = wide ? bytes(i32) : bytes(i16), g.index_bytes = wide ? sizeof i32 : sizeof i16, g.index32 = wide;
-        g.triangles = 4;
+        g.count = 4;
         Triangles t;
         check(nm_accel_read(g, 7, &t) && t.size() == 4, "indexed triangles");
         check(t[1].v[1][0] == 1 && t[1].v[1][1] == 1 && t[1].v[1][2] == 5 && t[1].v[2][1] == 1 && t[1].primitive == 1 && t[1].geometry == 7 && t[1].opaque, "an index");
@@ -224,7 +232,7 @@ static void test_read() {
     for (bool row_major : {false, true}) {
         const float p[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
         NmAccelGeometry g;
-        g.vertices = bytes(p), g.vertex_bytes = sizeof p, g.triangles = 1; // The stride is that of the format
+        g.vertices = bytes(p), g.vertex_bytes = sizeof p, g.count = 1; // The stride is that of the format
         g.matrix = row_major ? bytes(rows) : bytes(columns), g.matrix_bytes = 48, g.row_major = row_major;
         Triangles t;
         check(nm_accel_read(g, 0, &t) && t[0].v[0][0] == 14 && t[0].v[0][1] == 29 && t[0].v[0][2] == 34 && t[0].v[2][0] == 26 && t[0].v[2][2] == 58, "a matrix");
@@ -233,16 +241,177 @@ static void test_read() {
     }
     const uint16_t half[] = {0x3c00, 0xc000, 0x3800, 0, 0, 0, 0, 0, 0}; // 1, -2, 0.5
     NmAccelGeometry g;
-    g.vertices = bytes(half), g.vertex_bytes = sizeof half, g.format = 26, g.triangles = 1;
+    g.vertices = bytes(half), g.vertex_bytes = sizeof half, g.format = 26, g.count = 1;
     Triangles t;
     check(nm_accel_read(g, 0, &t) && t[0].v[0][0] == 1 && t[0].v[0][1] == -2 && t[0].v[0][2] == 0.5f && nm_accel_is_active(t[0]), "vertices of halves");
     g.format = 34;
     check(!nm_accel_read(g, 0, &t), "vertices of integers");
     g.format = 0;
     check(!nm_accel_read(g, 0, &t), "no format");
-    g.format = 30, g.triangles = ~0ull;
+    g.format = 30, g.count = ~0ull;
     check(!nm_accel_read(g, 0, &t), "too many");
     check(t.size() == 1, "nothing is added when it fails");
+
+    const float b[] = {-1, -2, -3, 1, 2, 3, 99, 0, 0, 0, 5, -1, 5, 99, 7, 8, 9, 7, 8, 9}; // Stride 28
+    g = {};
+    g.vertices = bytes(b), g.vertex_bytes = sizeof b, g.stride = 28, g.boxes = true, g.count = 4;
+    t.clear();
+    check(nm_accel_read(g, 2, &t) && t.size() == 4 && t[0].box && t[0].v[0][2] == -3 && t[0].v[1][1] == 2 && t[0].geometry == 2 && t[2].primitive == 2, "boxes");
+    check(nm_accel_is_active(t[0]) && !nm_accel_is_active(t[1]) && nm_accel_is_active(t[2]) && !nm_accel_is_active(t[3]), "a box that is none, one without a size and one outside of the buffer");
+}
+
+static Triangles boxes(uint32_t count, std::mt19937 &random, float place, float size) {
+    Triangles t = soup(count, random, place, size);
+    for (NmAccelPrimitive &x : t) {
+        x.box = true;
+        for (int c = 0; c < 3; ++c) if (x.v[0][c] > x.v[1][c]) std::swap(x.v[0][c], x.v[1][c]);
+    }
+    return t;
+}
+
+// The same tree with the primitives elsewhere, and copies of it
+static void test_refit(std::mt19937 &random) {
+    Triangles t = soup(400, random, 10, 1);
+    const Triangles b = boxes(100, random, 10, 1);
+    for (uint32_t i = 0; i < 100; ++i) t.push_back(b[i]), t.back().geometry = 3, t.back().primitive = i;
+    std::stable_sort(t.begin(), t.end(), [](const NmAccelPrimitive &x, const NmAccelPrimitive &y) { return x.geometry < y.geometry; }); // As nm_accel_read() leaves them
+    Built s = build(t);
+    std::uniform_real_distribution<float> u(-1, 1);
+    for (int step = 0; step < 3; ++step) {
+        for (NmAccelPrimitive &x : t) {
+            const float by[3] = {u(random), u(random) + 1, u(random)};
+            for (auto &v : x.v) for (int c = 0; c < 3; ++c) v[c] += by[c];
+            x.opaque = step != 1 && x.primitive % 2;
+        }
+        uint32_t gone = 0;
+        if (step == 2) for (size_t i = 0; i < t.size(); i += 7) t[i].v[1][1] = NAN, ++gone;
+        check(nm_accel_refit(t, s.memory.data()), "refitting");
+        test("moved " + std::to_string(step + 1) + " times", t, random, 20, 300, &s, gone);
+    }
+    Triangles other = t;
+    other.pop_back();
+    const std::vector<uint64_t> before = s.memory;
+    check(!nm_accel_refit(other, s.memory.data()), "one is missing");
+    check(!nm_accel_refit({}, s.memory.data()), "all are missing");
+    s.memory = before;
+
+    // A copy is the same structure at another address: only two words of the header differ
+    std::vector<uint64_t> copy(s.used / 8 + 1, 0x7777777777777777ull);
+    check(nm_accel_copy(s.memory.data(), copy.data(), s.used - 1, 0x9000) == 0 && copy[0] == 0x7777777777777777ull, "too little memory for a copy");
+    check(nm_accel_copy(s.memory.data(), copy.data(), s.used, 0x9000) == s.used && copy.back() == 0x7777777777777777ull, "a copy");
+    NmAccelHeader h = s.header(), k;
+    std::memcpy(&k, copy.data(), sizeof k);
+    check(k.self == 0x9000 && k.nodes - k.self == h.nodes - h.self && std::equal(copy.begin() + 16, copy.end() - 1, s.memory.begin() + 16), "what a copy has");
+    k.self = h.self, k.nodes = h.nodes;
+    check(!std::memcmp(&k, &h, sizeof h), "the header of a copy");
+    std::vector<uint64_t> nothing(16), to(16, 1);
+    check(nm_accel_copy(nothing.data(), to.data(), 128, 0x9000) == 128 && to == nothing, "a copy of what was never built");
+}
+
+// ---- Instances
+
+static Matrix some_matrix(std::mt19937 &random, float place, int kind) {
+    std::uniform_real_distribution<double> u(-1, 1);
+    Matrix m{};
+    for (auto &row : m) for (int c = 0; c < 3; ++c) row[c] = kind == 0 ? 0 : u(random) * 2;
+    for (int i = 0; i < 3; ++i) m[i][i] += kind == 0 ? 1 : 0.5, m[i][3] = u(random) * place;
+    if (kind == 2) for (auto &row : m) row[1] = 0; // Flat: it has no inverse
+    for (auto &row : m) for (double &x : row) x = static_cast<float>(x);
+    return m;
+}
+
+static void test_instances(std::mt19937 &random) {
+    const int kinds = 4;
+    std::vector<Triangles> what{soup(60, random, 2, 1), soup(1, random, 1, 2), boxes(20, random, 2, 1), {}};
+    for (auto &x : what[1]) x.opaque = true;
+    std::vector<Built> of;
+    for (const Triangles &t : what) {
+        of.push_back(build(t));
+        NmAccelHeader h = of.back().header(); // Each at an address of its own
+        const uint64_t move = 0x100000 * of.size();
+        h.self += move, h.nodes += move;
+        std::memcpy(of.back().memory.data(), &h, sizeof h);
+    }
+    for (const uint32_t count : {0u, 1u, 2u, 9u, 200u, 3000u}) for (const bool wide : {false, true}) {
+        std::vector<NmAccelInstanceOf> in(count);
+        std::vector<Matrix> to_world(count);
+        std::vector<uint64_t> memory;
+        uint64_t used = 0;
+        const uint64_t most = nm_accel_max_bytes_of_instances(count);
+        for (int step = 0; step < 3; ++step) { // Built, then refitted twice
+            for (uint32_t i = 0; i < count; ++i) {
+                to_world[i] = some_matrix(random, 20, random() % 10 == 0 ? 2 : random() % 3 == 0 ? 0 : 1);
+                for (int k = 0; k < 12; ++k) in[i].object_to_world[k / 4][k % 4] = static_cast<float>(to_world[i][k / 4][k % 4]);
+                in[i].options = random() % 16;
+                if ((in[i].options & 12) == 12) in[i].options &= ~8u;
+                in[i].mask = random() % 8 == 0 ? 0x100 : 1u << random() % 8;
+                in[i].table_offset = i * 3, in[i].user_id = i ^ 0xabcd;
+                const uint32_t which = random() % (kinds + 1);
+                in[i].structure = which == kinds ? nullptr : of[which].memory.data();
+            }
+            if (!step) {
+                memory.assign(most / 8 + 8, 0xa5a5a5a5a5a5a5a5ull);
+                used = nm_accel_build_instances(in, wide, memory.data(), most, Built::kAddress);
+                check(used && used <= most && memory[most / 8] == 0xa5a5a5a5a5a5a5a5ull, "a structure of instances");
+            } else check(nm_accel_refit_instances(in, memory.data()), "refitting instances");
+            NmAccelHeader h;
+            std::memcpy(&h, memory.data(), sizeof h);
+            check(h.instance_count == count && h.size == used && h.flags == (0x100u | (wide ? 0x200u : 0u)) && h.nodes % 64 == 0, "header of instances");
+            const uint8_t *const root = reinterpret_cast<const uint8_t *>(memory.data()) + (h.nodes - Built::kAddress);
+
+            // Every instance is there once, its box contains all its corners, and its record fits to it
+            std::set<uint32_t> found;
+            const std::function<Box(uint32_t)> walk_instances = [&](uint32_t n) {
+                Box box;
+                const RayNode node{reinterpret_cast<const uint32_t *>(root + 64ull * n)};
+                if (!check(n < h.node_count && node.instances() && found.size() <= count, "a node of instances")) return box;
+                if (!node.leaf()) {
+                    for (uint32_t i = 0; i < node.children(); ++i) {
+                        const Box in_child = walk_instances(node.word[0] + i);
+                        uint32_t parent;
+                        std::memcpy(&parent, root - 4ull * (node.word[0] + i) - 4, 4);
+                        check(parent == n, "the parent of a node of instances");
+                        for (uint32_t c = 0; c < 3; ++c) {
+                            if (in_child.low[0] > in_child.high[0]) check(node.bound(i, 0, c) > node.bound(i, 1, c), "nothing hits a child that is not there");
+                            else check(node.bound(i, 0, c) <= in_child.low[c] && node.bound(i, 1, c) >= in_child.high[c], "the box around instances");
+                        }
+                        if (in_child.low[0] <= in_child.high[0]) contain(box, in_child.low), contain(box, in_child.high);
+                    }
+                    return box;
+                }
+                const uint32_t i = node.word[0];
+                if (!check(i < count && found.insert(i).second, "each instance once")) return box;
+                NmAccelInstance record;
+                std::memcpy(&record, reinterpret_cast<const uint8_t *>(memory.data()) + 128 * (i + 1), sizeof record);
+                check(record.user_id == (i ^ 0xabcd) && record.table_offset == i * 3 && record.flags == in[i].options << 24, "what the program says about an instance");
+                uint32_t which = 0;
+                while (which < kinds && in[i].structure != of[which].memory.data()) ++which;
+                const Matrix &m = to_world[i];
+                const Vec x{m[0][0], m[1][0], m[2][0]}, y{m[0][1], m[1][1], m[2][1]}, z{m[0][2], m[1][2], m[2][2]};
+                const bool there = which < 3 && dot(cross(x, y), z) != 0 && (wide || in[i].mask < 0x100);
+                check(record.mask == (there ? in[i].mask : 0), "mask of an instance");
+                if (!there) return check(!(node.word[7] & 0xff00), "nothing hits an instance that is not there"), box;
+                check(record.structure == of[which].header().self && record.nodes == of[which].header().nodes, "the structure of an instance");
+                Matrix to_object;
+                for (int k = 0; k < 12; ++k) to_object[k / 4][k % 4] = record.world_to_object[k / 4][k % 4];
+                for (const NmAccelPrimitive &t : what[which]) for (int k = 0; k < (t.box ? 2 : 3); ++k) {
+                    const Vec p = corner(t, k), w = apply(m, p, 1), back = apply(to_object, w, 1);
+                    contain(box, w);
+                    for (int c = 0; c < 3; ++c) check(std::fabs(back[c] - p[c]) < 1e-3 * (1 + std::fabs(p[c])) * std::max(1.0, 1 / std::fabs(dot(cross(x, y), z))), "the way back into an instance");
+                }
+                for (int c = 0; c < 3; ++c) check(node.vertex(0)[c] <= box.low[c] && node.vertex(1)[c] >= box.high[c], "the box of an instance");
+                const uint32_t opacity = in[i].options & 12 ? in[i].options & 12 : which == 1 ? 4 : 0;
+                check(node.word[7] == ((wide ? 0xffu : in[i].mask) << 8 | opacity | (which == 2 ? 64 : 0)), "what all in an instance have in common");
+                return Box{node.vertex(0), node.vertex(1)};
+            };
+            walk_instances(0);
+            check(found.size() == count, "every instance is there");
+        }
+        if (count) check(!nm_accel_refit_instances(std::vector<NmAccelInstanceOf>(count + 1), memory.data()), "another number of instances");
+        check(!nm_accel_refit({}, memory.data()), "instances are no triangles");
+        if (count == 9) check(nm_accel_build_instances(in, wide, memory.data(), 128 * 10, Built::kAddress) == 0, "not enough memory for instances");
+    }
+    std::printf("instances, moved twice\n");
 }
 
 int main() {
@@ -261,7 +430,7 @@ int main() {
     for (uint32_t i = 0; i < 40 * 40; ++i) {
         const float x = float(i % 40) - 20, y = float(i / 40) - 20;
         for (uint32_t half = 0; half < 2; ++half) {
-            NmAccelTriangle t{{{x + half, y, 0}, {x + 1, y + half, 0}, {x, y + 1, 0}}, 2 * i + half, 0, true};
+            NmAccelPrimitive t{{{x + half, y, 0}, {x + 1, y + half, 0}, {x, y + 1, 0}}, 2 * i + half, 0, true};
             grid.push_back(t);
         }
     }
@@ -279,6 +448,13 @@ int main() {
     Triangles holes = soup(100, random, 10, 2);
     for (uint32_t i = 0; i < 100; i += 3) holes[i].v[i / 3 % 3][i % 2] = i % 4 == 0 ? NAN : i % 4 == 1 ? INFINITY : -1e38f;
     test("with triangles that cannot be hit", holes, random, 20, 300);
+
+    test("boxes", boxes(300, random, 10, 1), random, 20, 300);
+    Triangles mixed = boxes(50, random, 10, 2);
+    for (const NmAccelPrimitive &x : soup(50, random, 10, 2)) mixed.push_back(x), mixed.back().geometry += 3;
+    test("boxes and triangles", mixed, random, 20, 300);
+    test_refit(random);
+    test_instances(random);
 
     // Too little memory: nothing is touched
     const Triangles t = soup(50, random, 1, 1);
