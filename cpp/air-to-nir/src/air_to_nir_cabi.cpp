@@ -394,6 +394,7 @@ const char *nm_air_compiler_revision(void) {
         base += NM_AIR_COMPILER_MESA NM_AIR_REVISION_SUFFIX;
         if (nm_air_ro_prune_off()) base += "+noroprune";
         if (nm_air::bindless_safe_on()) base += "+bindlesssafe";
+        if (!nm_air::heap_checks_on()) base += "+noheapchecks";
         if (nm_air_vfx_off()) base += "+novfx";
         if (nm::air::gen8_passes_on()) base += "+gen8passes";
         if (legacy_v34_revision()) return "air-to-nir-v34t2c" + base;

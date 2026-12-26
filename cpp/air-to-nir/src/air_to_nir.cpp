@@ -3375,12 +3375,13 @@ private:
     // A Tier-2 slot read from memory is a 64-bit value the shader did not validate. It is used only when its high word is one the
     // driver makes (max_high) and the low word is below the heap size; anything else, as an uninitialized value or an address, reads
     // slot 0, the reserved empty descriptor. The Adreno 740 TPL1 wedges GX AHB if a dynamic Tier-2 bindless index walks past
-    // SP_{GFX,CS}_BINDLESS_BASE[2] (65,536 x 64B) or [3] (4,096 x 64B). gen8 takes the low word as it is unless
-    // NATIVE_METAL_BINDLESS_SAFE=1 (method of UniXNU/NativeMetal dc1a084, BSD-2-Clause-Patent; written fresh).
+    // SP_{GFX,CS}_BINDLESS_BASE[2] (65,536 x 64B) or [3] (4,096 x 64B). On gen8 such an index is a page fault: programs do leave
+    // the bytes of a handle as they were, as VFX does for the particles of Weather. NM_AIR_HEAP_CHECKS=0 leaves the check out there
+    // (method of UniXNU/NativeMetal dc1a084, BSD-2-Clause-Patent; written fresh).
     nir_def *tier2_slot_from_va(const PointerRef &p, uint32_t limit, uint32_t max_high = 0u) {
         nir_def *va = effective_global_va(p);
         if (!va) return nir_imm_int(&b_, 0);
-        if (compiler_->gen >= 8 && !nm_air::bindless_safe_on()) return nir_u2u32(&b_, va);
+        if (compiler_->gen >= 8 && !nm_air::heap_checks_on()) return nir_u2u32(&b_, va);
         if (va->bit_size != 64) {
             nir_def *slot32 = as_u32(va);
             return nir_bcsel(&b_, nir_ult_imm(&b_, slot32, limit), slot32, nir_imm_int(&b_, 0));
@@ -7248,7 +7249,7 @@ private:
             // Whatever the level, the slot is one of this texture's or the empty one: other textures are right behind it.
             nir_def *slot = heap_texture_slot(tex), *levels = nir_unpack_64_2x32_split_y(&b_, effective_global_va(tex));
             nir_def *own = nir_iadd(&b_, nir_iadd_imm(&b_, slot, 1), level), *exists = nir_ult(&b_, level, levels), *none = nir_imm_int(&b_, 0);
-            if (nm_air::bindless_safe_on())
+            if (nm_air::heap_checks_on())
                 exists = nir_iand(&b_, exists, nir_iand(&b_, nir_ine_imm(&b_, slot, 0), nir_ult_imm(&b_, own, kTextureHeapSlots)));
             if (!is_cube && !is_known) none = nir_bcsel(&b_, nir_ieq_imm(&b_, level, 0), slot, none);
             return make_bindless_handle_dynamic(2u, nir_bcsel(&b_, exists, own, none));
