@@ -2347,14 +2347,12 @@ static uint16_t nm_v2_owned_pixel_format(uint32_t chip_id, uint64_t mtl) {
 }
 
 // Bindless safety (methods of UniXNU/NativeMetal dc1a084, 6790a6d and PR #83, BSD-2-Clause-Patent; written fresh,
-// descriptor words from our Mesa pin). One word for the parts that make a wrong or empty bindless slot harmless:
-// a texture's gpuHandle is its resource id (the Tier-2 heap slot) and not its address, the Tier-2 heaps hold a legal empty
-// texture / default sampler in slot 0, in every never-used slot and in every slot given back (never all zero = format NONE),
-// the AIR compiler clamps a dynamic Tier-2 slot to the heap size (cpp/air-to-nir, same env), the graphics bindless bases are
-// written again after an IB1 split (cpp/pm4-a740, same env), and the preamble pass no longer hoists loads off argument
-// buffers (cpp/air-to-nir, same env). Default off: boot word nm-bindless-safe=1 -> NATIVE_METAL_BINDLESS_SAFE=1 at dylib
-// load, or that env var for one process. Off, every one of those paths is the old path. gen7 always has the part of this
-// file, as upstream wrote it for that chip.
+// descriptor words from our Mesa pin). Always there, on every chip: a texture's gpuHandle is its resource id (the slot in the
+// Tier-2 heap) and not its address, the Tier-2 heaps hold a legal empty texture / default sampler in slot 0, in every never-used
+// slot and in every slot given back (never all zero = format NONE), and shaders check a slot that they read from memory
+// (cpp/air-to-nir; gen8: unless NM_AIR_HEAP_CHECKS=0). Only with this word on gen8: the graphics bindless bases are written again
+// after an IB1 split (cpp/pm4-a8xx), and the preamble pass no longer hoists loads off argument buffers (cpp/air-to-nir).
+// Default off: boot word nm-bindless-safe=1 -> NATIVE_METAL_BINDLESS_SAFE=1 at dylib load, or that env var for one process.
 static bool nm_v2_bindless_safe_on(void) {
     if (!nm_chip_is_gen8(nm_v2_desc_chip())) return true;
     static const bool on = []() {
@@ -5702,6 +5700,7 @@ struct NMV2YCbCrCscPipeline {
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
 - (BOOL)_borderSlotOfColor:(const NmBorderColor &)color outSlot:(uint32_t *)outSlot;
+- (BOOL)_ensureTier2Heaps;
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
@@ -13484,11 +13483,9 @@ nmv2_ios_root_unlocked:
         // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
         // null texture descriptor (FMT6_8_8_8_8_UNORM + A6XX_TEX_BUFFER + SWIZ_ZERO x4,
         // WIDTH=0/HEIGHT=0/BASE=0) so unbound/nil/retired slots never feed FMT6_NONE into TPL1.
-        uint32_t nullTex[16]{};   // stays zero on gen8 without nm-bindless-safe=1
-        if (nm_v2_bindless_safe_on()) {
-            nm_v2_t1_null_tex_desc(nullTex);
-            nm_v2_t1::gBsHeapFills.fetch_add(1u, std::memory_order_relaxed);
-        }
+        uint32_t nullTex[16]{};
+        nm_v2_t1_null_tex_desc(nullTex);
+        nm_v2_t1::gBsHeapFills.fetch_add(1u, std::memory_order_relaxed);
         uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
         for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
             memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
@@ -13507,10 +13504,8 @@ nmv2_ios_root_unlocked:
         // Fill all sampler slots (especially reserved slot 0) with a valid default sampler
         // descriptor (NEAREST, CLAMP_TO_EDGE, FASTBORDERCOLOREN 0_0_0_0).
         uint32_t nullSmp[16]{};
-        if (nm_v2_bindless_safe_on()) {
-            nm_v2_t1_null_smp_desc(nullSmp);
-            nm_v2_t1::gBsHeapFills.fetch_add(1u, std::memory_order_relaxed);
-        }
+        nm_v2_t1_null_smp_desc(nullSmp);
+        nm_v2_t1::gBsHeapFills.fetch_add(1u, std::memory_order_relaxed);
         uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
         for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
             memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
@@ -13546,19 +13541,16 @@ nmv2_ios_root_unlocked:
         _tier2TexRetireQueue.pop_front();
         [self _recycleTier2TexSlotsLocked:s & 0xffffu count:s >> 16];
     }
-    const bool safe = nm_v2_bindless_safe_on();
     BOOL smpZeroed = NO;
     uint32_t nullSmp[16]{};
-    if (safe && !_tier2SmpRetireQueue.empty()) nm_v2_t1_null_smp_desc(nullSmp);
+    if (!_tier2SmpRetireQueue.empty()) nm_v2_t1_null_smp_desc(nullSmp);
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
         _tier2SmpRetireQueue.pop_front();
         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
             memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
-            if (safe) {
-                nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
-                smpZeroed = YES;
-            }
+            nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
+            smpZeroed = YES;
             _tier2SmpFreeSlots.push_back(s);
         }
     }
@@ -13598,16 +13590,13 @@ nmv2_ios_root_unlocked:
 - (void)_recycleTier2TexSlotsLocked:(uint32_t)slot count:(uint32_t)count {
     if (_tier2TexHeap.token_id == 0 || !_tier2TexHeap.cpu_ptr) return;
     uint32_t nullTex[16] = {};
-    const bool safe = nm_v2_bindless_safe_on();
-    if (safe) nm_v2_t1_null_tex_desc(nullTex);
+    nm_v2_t1_null_tex_desc(nullTex);
     for (uint32_t s = slot; s < slot + count; ++s) {
         memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
     }
-    if (safe) {
-        nm_v2_t1::gBsSlotResets.fetch_add(count, std::memory_order_relaxed);
-        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
-                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
-    }
+    nm_v2_t1::gBsSlotResets.fetch_add(count, std::memory_order_relaxed);
+    nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                    _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
     _tier2TexFreeSlots[count].push_back(slot);
 }
 - (void)_freeTier2TexSlots:(uint32_t)slot count:(uint32_t)count {
@@ -13682,14 +13671,11 @@ nmv2_ios_root_unlocked:
                 _tier2SmpRetireQueue.push_back({submitted, slot});
             } else {
                 uint32_t nullSmp[16]{};
-                const bool safe = nm_v2_bindless_safe_on();
-                if (safe) nm_v2_t1_null_smp_desc(nullSmp);
+                nm_v2_t1_null_smp_desc(nullSmp);
                 memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
-                if (safe) {
-                    nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
-                    nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
-                                                    _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
-                }
+                nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
                 _tier2SmpFreeSlots.push_back(slot);
             }
         }
@@ -13743,6 +13729,12 @@ nmv2_ios_root_unlocked:
         ok = YES;
     }
     return ok;
+}
+- (BOOL)_ensureTier2Heaps {
+    if (_tier2HeapsReady.load(std::memory_order_acquire)) return YES;
+    NMV2_LOCK_RAW(_tier2HeapLock) {
+        return [self _ensureTier2HeapsLocked];
+    }
 }
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
     if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
@@ -15174,6 +15166,10 @@ struct NMV2FlatStitchNode {
 - (MTLDataType)pixelFormat { return MTLDataTypeNone; }
 - (MTLDataType)aluType { return MTLDataTypeNone; }
 @end
+
+// The id of a texture or sampler for which there is no slot in the heaps: shaders see that the high word is not one of ours and read
+// the empty slot 0. The low word alone may be the slot of another object.
+static MTLResourceID nm_v2_id_without_slot(uint64_t name) { return MTLResourceID{0xffffffff00000000ULL | (name & 0xffffffffULL)}; }
 
 @interface NMV2StructMember : MTLStructMember {
 @public
@@ -20746,7 +20742,7 @@ static inline void nm_v2_mark_raw_slot_exposed(NMV2Texture *tex, BOOL fromArgBuf
     NMV2_LOCK_RAW(_purgeLock) {
         fallbackTok = _backingPurged ? 0ULL : _res.token_id;
     }
-    return MTLResourceID{fallbackTok ? fallbackTok : _globalTraceObjectID};
+    return nm_v2_id_without_slot(fallbackTok ? fallbackTok : _globalTraceObjectID);
 }
 - (uint64_t)allocationID {
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.token_id; }
@@ -26377,6 +26373,15 @@ static bool nm_v2_needs_argbuf_handles(NmAirStatus status, const NmAirCompiledSh
     return false;
 }
 
+// Whether a compiled function may read the heaps of textures and samplers: only through an argument buffer, and only with the flag.
+static bool nm_v2_reads_heaps(uint32_t flags, const NmAirReflection &r) {
+    if ((flags & NM_AIR_FLAG_TIER2_ARGBUF) == 0u) return false;
+    for (uint32_t i = 0; i < r.binding_count && r.bindings != nullptr; ++i) {
+        if (r.bindings[i].kind == NM_AIR_BIND_ARGUMENT_BUFFER) return true;
+    }
+    return false;
+}
+
 // How [[barycentric_coord]] follows from the i and j of the interpolator: NM_A840_BARY_ORDER=0 to 5, one of the orders of
 // NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK. Without it the functions that use it are refused: which order is right is not known yet.
 // Mesa's driver for Adreno does not have barycentric coordinates. 0 is the first guess: i weighs the second and j the third
@@ -26849,6 +26854,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             return NO;
         }
         nm_v2_note_long_function_name(fn->_name.UTF8String);
+
+        // Such a function takes textures and samplers out of the two heaps, by the slots it finds in an argument buffer: slot 0,
+        // the empty one, where the program has written none. The heaps used to come into being with the first texture or sampler
+        // that got a slot. Before that nobody had told the GPU where they are, and it took a descriptor from wherever its registers
+        // pointed: a page fault, and a GPU that stops for good (the particles of Weather's sky, whose texture is still nil).
+        const bool readsHeaps = nm_v2_reads_heaps(req.flags, compiled.reflection);
+        if (readsHeaps) nm_v2_diag_logf("reads the heaps of textures and samplers: %s", fn->_name.UTF8String ?: "");
+        if (readsHeaps && ![st _ensureTier2Heaps]) {
+            nm_air_shader_free(&compiled);
+            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for the heaps of textures and samplers");
+            return NO;
+        }
 
         if (fn->_hasAirCompiled) {
             if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
@@ -30124,7 +30141,7 @@ static NMV2ComputePipelineReflection *nm_v2_opencl_image_reflection(NSString *na
             }
         }
     }
-    return MTLResourceID{slot ? (uint64_t)slot : _globalTraceObjectID};
+    return slot ? MTLResourceID{slot} : nm_v2_id_without_slot(_globalTraceObjectID);
 }
 - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
 - (uint64_t)gpuAddress { return 0; }
