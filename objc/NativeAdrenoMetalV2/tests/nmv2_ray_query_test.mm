@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Rays on the real GPU: builds acceleration structures of triangles, bounding boxes and instances, sends rays through them in
-// kernels, fragment and vertex functions that Metal's own compiler makes from source, and compares every hit with a computation on
-// the CPU that uses other formulas. A program of its own, to be run on the tablet as the user of the desktop with
+// kernels, fragment and vertex functions that Metal's own compiler makes from source, with and without intersection functions, and
+// compares every hit with a computation on the CPU that uses other formulas. A program of its own, to be run on the tablet as the user of the desktop with
 // NATIVE_METAL_RAYTRACING=1; without it the device has to say that there is no ray tracing.
 //
 //   clang++ -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal -framework IOKit nmv2_ray_query_test.mm -o nmv2_ray_query_test
 //
 // NM_TEST_DRIVER=<executable in a driver bundle> tests that driver, which need not be installed, instead of the system's.
+// NM_TEST_SAVE=<directory> keeps what Metal's compiler makes of each source there.
 //
 // It goes from one ray to many and ends at the first command buffer that fails, so that a GPU which does not know the instruction
 // gets few chances to hang. Prints PASS or FAIL for each step; the exit status is 0 if all passed, 2 without ray tracing. The rays
@@ -33,7 +34,9 @@ using namespace metal;
 using namespace raytracing;
 struct Ray { packed_float3 origin; float t_min; packed_float3 direction; float t_max; };
 // type and 256 if the front, distance, primitive, geometry; coordinates in the triangle, instance, its number from the program; the
-// place that is hit as the instance sees it, how many candidates and 1 << 30 if the two matrices do not fit together
+// place that is hit as the instance sees it, how many candidates and 1 << 30 if the two matrices do not fit together. With functions
+// also 1 << 16 if the last one that counted was the one that is hit; if nothing is hit, how many were asked and the sum over them in
+// the places of the instance and its number.
 struct Hit { uint4 a, b, c; };
 struct Params { uint cull, opacity, winding, any, mask, width, count; };
 #if INSTANCED
@@ -46,24 +49,90 @@ typedef instance_acceleration_structure Scene;
 #else
 typedef primitive_acceleration_structure Scene;
 #endif
+#if INSTANCED
+static uint check(float4x3 to_object, float4x3 to_world, float3 at, thread float3 &object) {
+    object = to_object * float4(at, 1);
+    return distance(to_world * float4(object, 1), at) < 2e-2 ? 0 : 1u << 30;
+}
+#endif
+
+#if WAY == 2
+#if INSTANCED
+#define ALL_TAGS triangle_data, world_space_data, TAGS
+#define OF_INSTANCE uint instance [[instance_id]], uint user [[user_instance_id]], uint of_instance [[instance_intersection_function_table_offset]], \
+    float3 world_origin [[world_space_origin]], float3 world_direction [[world_space_direction]], float4x3 to_world [[object_to_world_transform]], float4x3 to_object [[world_to_object_transform]],
+#define NUMBERS const uint far = distance(to_world * float4(origin, 1), world_origin) + distance(to_world * float4(direction, 0), world_direction) + \
+    distance(to_object * float4(world_origin, 1), origin) + distance(to_object * float4(world_direction, 0), direction) > 1e-2 ? 1 : 0;
+#else
+#define ALL_TAGS triangle_data
+#define OF_INSTANCE
+#define NUMBERS const uint instance = 0, user = 0, of_instance = 0, far = 0;
+#endif
+typedef intersection_function_table<ALL_TAGS> Table;
+struct Load { uint4 who; float2 at; float distance; uint asked, sum, wrong; };
+
+static bool note(ray_data Load &load, uint type, uint primitive, uint geometry, uint instance, uint user, uint place, uint more, uint far, float2 at, float distance, bool counts) {
+    ++load.asked;
+    load.sum += (primitive * 0x9e3779b1u) ^ (geometry * 0x85ebca77u) ^ (instance * 0xc2b2ae3du) ^ (place * 0x27d4eb2fu) ^ user ^ (more << 30);
+    load.wrong += far;
+    if (counts) load.who = uint4(type, primitive, geometry, instance), load.at = at, load.distance = distance;
+    return counts;
+}
+
+struct Found { bool counts [[accept_intersection]]; bool further [[continue_search]]; };
+struct FoundAt { bool counts [[accept_intersection]]; bool further [[continue_search]]; float distance [[distance]]; };
+constant uint kParity [[function_constant(0)]];
+
+#define OF_TRIANGLE uint primitive [[primitive_id]], uint geometry [[geometry_id]], uint of_geometry [[geometry_intersection_function_table_offset]], float3 origin [[origin]], \
+    float3 direction [[direction]], OF_INSTANCE float2 at [[barycentric_coord]], bool front [[front_facing]], float distance_to [[distance]], ray_data Load &load [[payload]]
+#define NOTE(COUNTS) note(load, 1, primitive, geometry, instance, user, of_instance + of_geometry, front, far, at, distance_to, COUNTS)
+[[intersection(triangle, ALL_TAGS)]] bool odd(OF_TRIANGLE) { NUMBERS return NOTE((primitive + geometry + instance) % 2 == 1); }
+[[intersection(triangle, ALL_TAGS)]] bool parity(OF_TRIANGLE) { NUMBERS return NOTE((primitive + geometry + instance) % 2 == kParity); }
+[[intersection(triangle, ALL_TAGS)]] bool never(OF_TRIANGLE) { NUMBERS return NOTE(false); }
+[[intersection(triangle, ALL_TAGS)]] Found first(OF_TRIANGLE) { NUMBERS return {NOTE(true), false}; }
+
+static FoundAt meet(float3 origin, float3 direction, float from, float to, float4 sphere, bool further) {
+    const float3 way = origin - sphere.xyz;
+    const float a = dot(direction, direction), b = dot(way, direction), rest = b * b - a * (dot(way, way) - sphere.w * sphere.w);
+    if (rest < 0) return {false, true, 0};
+    float t = (-b - sqrt(rest)) / a;
+    if (t < from) t = (-b + sqrt(rest)) / a;
+    return {t >= from && t <= to, further, t};
+}
+#define OF_BOX float from [[min_distance]], uint primitive [[primitive_id]], uint geometry [[geometry_id]], uint of_geometry [[geometry_intersection_function_table_offset]], float3 origin [[origin]], \
+    float3 direction [[direction]], OF_INSTANCE bool opaque [[opaque]], float to [[max_distance]], ray_data Load &load [[payload]], device const float4 *spheres [[buffer(0)]], constant uint *starts [[buffer(30)]]
+#define BALL(COUNTS, FURTHER) { NUMBERS FoundAt f = meet(origin, direction, from, to, spheres[starts[8 * instance + geometry] + primitive], FURTHER); \
+    if (f.counts) f.counts = note(load, 2, primitive, geometry, instance, user, of_instance + of_geometry, opaque ? 3 : 2, far, float2(0), f.distance, COUNTS); return f; }
+[[intersection(bounding_box, ALL_TAGS)]] FoundAt ball(OF_BOX) BALL(true, true)
+[[intersection(bounding_box, ALL_TAGS)]] FoundAt even_ball(OF_BOX) BALL(primitive % 2 == 0, true)
+[[intersection(bounding_box, ALL_TAGS)]] FoundAt no_ball(OF_BOX) BALL(false, true)
+[[intersection(bounding_box, ALL_TAGS)]] FoundAt first_ball(OF_BOX) BALL(true, false)
+#define WITH_TABLE , Table table
+#else
+#define WITH_TABLE
+#endif
+
 #if ARGUMENT
+#if WAY == 2
+struct Arguments { uint something; Scene scene; Table table; };
+#define GET_SCENE arguments.scene, arguments.table
+#else
 struct Arguments { uint something; Scene scene; };
-#define SCENE constant Arguments &arguments [[buffer(3)]]
 #define GET_SCENE arguments.scene
+#endif
+#define SCENE constant Arguments &arguments [[buffer(3)]]
+#elif WAY == 2
+#define SCENE Scene scene [[buffer(3)]], Table table [[buffer(6)]]
+#define GET_SCENE scene, table
 #else
 #define SCENE Scene scene [[buffer(3)]]
 #define GET_SCENE scene
 #endif
 
-static uint check(float4x3 to_object, float4x3 to_world, float3 at, thread float3 &object) {
-    object = to_object * float4(at, 1);
-    return distance(to_world * float4(object, 1), at) < 2e-2 ? 0 : 1u << 30;
-}
-
-static Hit send(device const Ray &from, constant Params &p, Scene scene, device const float4 *spheres, device const uint *starts) {
+static Hit send(device const Ray &from, constant Params &p, Scene scene WITH_TABLE, device const float4 *spheres, device const uint *starts) {
     const ray r(float3(from.origin), float3(from.direction), from.t_min, from.t_max);
     Hit h = {uint4(0), uint4(0), uint4(0)};
-#if WAY == 0
+#if WAY != 1
 #if INSTANCED
     intersector<triangle_data, world_space_data, TAGS> with;
 #else
@@ -73,7 +142,16 @@ static Hit send(device const Ray &from, constant Params &p, Scene scene, device 
     with.force_opacity(static_cast<forced_opacity>(p.opacity));
     with.set_triangle_front_facing_winding(static_cast<winding>(p.winding));
     with.accept_any_intersection(p.any != 0);
+#if WAY == 2
+    Load load = {uint4(0), float2(0), 0, 0, 0, 0};
 #if INSTANCED
+    const auto hit = with.intersect(r, scene, p.mask, table, load);
+#else
+    const auto hit = with.intersect(r, scene, table, load);
+#endif
+    h.b.zw = uint2(load.asked, load.sum);
+    h.c.w = load.wrong ? 1u << 30 : 0;
+#elif INSTANCED
     const auto hit = with.intersect(r, scene, p.mask);
 #else
     const auto hit = with.intersect(r, scene);
@@ -83,8 +161,16 @@ static Hit send(device const Ray &from, constant Params &p, Scene scene, device 
     h.b.xy = as_type<uint2>(hit.triangle_barycentric_coord);
     float3 object = r.origin + hit.distance * r.direction;
 #if INSTANCED
+    const uint instance = hit.instance_id;
     h.b.zw = uint2(hit.instance_id, hit.user_instance_id);
-    h.c.w = check(hit.world_to_object_transform, hit.object_to_world_transform, object, object);
+    h.c.w |= check(hit.world_to_object_transform, hit.object_to_world_transform, object, object);
+#else
+    const uint instance = 0;
+#endif
+#if WAY == 2
+    h.c.w |= min(load.asked, 0xffffu);
+    if (all(load.who == uint4(uint(hit.type), hit.primitive_id, hit.geometry_id, instance)) && load.distance == hit.distance &&
+        (hit.type != intersection_type::triangle || all(load.at == hit.triangle_barycentric_coord))) h.c.w |= 1 << 16;
 #endif
     h.c.xyz = as_type<uint3>(object);
 #else
@@ -167,6 +253,7 @@ kernel void push(device const packed_float3 *from [[buffer(0)]], device packed_f
     to[i] = float3(from[i]) + float3(0, 0, 100);
 }
 
+#if WAY == 0
 kernel void speed(device const Ray *rays [[buffer(0)]], device uint *out [[buffer(1)]], SCENE, uint2 at [[thread_position_in_grid]]) {
     const uint i = at.y * 1024 + at.x;
 #if INSTANCED
@@ -179,6 +266,7 @@ kernel void speed(device const Ray *rays [[buffer(0)]], device uint *out [[buffe
     const auto hit = with.intersect(ray(float3(rays[i].origin), float3(rays[i].direction), rays[i].t_min, rays[i].t_max), GET_SCENE);
     out[i] = hit.type == intersection_type::none ? 0 : hit.primitive_id + 1;
 }
+#endif
 )";
 
 struct Ray { float origin[3], t_min, direction[3], t_max; };
@@ -196,13 +284,13 @@ static Vec vec(const float *v) { return {v[0], v[1], v[2]}; }
 
 struct Triangle { float v[3][3]; };
 struct Sphere { float at[3], radius; };
-struct Geometry { std::vector<Triangle> triangles; std::vector<Sphere> spheres; bool opaque; };  // one of the two is empty
+struct Geometry { std::vector<Triangle> triangles; std::vector<Sphere> spheres; bool opaque; uint32_t offset = 0; };  // one of the two is empty
 using Part = std::vector<Geometry>;
 struct Matrix {  // four columns, as Metal has them
     float c[4][3];
     Vec operator()(Vec p) const { return vec(c[0]) * p.x + vec(c[1]) * p.y + vec(c[2]) * p.z + vec(c[3]); }
 };
-struct Instance { Matrix to_world; uint32_t options, mask, user; int part; };  // part -1: none
+struct Instance { Matrix to_world; uint32_t options, mask, user; int part; uint32_t offset = 0; };  // part -1: none
 struct World { std::vector<Part> parts; std::vector<Instance> instances; bool wide = false; };  // without instances: the first part as it is
 
 @protocol NMDriverDevice <MTLDevice>
@@ -236,6 +324,11 @@ static id<MTLDevice> device() {
     const io_service_t port = found ? IOIteratorNext(found) : 0;
     return port ? (id<MTLDevice>)[(id<NMDriverDevice>)[NSClassFromString(@"NMAdrenoMetalDevice") alloc] initWithAcceleratorPort:port] : nil;
 }
+static void save(id<MTLLibrary> library, NSString *name) {
+    const char *where = getenv("NM_TEST_SAVE");
+    if (!library || !where || !*where || ![(id)library respondsToSelector:@selector(serializeToURL:error:)]) return;
+    [(id<MTLDynamicLibrary>)library serializeToURL:[NSURL fileURLWithPath:[@(where) stringByAppendingPathComponent:[name stringByAppendingString:@".metallib"]]] error:nil];
+}
 static void finish(id<MTLCommandBuffer> cb, const char *what) {
     [cb commit];
     [cb waitUntilCompleted];
@@ -256,13 +349,15 @@ struct Thing {
     Matrix to_world;
     Vec to_part[3];            // the rows of the inverse of the matrix without its last column
     bool mirrored = false, opaque = false;
-    uint32_t primitive = 0, geometry = 0, instance = 0, user = 0, options = 0, mask = ~0u;
+    uint32_t primitive = 0, geometry = 0, instance = 0, user = 0, options = 0, mask = ~0u, place = 0;  // of its function in a table
     Vec in_part(Vec p, bool place) const {
         if (place) p = p - vec(to_world.c[3]);
         return {dot(to_part[0], p), dot(to_part[1], p), dot(to_part[2], p)};
     }
 };
-struct Meeting { const Thing *with; double t, slack; bool clockwise; };  // slack: how far off floats may put it
+// slack: how far off floats may put it. Not sure: so near to an edge or to the silhouette that floats may decide otherwise.
+// other: where they may see it as well, for a sphere with one side of it at t_min.
+struct Meeting { const Thing *with; double t, slack; bool clockwise, sure; double other; };
 
 static std::vector<Thing> things(const World &w) {
     std::vector<Thing> all;
@@ -283,6 +378,7 @@ static std::vector<Thing> things(const World &w) {
         for (uint32_t g = 0; g < part.size(); ++g) {
             t.geometry = g;
             t.opaque = n.options & 4 ? true : n.options & 8 ? false : part[g].opaque;
+            t.place = n.offset + part[g].offset;
             t.sphere = false;
             for (uint32_t k = 0; k < part[g].triangles.size(); ++k) {
                 t.primitive = k, t.triangle = &part[g].triangles[k];
@@ -302,27 +398,40 @@ static std::vector<Thing> things(const World &w) {
 // A triangle from the signs of three volumes; a sphere from the point of the ray that is nearest to its centre.
 static bool meets(const Thing &t, const Ray &r, Meeting *m) {
     const Vec origin = vec(r.origin), d = vec(r.direction);
-    *m = {&t, -1, 0, false};
+    *m = {&t, -1, 0, false, true, NAN};
     Vec normal, along = d;
+    double inside, other = NAN;  // how far from the edge
+    const auto noise = [&](Vec from, double distance) { return 3e-5 * (1 + length(from) + distance); };
     if (t.sphere) {
         const Vec from = t.in_part(origin, true);
         along = t.in_part(d, false);
         const double nearest = dot(t.at - from, along) / dot(along, along), off = length(from + along * nearest - t.at);
-        if (off > t.radius) return false;
-        const double half = std::sqrt(t.radius * t.radius - off * off) / length(along);
+        inside = t.radius - off;
+        const double half = std::sqrt(std::max(0.0, t.radius * t.radius - off * off)) / length(along);
         m->t = nearest - half < r.t_min ? nearest + half : nearest - half;
+        other = 2 * nearest - m->t;
         normal = from + along * m->t - t.at;
+        const double doubt = noise(from, std::fabs(nearest) * length(along));
+        if (inside < -doubt) return false;
+        m->sure = inside > doubt;
     } else {
         const Vec p[3] = {t.v[0] - origin, t.v[1] - origin, t.v[2] - origin};
         const double w[3] = {dot(d, cross(p[1], p[2])), dot(d, cross(p[2], p[0])), dot(d, cross(p[0], p[1]))}, sum = w[0] + w[1] + w[2];
-        if (sum == 0 || ((w[0] < 0 || w[1] < 0 || w[2] < 0) && (w[0] > 0 || w[1] > 0 || w[2] > 0))) return false;
+        if (sum == 0) return false;
         m->t = dot(p[0] * w[0] + p[1] * w[1] + p[2] * w[2], d) / sum / dot(d, d);
         // Seen from the origin of the ray, with x to the right, y up and z ahead; the matrix of an instance does not change its sides.
         m->clockwise = (sum < 0) != t.mirrored;
         normal = cross(t.v[1] - t.v[0], t.v[2] - t.v[0]);
+        inside = INFINITY;
+        for (int i = 0; i < 3; ++i) inside = std::min(inside, w[i] / sum * length(normal) / length(t.v[(i + 1) % 3] - t.v[(i + 2) % 3]));
+        const double doubt = noise(origin, std::fabs(m->t) * length(d)) / std::max(1e-6, std::fabs(dot(normal, d)) / length(normal) / length(d));
+        if (inside < -doubt) return false;
+        m->sure = inside > doubt;
     }
     const double steep = std::max(1e-6, std::fabs(dot(normal, along)) / length(normal) / length(along));
     m->slack = 1e-4 * (1 + std::fabs(m->t)) + 3e-5 * (1 + length(origin) + m->t * length(d)) / steep / length(d);
+    if (std::fabs(std::min(m->t, other) - r.t_min) < m->slack) m->other = other;  // NAN for a triangle
+    if (!std::isnan(m->other)) m->sure = false;
     return true;
 }
 
@@ -371,6 +480,7 @@ static Built build_part(id<MTLCommandBuffer> cb, const Part &part, Way way = Way
             b.data.push_back(d.boundingBoxBuffer = boxes_of(g.spheres));
             d.boundingBoxCount = g.spheres.size();
             d.opaque = g.opaque;
+            d.intersectionFunctionTableOffset = g.offset;
             [geometries addObject:d];
             continue;
         }
@@ -390,6 +500,7 @@ static Built build_part(id<MTLCommandBuffer> cb, const Part &part, Way way = Way
         d.vertexStride = 12;
         d.triangleCount = g.triangles.size();
         d.opaque = g.opaque;
+        d.intersectionFunctionTableOffset = g.offset;
         b.data.push_back(vertices);
         [geometries addObject:d];
     }
@@ -413,12 +524,12 @@ static void put_instances(id<MTLBuffer> to, const World &w, const std::vector<Bu
         for (int c = 0; c < 4; ++c) matrix.columns[c] = MTLPackedFloat3Make(n.to_world.c[c][0], n.to_world.c[c][1], n.to_world.c[c][2]);
         if (byHandle) {
             MTLIndirectAccelerationStructureInstanceDescriptor d{};
-            d.transformationMatrix = matrix, d.options = n.options, d.mask = n.mask, d.userID = n.user;
+            d.transformationMatrix = matrix, d.options = n.options, d.mask = n.mask, d.userID = n.user, d.intersectionFunctionTableOffset = n.offset;
             if (n.part >= 0) d.accelerationStructureID = parts[n.part].structure.gpuResourceID;
             ((MTLIndirectAccelerationStructureInstanceDescriptor *)to.contents)[i] = d;
         } else {
             MTLAccelerationStructureUserIDInstanceDescriptor d{};
-            d.transformationMatrix = matrix, d.options = n.options, d.mask = n.mask, d.userID = n.user;
+            d.transformationMatrix = matrix, d.options = n.options, d.mask = n.mask, d.userID = n.user, d.intersectionFunctionTableOffset = n.offset;
             d.accelerationStructureIndex = n.part < 0 ? ~0u : n.part;
             ((MTLAccelerationStructureUserIDInstanceDescriptor *)to.contents)[i] = d;
         }
@@ -463,11 +574,17 @@ static Built build_instances(id<MTLCommandBuffer> cb, const World &w, const std:
 
 enum Stage { kKernel, kFragment, kVertex };
 static const char *const kStages[] = {"kernel", "fragment function", "vertex function"};
+// The intersection functions: what is in a table, by its places
+enum Function { kNone, kOpaque, kOdd, kEven, kNever, kFirst, kBall, kEvenBall, kNoBall, kFirstBall };
+using Rules = std::vector<Function>;
+static const char *const kWays[] = {"intersector", "intersection_query", "intersector with functions"};
 struct Kind {
-    int query;  // else intersector
+    int way;  // of kWays
     bool instanced = false, argument = false, extended = false;
     Stage stage = kKernel;
-    int key() const { return query | instanced << 1 | argument << 2 | extended << 3 | int(stage) << 4; }
+    const Rules *rules = nullptr;  // null: no table
+    id<MTLIntersectionFunctionTable> table = nil;  // with these rules; nil: a new one
+    int key() const { return way | instanced << 2 | argument << 3 | extended << 4 | int(stage) << 5; }
 };
 static id<MTLLibrary> library(const Kind &k) {
     static std::map<int, id<MTLLibrary>> made;
@@ -476,10 +593,65 @@ static id<MTLLibrary> library(const Kind &k) {
     if (const auto it = made.find(of.key()); it != made.end()) return it->second;
     NSError *e = nil;
     MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-    options.preprocessorMacros = @{@"WAY": @(k.query), @"INSTANCED": @(int(k.instanced)), @"ARGUMENT": @(int(k.argument)), @"EXTENDED": @(int(k.extended))};
+    options.preprocessorMacros = @{@"WAY": @(k.way), @"INSTANCED": @(int(k.instanced)), @"ARGUMENT": @(int(k.argument)), @"EXTENDED": @(int(k.extended))};
     id<MTLLibrary> library = [gDevice newLibraryWithSource:kSource options:options error:&e];
     if (!library) result(false, [NSString stringWithFormat:@"source, variant %d: %@", of.key(), e].UTF8String);
+    save(library, [NSString stringWithFormat:@"variant-%d", of.key()]);
     return made[of.key()] = library;
+}
+static id<MTLFunction> function(const Kind &k, Function which) {
+    static std::map<int, id<MTLFunction>> made;
+    Kind of = k;
+    of.stage = kKernel;
+    const int key = of.key() << 8 | which;
+    if (const auto it = made.find(key); it != made.end()) return it->second;
+    static NSString *const names[] = {nil, nil, @"odd", @"parity", @"never", @"first", @"ball", @"even_ball", @"no_ball", @"first_ball"};
+    MTLIntersectionFunctionDescriptor *d = [[MTLIntersectionFunctionDescriptor alloc] init];
+    d.name = names[which];
+    if (which == kEven) {
+        d.specializedName = @"even";
+        d.constantValues = [[MTLFunctionConstantValues alloc] init];
+        const uint32_t parity = 0;
+        [d.constantValues setConstantValue:&parity type:MTLDataTypeUInt atIndex:0];
+    }
+    NSError *e = nil;
+    id<MTLFunction> f = [library(k) newIntersectionFunctionWithDescriptor:d error:&e];
+    if (!f || f.functionType != MTLFunctionTypeIntersection) result(false, [NSString stringWithFormat:@"intersection function %@, variant %d: type %lu, %@", names[which], k.key(), (unsigned long)f.functionType, e].UTF8String);
+    return made[key] = f;
+}
+static MTLLinkedFunctions *linked(const Kind &k) {
+    if (k.way != 2) return nil;
+    NSMutableArray *all = [NSMutableArray array];
+    for (int which = kFirstBall; which >= kOdd; --which) if (id<MTLFunction> f = function(k, Function(which))) [all addObject:f];
+    MTLLinkedFunctions *l = [[MTLLinkedFunctions alloc] init];
+    l.functions = all;
+    return l;
+}
+// A table of the pipeline for these rules, with the buffers that its functions read, both not at the start of theirs
+static id<MTLIntersectionFunctionTable> table_for(const Kind &k, id pipeline, const Rules &rules, id<MTLBuffer> spheres, id<MTLBuffer> starts) {
+    const MTLRenderStages stage = k.stage == kVertex ? MTLRenderStageVertex : MTLRenderStageFragment;
+    MTLIntersectionFunctionTableDescriptor *d = [MTLIntersectionFunctionTableDescriptor intersectionFunctionTableDescriptor];
+    d.functionCount = rules.size();
+    id<MTLIntersectionFunctionTable> table = k.stage == kKernel ? [(id<MTLComputePipelineState>)pipeline newIntersectionFunctionTableWithDescriptor:d]
+                                                               : [(id<MTLRenderPipelineState>)pipeline newIntersectionFunctionTableWithDescriptor:d stage:stage];
+    if (!table) stop("table of intersection functions", nil);
+    for (size_t i = 0; i < rules.size(); ++i) {
+        if (rules[i] == kOpaque) [table setOpaqueTriangleIntersectionFunctionWithSignature:MTLIntersectionFunctionSignatureTriangleData atIndex:i];
+        if (rules[i] < kOdd) continue;
+        id<MTLFunction> f = function(k, rules[i]);
+        id<MTLFunctionHandle> handle = k.stage == kKernel ? [(id<MTLComputePipelineState>)pipeline functionHandleWithFunction:f] : [(id<MTLRenderPipelineState>)pipeline functionHandleWithFunction:f stage:stage];
+        if (!handle) stop("handle of an intersection function", nil);
+        [table setFunction:handle atIndex:i];
+    }
+    const auto moved = [](id<MTLBuffer> from) {
+        id<MTLBuffer> to = [gDevice newBufferWithLength:from.length + 256 options:MTLResourceStorageModeShared];
+        memset(to.contents, 0xff, 256);
+        memcpy((char *)to.contents + 256, from.contents, from.length);
+        return to;
+    };
+    [table setBuffer:moved(spheres) offset:256 atIndex:0];
+    [table setBuffer:moved(starts) offset:256 atIndex:30];
+    return table;
 }
 static id<MTLComputePipelineState> kernel(const Kind &k, NSString *name) {
     static std::map<std::string, id<MTLComputePipelineState>> made;
@@ -487,7 +659,10 @@ static id<MTLComputePipelineState> kernel(const Kind &k, NSString *name) {
     if (const auto it = made.find(key); it != made.end()) return it->second;
     NSError *e = nil;
     id<MTLFunction> f = [library(k) newFunctionWithName:name];
-    id<MTLComputePipelineState> p = f ? [gDevice newComputePipelineStateWithFunction:f error:&e] : nil;
+    MTLComputePipelineDescriptor *d = [[MTLComputePipelineDescriptor alloc] init];
+    d.computeFunction = f;
+    d.linkedFunctions = linked(k);
+    id<MTLComputePipelineState> p = !f ? nil : k.way == 2 ? [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e] : [gDevice newComputePipelineStateWithFunction:f error:&e];
     if (!p) result(false, [NSString stringWithFormat:@"pipeline %@, variant %d: %@", name, k.key(), e].UTF8String);
     return made[key] = p;
 }
@@ -498,6 +673,7 @@ static id<MTLRenderPipelineState> renderer(const Kind &k) {
     MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
     d.vertexFunction = [library(k) newFunctionWithName:k.stage == kVertex ? @"dot_of" : @"everything"];
     d.fragmentFunction = [library(k) newFunctionWithName:k.stage == kVertex ? @"dot_pixel" : @"pixel"];
+    if (MTLLinkedFunctions *l = linked(k)) k.stage == kVertex ? (void)(d.vertexLinkedFunctions = l) : (void)(d.fragmentLinkedFunctions = l);
     d.inputPrimitiveTopology = k.stage == kVertex ? MTLPrimitiveTopologyClassPoint : MTLPrimitiveTopologyClassTriangle;
     for (int i = 0; i < 3; ++i) d.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA32Uint;
     id<MTLRenderPipelineState> p = d.vertexFunction && d.fragmentFunction ? [gDevice newRenderPipelineStateWithDescriptor:d error:&e] : nil;
@@ -558,15 +734,16 @@ static id<MTLBuffer> encode_trace(id<MTLCommandBuffer> cb, const Kind &k, const 
     while (p.width * p.width < count) p.width *= 2;
     id<MTLBuffer> out = [gDevice newBufferWithLength:std::max(count, p.width * p.width) * sizeof(Hit) options:MTLResourceStorageModeShared];
     memset(out.contents, 0xff, out.length);
+    id pipeline = k.stage == kKernel ? (id)kernel(k, @"trace") : (id)renderer(k);
+    if (!pipeline) return nil;
+    id<MTLIntersectionFunctionTable> table = k.table ?: k.way == 2 && k.rules ? table_for(k, pipeline, *k.rules, rays.spheres, rays.starts) : nil;
     id<MTLBuffer> arguments = nil;
     if (k.argument) {
-        arguments = [gDevice newBufferWithLength:16 options:MTLResourceStorageModeShared];
-        const MTLResourceID handle = scene.structure.gpuResourceID;
-        memcpy((char *)arguments.contents + 8, &handle, 8);
+        arguments = [gDevice newBufferWithLength:24 options:MTLResourceStorageModeShared];
+        const MTLResourceID handles[2] = {scene.structure.gpuResourceID, table ? table.gpuResourceID : MTLResourceID{0}};
+        memcpy((char *)arguments.contents + 8, handles, 16);
     }
     if (k.stage == kKernel) {
-        id<MTLComputePipelineState> pipeline = kernel(k, @"trace");
-        if (!pipeline) return nil;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pipeline];
         [enc setBuffer:rays.buffer offset:0 atIndex:0];
@@ -574,6 +751,8 @@ static id<MTLBuffer> encode_trace(id<MTLCommandBuffer> cb, const Kind &k, const 
         [enc setBytes:&p length:sizeof(p) atIndex:2];
         if (arguments) [enc setBuffer:arguments offset:0 atIndex:3], [enc useResource:scene.structure usage:MTLResourceUsageRead];
         else [enc setAccelerationStructure:scene.structure atBufferIndex:3];
+        if (arguments && table) [enc useResource:table usage:MTLResourceUsageRead];
+        else if (k.way == 2) [enc setIntersectionFunctionTable:table atBufferIndex:6];
         [enc setBuffer:rays.spheres offset:0 atIndex:4];
         [enc setBuffer:rays.starts offset:0 atIndex:5];
         for (const Built &part : parts) [enc useResource:part.structure usage:MTLResourceUsageRead];
@@ -581,8 +760,6 @@ static id<MTLBuffer> encode_trace(id<MTLCommandBuffer> cb, const Kind &k, const 
         [enc endEncoding];
         return out;
     }
-    id<MTLRenderPipelineState> pipeline = renderer(k);
-    if (!pipeline) return nil;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:p.width height:p.width mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
@@ -601,6 +778,8 @@ static id<MTLBuffer> encode_trace(id<MTLCommandBuffer> cb, const Kind &k, const 
         [enc setFragmentBytes:&p length:sizeof(p) atIndex:2];
         if (arguments) [enc setFragmentBuffer:arguments offset:0 atIndex:3], [enc useResource:scene.structure usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
         else [enc setFragmentAccelerationStructure:scene.structure atBufferIndex:3];
+        if (arguments && table) [enc useResource:table usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        else if (k.way == 2) [enc setFragmentIntersectionFunctionTable:table atBufferIndex:6];
         [enc setFragmentBuffer:rays.spheres offset:0 atIndex:4];
         [enc setFragmentBuffer:rays.starts offset:0 atIndex:5];
         for (const Built &part : parts) [enc useResource:part.structure usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
@@ -609,6 +788,7 @@ static id<MTLBuffer> encode_trace(id<MTLCommandBuffer> cb, const Kind &k, const 
         [enc setVertexBuffer:rays.buffer offset:0 atIndex:0];
         [enc setVertexBytes:&p length:sizeof(p) atIndex:2];
         [enc setVertexAccelerationStructure:scene.structure atBufferIndex:3];
+        if (k.way == 2) [enc setVertexIntersectionFunctionTable:table atBufferIndex:6];
         [enc setVertexBuffer:rays.spheres offset:0 atIndex:4];
         [enc setVertexBuffer:rays.starts offset:0 atIndex:5];
         for (const Built &part : parts) [enc useResource:part.structure usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
@@ -635,30 +815,71 @@ static std::vector<Hit> gather(id<MTLBuffer> out, const Kind &k, size_t count) {
     return hits;
 }
 
+// What a table does with a thing that no other rule has decided about: whether it counts, and whether a function is asked
+static bool counts(const Kind &k, const Params &p, const Thing &x, bool *asked) {
+    const bool opaque = p.opacity ? p.opacity == 1 : x.opaque, odd = (x.primitive + x.geometry + x.instance) % 2 == 1;
+    *asked = false;
+    if (!x.sphere && opaque) return true;
+    if (k.way == 0) return !x.sphere;
+    if (k.way == 1) return x.sphere || odd;
+    const Function f = k.rules && x.place < k.rules->size() ? (*k.rules)[x.place] : kNone;
+    *asked = f >= kOdd;
+    switch (f) {
+        case kNone: case kOpaque: return !x.sphere;
+        case kOdd: return odd;
+        case kEven: return !odd;
+        case kEvenBall: return x.primitive % 2 == 0;
+        case kNever: case kNoBall: return false;
+        case kFirst: case kBall: case kFirstBall: return true;
+    }
+}
+
 static void compare(const char *name, const Kind &k, const World &w, const Rays &rays, const Params &p, const std::vector<Hit> &hits) {
     const uint32_t count = (uint32_t)hits.size();
-    uint32_t wrong = 0, close = 0, triangles = 0, spheres = 0;
+    const bool first = k.way == 2 && k.rules && std::find(k.rules->begin(), k.rules->end(), kFirst) != k.rules->end();  // it ends the search
+    uint32_t wrong = 0, triangles = 0, spheres = 0, asking = 0, sums = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const Hit &h = hits[i];
         const uint32_t type = h.type & 255;
         const bool front = h.type & 256;
-        // The nearest one that surely counts and the nearest one that may count: they differ where t_min or t_max is
+        // The nearest one that surely counts and the nearest one that may count: they differ where t_min, t_max or an edge is
         double nearest = INFINITY, maybe = INFINITY;
         const Meeting *named = nullptr;
+        bool namedAsked = false, doubt = false;
+        uint32_t asked = 0, sum = 0;
         for (const Meeting &m : rays.meetings[i]) {
             const Thing &x = *m.with;
             const bool isFront = m.clockwise == (p.winding == 0 && !(x.options & 2)), opaque = p.opacity ? p.opacity == 1 : x.opaque;
             if (!(x.mask & (w.instances.empty() ? ~0u : p.mask))) continue;
-            if (x.sphere ? !k.query : !(x.options & 1) && p.cull && (p.cull == 1) == isFront) continue;
-            if (!x.sphere && k.query && !opaque && (x.primitive + x.geometry + x.instance) % 2 == 0) continue;
-            if (m.t >= rays.all[i].t_min && m.t <= rays.all[i].t_max) nearest = std::min(nearest, m.t);
+            if (!x.sphere && !(x.options & 1) && p.cull && (p.cull == 1) == isFront) continue;
+            const bool sure = m.sure && m.t - m.slack > rays.all[i].t_min && m.t + m.slack < rays.all[i].t_max;
+            bool isAsked = false;
+            const bool good = counts(k, p, x, &isAsked);
+            if (isAsked) {
+                if (!sure) doubt = true;
+                ++asked;
+                sum += (x.primitive * 0x9e3779b1u) ^ (x.geometry * 0x85ebca77u) ^ (x.instance * 0xc2b2ae3du) ^ (x.place * 0x27d4eb2fu) ^ x.user ^ ((x.sphere ? 2u | opaque : isFront) << 30);
+            }
+            if (!good) continue;
+            if (sure) nearest = std::min(nearest, m.t);
             maybe = std::min(maybe, m.t);
-            if (type == (x.sphere ? 2 : 1) && h.primitive == x.primitive && h.geometry == x.geometry && (w.instances.empty() || h.instance == x.instance) && (x.sphere || front == isFront)) named = &m;
+            if (type == (x.sphere ? 2 : 1) && h.primitive == x.primitive && h.geometry == x.geometry && (w.instances.empty() || h.instance == x.instance) && (x.sphere || front == isFront)) named = &m, namedAsked = isAsked;
         }
         bool ok = type ? named != nullptr : nearest == INFINITY && h.type == 0;
+        if (!type && k.way == 2) {
+            // Nothing was hit, so nothing kept a function from being asked
+            if (!doubt) ok = ok && h.instance == asked && h.user == sum, ++sums, asking += asked != 0;
+            ok = ok && !(h.candidates >> 30);
+        }
         if (named) {
             const Thing &x = *named->with;
-            ok = std::fabs(named->t - h.distance) < named->slack && (p.any || h.distance < nearest + named->slack) && !(h.candidates >> 30) && (w.instances.empty() || h.user == x.user);
+            const double off = std::min(std::fabs(named->t - h.distance), std::fabs(named->other - h.distance));  // of the first one if the other is NAN
+            ok = off < named->slack && (p.any || first || h.distance < nearest + named->slack) && !(h.candidates >> 30) && (w.instances.empty() || h.user == x.user);
+            if (k.way == 2) {
+                const uint32_t calls = h.candidates & 0xffff;
+                if (namedAsked) ok = ok && calls && h.candidates >> 16 & 1, ++asking;
+                if (first && calls > 1) ok = false;
+            }
             const Vec hit = vec(rays.all[i].origin) + vec(rays.all[i].direction) * h.distance, there = x.in_part(hit, true);
             const double room = 1e-2 + named->slack * length(vec(rays.all[i].direction));
             const double shrink = length(x.to_part[0]) + length(x.to_part[1]) + length(x.to_part[2]);  // how much a distance may grow in the part
@@ -670,15 +891,16 @@ static void compare(const char *name, const Kind &k, const World &w, const Rays 
             ++(x.sphere ? spheres : triangles);
         }
         if (ok) continue;
-        if (++wrong <= 3)
-            printf("  ray %u: GPU type %u front %d distance %g instance %u (%u) geometry %u primitive %u coord %g %g candidates %x; CPU nearest %g or %g, the named one counts %d at %g\n", i, type, front,
-                   h.distance, h.instance, h.user, h.geometry, h.primitive, h.coord[0], h.coord[1], h.candidates, nearest, maybe, named != nullptr, named ? named->t : -1.0);
+        if (++wrong > 3) continue;
+        printf("  ray %u: GPU type %u front %d distance %g instance %u (%u) geometry %u primitive %u coord %g %g candidates %x; CPU nearest %g or %g, the named one counts %d at %g", i, type, front,
+               h.distance, h.instance, h.user, h.geometry, h.primitive, h.coord[0], h.coord[1], h.candidates, nearest, maybe, named != nullptr, named ? named->t : -1.0);
+        if (k.way == 2) printf(", %u functions to ask, sum %u, in doubt %d", asked, sum, doubt);
+        printf("\n");
     }
-    // A ray through the edge between two triangles may be decided differently by the hardware than by doubles.
-    if (wrong && wrong <= count / 1000) close = wrong, wrong = 0;
-    char text[400];
-    snprintf(text, sizeof(text), "%s, %s in a %s%s, cull %u, opacity %u, winding %u, any %u, mask %x: %u triangles and %u spheres hit by %u rays, %u wrong, %u at an edge", name,
-             k.query ? "intersection_query" : "intersector", kStages[k.stage], k.argument ? " with an argument buffer" : "", p.cull, p.opacity, p.winding, p.any, p.mask, triangles, spheres, count, wrong, close);
+    char text[500], more[100] = "";
+    if (k.way == 2) snprintf(more, sizeof(more), ", %u of them asked functions, %u sums compared", asking, sums);
+    snprintf(text, sizeof(text), "%s, %s in a %s%s, cull %u, opacity %u, winding %u, any %u, mask %x: %u triangles and %u spheres hit by %u rays%s, %u wrong", name,
+             kWays[k.way], kStages[k.stage], k.argument ? " with an argument buffer" : "", p.cull, p.opacity, p.winding, p.any, p.mask, triangles, spheres, count, more, wrong);
     result(!wrong, text);
 }
 
@@ -697,7 +919,7 @@ static void trace(const char *name, Kind k, const World &w, const Built &scene, 
     }
 }
 static void both(const char *name, const World &w, const Built &scene, const std::vector<Built> &parts, const Rays &rays, const std::vector<Params> &params) {
-    for (int query = 0; query < 2; ++query) trace(name, {query}, w, scene, parts, rays, params);
+    for (int way = 0; way < 2; ++way) trace(name, {way}, w, scene, parts, rays, params);
 }
 
 // ---- Things to look at
@@ -706,13 +928,13 @@ static Part soup(uint32_t geometries, uint32_t triangles, float place, float siz
     std::uniform_real_distribution<float> u(-1, 1);
     Part s;
     for (uint32_t g = 0; g < geometries; ++g) {
-        s.push_back({std::vector<Triangle>(triangles), {}, g % 2 == 0});
+        s.push_back({std::vector<Triangle>(triangles), {}, g % 2 == 0, g % 4});
         for (Triangle &t : s.back().triangles) {
             const float at[3] = {u(random) * place, u(random) * place, u(random) * place};
             for (auto &v : t.v) for (int c = 0; c < 3; ++c) v[c] = at[c] + u(random) * size;
         }
     }
-    if (spheres) s.insert(s.begin() + s.size() / 2, {{}, std::vector<Sphere>(spheres), false});
+    if (spheres) s.insert(s.begin() + s.size() / 2, {{}, std::vector<Sphere>(spheres), false, 4 + geometries % 4});
     if (spheres) for (Sphere &x : s[(s.size() - 1) / 2].spheres) x = {{u(random) * place, u(random) * place, u(random) * place}, size * (0.6f + 0.4f * u(random))};
     return s;
 }
@@ -729,6 +951,7 @@ static std::vector<Instance> places(uint32_t count, int parts, float reach, std:
         n.mask = plain ? 0xff : random() % 255 + 1;
         n.user = (uint32_t)random();
         n.part = !plain && random() % 12 == 0 ? -1 : int(random() % parts);
+        n.offset = 8 * (all.size() % 3);
         all.push_back(n);
     }
     return all;
@@ -853,6 +1076,118 @@ static void test_together(std::mt19937 &random) {
     if (first.error || second.error) stop("in one command buffer", first.error ?: second.error);
     compare("built and used in one command buffer", k, w, rays, kAll[0], gather(one, k, rays.all.size()));
     compare("used in the command buffer behind the build", k, w, rays, kAll[0], gather(two, k, rays.all.size()));
+}
+
+// ---- Tables of intersection functions
+
+// By the places that `soup` and `places` give: 8 for each kind of instance, the first four for triangles, the others for boxes
+static const Rules kMixed = {kOdd, kOdd, kEven, kNever, kBall, kBall, kEvenBall, kBall, kEven, kOdd, kOpaque, kNone, kEvenBall, kEvenBall, kBall, kNoBall,
+                             kNever, kNone, kOdd, kEven, kNoBall, kBall, kNone, kEvenBall};
+static Rules everywhere(Function triangle, Function box) {
+    Rules r;
+    for (int i = 0; i < 24; ++i) r.push_back(i % 8 < 4 ? triangle : box);
+    return r;
+}
+static void test_functions(std::mt19937 &random) {
+    const Part mixed = soup(3, 60, 3, 1.2f, random, 30);
+    const World plain{{mixed}, {}}, w{{mixed, soup(0, 0, 3, 1, random, 25), soup(2, 80, 3, 1, random), soup(1, 40, 2, 1, random, 20)}, places(60, 4, 12, random)};
+    const Rules never = everywhere(kNever, kNoBall), first = everywhere(kFirst, kFirstBall), none(24, kNone), half = everywhere(kOdd, kEvenBall);
+    const std::vector<Params> open = {{0, 2, 0, 0, 0xff}, {0, 0, 0, 0, 0xff}, {2, 2, 1, 0, 0xff}};
+    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
+    const std::vector<Built> parts = build_parts(cb, w);
+    const Built scene = build_instances(cb, w, parts);
+    finish(cb, "build");
+    const Rays alone = rays_for(plain, 2048, random), rays = rays_for(w, 4096, random);
+    const auto ask = [&](const char *name, Kind k, const std::vector<Params> &params, bool instances) {
+        k.way = 2;
+        if (instances) trace(name, k, w, scene, parts, rays, params);
+        else trace(name, k, plain, parts[0], {}, alone, params);
+    };
+    for (int instances = 0; instances < 2; ++instances) {
+        ask("no table", {2}, kFew, instances);
+        ask("functions that refuse everything", {2, false, false, false, kKernel, &never}, open, instances);
+        ask("functions that take half of it", {2, false, false, false, kKernel, &half}, kFew, instances);
+        ask("functions by offsets", {2, false, false, false, kKernel, &kMixed}, kAll, instances);
+        ask("functions that end the search", {2, false, false, false, kKernel, &first}, open, instances);
+        ask("a table of nothing", {2, false, false, false, kKernel, &none}, kFew, instances);
+        ask("functions by offsets", {2, false, true, false, kKernel, &kMixed}, kFew, instances);
+    }
+    for (const Stage stage : {kFragment, kVertex}) for (int instances = 0; instances < 2; ++instances) ask("functions by offsets", {2, false, false, false, stage, &kMixed}, kFew, instances);
+    ask("functions by offsets", {2, false, true, false, kFragment, &kMixed}, kFew, true);
+
+    // The functions in a table change between two uses of it
+    Kind k{2, true, false, false, kKernel, &never};
+    id<MTLComputePipelineState> pipeline = kernel(k, @"trace");
+    if (!pipeline) return;
+    k.table = table_for(k, pipeline, never, rays.spheres, rays.starts);
+    ask("a table before a change", k, {{0, 2, 0, 0, 0xff}}, true);
+    for (size_t i = 0; i < half.size(); ++i) [k.table setFunction:[pipeline functionHandleWithFunction:function(k, half[i])] atIndex:i];
+    k.rules = &half;
+    ask("a table after a change", k, {{0, 2, 0, 0, 0xff}}, true);
+}
+
+// ---- Every call that the header has for queries, each in a kernel of its own that is only compiled
+
+static NSString *const kCalls = @R"(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+inline float sum(float v) { return v; }
+inline float sum(float2 v) { return v.x + v.y; }
+inline float sum(float3 v) { return v.x + v.y + v.z; }
+inline float sum(float4x3 v) { return sum(v[0]) + sum(v[1]) + sum(v[2]) + sum(v[3]); }
+typedef intersection_query<QUERY> Query;
+typedef STRUCTURE Scene;
+#define TRY(NAME, CALL) kernel void NAME(Scene scene [[buffer(0)]], device float *out [[buffer(1)]], device const packed_float3 *in [[buffer(2)]], uint i [[thread_position_in_grid]]) { \
+    const ray r(float3(in[2 * i]), float3(in[2 * i + 1]), 0, INFINITY); intersection_params with; Query q(r, scene, with); float v = 0; while (q.next()) { CALL; } out[i] = v; }
+)";
+struct Call { const char *text; int needs; };  // 1: instances, 2: triangle_data, 4: curve_data
+static const Call kCandidates[] = {
+    {"v += float(uint(q.get_candidate_intersection_type()))", 0}, {"v += q.get_candidate_triangle_distance()", 0}, {"v += q.get_candidate_primitive_id()", 0}, {"v += q.get_candidate_geometry_id()", 0},
+    {"v += q.is_candidate_non_opaque_bounding_box()", 0}, {"v += sum(q.get_candidate_ray_origin())", 0}, {"v += sum(q.get_candidate_ray_direction())", 0}, {"v += q.get_candidate_primitive_data() != nullptr", 0},
+    {"v += float(uint(q.get_committed_intersection_type()))", 0}, {"v += q.get_committed_distance()", 0}, {"v += q.get_committed_primitive_id()", 0}, {"v += q.get_committed_geometry_id()", 0},
+    {"v += sum(q.get_committed_ray_origin())", 0}, {"v += sum(q.get_committed_ray_direction())", 0}, {"v += q.get_committed_primitive_data() != nullptr", 0},
+    {"v += sum(q.get_world_space_ray_origin())", 0}, {"v += sum(q.get_world_space_ray_direction())", 0}, {"v += q.get_ray_min_distance()", 0}, {"q.abort()", 0}, {"q.commit_triangle_intersection()", 0},
+    {"q.commit_bounding_box_intersection(1)", 0}, {"q.reset(r, scene, with)", 0}, {"v += float(uint(q.get_intersection_params().get_triangle_cull_mode()))", 0},
+    {"v += float(uint(q.get_intersection_params().get_forced_opacity()))", 0}, {"v += q.get_intersection_params().should_accept_any_intersection()", 0}, {"with.set_geometry_cull_mode(geometry_cull_mode::bounding_box); q.reset(r, scene, with)", 0},
+    {"with.set_opacity_cull_mode(opacity_cull_mode::opaque); q.reset(r, scene, with)", 0}, {"with.assume_geometry_type(geometry_type::triangle); q.reset(r, scene, with)", 0},
+    {"v += sum(q.get_candidate_triangle_barycentric_coord())", 2}, {"v += q.is_candidate_triangle_front_facing()", 2}, {"v += sum(q.get_committed_triangle_barycentric_coord())", 2}, {"v += q.is_committed_triangle_front_facing()", 2},
+    {"v += q.get_candidate_instance_id()", 1}, {"v += q.get_candidate_user_instance_id()", 1}, {"v += sum(q.get_candidate_object_to_world_transform())", 1}, {"v += sum(q.get_candidate_world_to_object_transform())", 1},
+    {"v += q.get_committed_instance_id()", 1}, {"v += q.get_committed_user_instance_id()", 1}, {"v += sum(q.get_committed_object_to_world_transform())", 1}, {"v += sum(q.get_committed_world_to_object_transform())", 1},
+    {"q.reset(r, scene, 5u, with)", 1}, {"v += is_null_instance_acceleration_structure(scene)", 1},
+    {"v += q.get_candidate_curve_distance()", 4}, {"v += q.get_candidate_curve_parameter()", 4}, {"v += q.get_committed_curve_parameter()", 4}, {"q.commit_curve_intersection()", 4},
+};
+static void test_calls() {
+    static const struct { const char *tags; int has; } kinds[] = {{"", 0}, {"triangle_data", 2}, {"instancing", 1}, {"triangle_data, instancing", 3}, {"triangle_data, curve_data, instancing", 7}};
+    int kind = 0, refused = 0, compiled = 0, unknown = 0;
+    for (const auto &tags : kinds) {
+        MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+        options.preprocessorMacros = @{@"QUERY": @(tags.tags), @"STRUCTURE": tags.has & 1 ? @"instance_acceleration_structure" : @"primitive_acceleration_structure"};
+        NSMutableString *all = [kCalls mutableCopy];
+        std::vector<std::pair<int, const char *>> calls;
+        for (const Call &c : kCandidates) {
+            if (c.needs & ~tags.has) continue;
+            calls.push_back({(int)calls.size(), c.text});
+            [all appendFormat:@"TRY(call%d, %s)\n", calls.back().first, c.text];
+        }
+        NSError *e = nil;
+        id<MTLLibrary> together = [gDevice newLibraryWithSource:all options:options error:&e];
+        save(together, [NSString stringWithFormat:@"calls-%d", kind++]);
+        for (const auto &[number, text] : calls) {
+            // A call that this version of the header does not have is no fault of the driver
+            id<MTLLibrary> library = together ?: [gDevice newLibraryWithSource:[kCalls stringByAppendingFormat:@"TRY(call%d, %s)\n", number, text] options:options error:&e];
+            if (!library) {
+                printf("  not in this Metal: <%s> %s: %s\n", tags.tags, text, e.localizedDescription.UTF8String);
+                ++unknown;
+                continue;
+            }
+            id<MTLComputePipelineState> p = [gDevice newComputePipelineStateWithFunction:[library newFunctionWithName:[NSString stringWithFormat:@"call%d", number]] error:&e];
+            ++(p ? compiled : refused);
+            if (!p) printf("  refused: <%s> %s: %s\n", tags.tags, text, e.localizedDescription.UTF8String);
+        }
+    }
+    result(!refused && compiled, [NSString stringWithFormat:@"calls of the header for queries: %d compiled, %d refused, %d not in this Metal", compiled, refused, unknown].UTF8String);
 }
 
 // ---- Rays per second
@@ -981,6 +1316,8 @@ int main() {
         test_refit(random);
         test_compaction(random);
         test_together(random);
+        test_calls();
+        test_functions(random);
 
         // Other ways to the same structure
         const Rays rays = rays_for(w, 4096, random);
@@ -992,22 +1329,25 @@ int main() {
         const Built indirect = build_instances(cb, w, parts, true);
         finish(cb, "indirect build");
         both("built from handles, with the number of instances in a buffer", w, indirect, parts, rays, kFew);
-        for (int query = 0; query < 2; ++query) trace("instances", {query, true, true}, w, scene, parts, rays, kFew);
+        for (int way = 0; way < 2; ++way) trace("instances", {way, true, true}, w, scene, parts, rays, kFew);
         for (const Stage stage : {kFragment, kVertex}) {
-            for (int query = 0; query < 2; ++query) {
+            for (int way = 0; way < 2; ++way) {
                 const World plain{{w.parts[0]}, {}};
-                trace("triangles and spheres", {query, false, false, false, stage}, plain, parts[0], {}, rays_for(plain, 1024, random), kFew);
-                trace("instances", {query, true, false, false, stage}, w, scene, parts, rays, kFew);
+                trace("triangles and spheres", {way, false, false, false, stage}, plain, parts[0], {}, rays_for(plain, 1024, random), kFew);
+                trace("instances", {way, true, false, false, stage}, w, scene, parts, rays, kFew);
             }
         }
         trace("instances", {0, true, true, false, kFragment}, w, scene, parts, rays, kFew);
         w.wide = true;
         for (Instance &n : w.instances) n.mask = 1u << random() % 32 | 1u << random() % 32;
+        const Rays others = rays_for(w, 4096, random);  // which know the new masks
         cb = [gQueue commandBuffer];
         const Built wide = build_instances(cb, w, parts);
         finish(cb, "build with 32 bits in each mask");
         // Only for an intersector: the tag extended_limits is none of those for a query
-        trace("masks of 32 bits", {0, true, false, true}, w, wide, parts, rays, {{0, 0, 0, 0, 0xffffffff}, {0, 0, 0, 0, 0xff00}, {0, 0, 0, 0, 0x80000000}, {0, 0, 0, 0, 0x12340000}, {0, 0, 0, 0, 0xff}});
+        const std::vector<Params> wideMasks = {{0, 0, 0, 0, 0xffffffff}, {0, 0, 0, 0, 0xff00}, {0, 0, 0, 0, 0x80000000}, {0, 0, 0, 0, 0x12340000}, {0, 0, 0, 0, 0xff}, {0, 0, 0, 0, 0}};
+        trace("masks of 32 bits", {0, true, false, true}, w, wide, parts, others, wideMasks);
+        trace("masks of 32 bits", {2, true, false, true, kKernel, &kMixed}, w, wide, parts, others, wideMasks);
 
         printf("%s: %d PASS, %d FAIL\n", gFailed ? "FAIL" : "all PASS", gPassed, gFailed);
         fflush(stdout);
