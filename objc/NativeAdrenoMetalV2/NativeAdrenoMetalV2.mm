@@ -185,6 +185,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "nm_gpu_times.h"
 #include "nm_icb.h"
 #include "nm_io.h"
+#include "nm_logic_op.h"
 #include "nm_ws_capture_skip.h"
 #include "nm_shcache_files.h"
 #include "nm_surface_sync.h"
@@ -52514,14 +52515,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (sampleCount != reqSampleCount) maskedSamples = maskedSamples == all ? (1u << sampleCount) - 1u : 0u;
     }
     BOOL logicOpEnabled = NO;
-    uint32_t logicOpCode = 3u; // Default COPY if logicOperation getter is unavailable
+    uint32_t logicOpCode = kNmLogicOpCopy;
     {
         SEL enSel = sel_registerName("isLogicOperationEnabled");
         SEL opSel = sel_registerName("logicOperation");
         if ([descriptor respondsToSelector:enSel] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, enSel)) {
             logicOpEnabled = YES;
             if ([descriptor respondsToSelector:opSel]) {
-                logicOpCode = (uint32_t)(((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, opSel) & 0xFu);
+                logicOpCode = nm_logic_op_of_metal(((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, opSel));
             }
         }
     }
