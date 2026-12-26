@@ -22382,7 +22382,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     if (!allocations || count == 0) return;
     NMV2_LOCK(self) {
         for (NSUInteger i = 0; i < count; ++i) {
-            if (allocations[i]) [_pending removeObject:allocations[i]];
+            if (allocations[i]) [_pending removeObject:nm_v2_icb_memory(allocations[i])];
         }
     }
 }
@@ -22392,6 +22392,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
     }
 }
 - (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation {
+    anAllocation = nm_v2_icb_memory(anAllocation);
     if (!anAllocation) return NO;
     NMV2_LOCK(self) {
         return [_pending containsObject:anAllocation];
