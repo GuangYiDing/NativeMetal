@@ -11,8 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #ifdef NM_AIR_HAS_MESA
@@ -6409,6 +6413,170 @@ static bool test_v25_global_addr_buffer_mask(struct ir3_compiler *ir3) {
     return true;
 }
 
+// The buffers (by their entry in the table of addresses) that the address of each global access in a NIR dump comes from. The text is
+// followed backwards from the address through every definition, both sides of a choice included.
+static std::vector<std::set<uint32_t>> bases_of_global_accesses(const std::string &nir) {
+    using Use = std::pair<uint32_t, std::string>; // %7.zw: 7, "zw"
+    const auto uses = [](const std::string &s) {
+        std::vector<Use> v;
+        for (size_t at = s.find('%'); at != std::string::npos; at = s.find('%', at + 1)) {
+            const size_t end = s.find_first_not_of("0123456789", at + 1);
+            Use u{static_cast<uint32_t>(std::strtoul(s.c_str() + at + 1, nullptr, 10)), ""};
+            if (end != std::string::npos && s[end] == '.') u.second = s.substr(end + 1, s.find_first_not_of("xyzw", end + 1) - end - 1);
+            v.push_back(u);
+        }
+        return v;
+    };
+    std::map<uint32_t, std::string> defs;
+    std::vector<Use> addresses;
+    std::istringstream lines(nir);
+    for (std::string line; std::getline(lines, line);) {
+        line = line.substr(0, line.find("//"));
+        const size_t eq = line.find(" = "), def = line.find('%');
+        const bool defines = eq != std::string::npos && def < eq;
+        const std::string right = defines ? line.substr(eq + 3) : line;
+        if (defines) defs[uses(line)[0].first] = right;
+        const std::vector<Use> used = uses(right);
+        if (right.find("@load_global") != std::string::npos && !used.empty()) addresses.push_back(used[0]);
+        if (right.find("@store_global") != std::string::npos && used.size() > 1) addresses.push_back(used[1]);
+    }
+    std::vector<std::set<uint32_t>> result;
+    for (const Use &address : addresses) {
+        std::set<Use> seen;
+        std::set<uint32_t> bases;
+        std::vector<Use> todo = {address};
+        while (!todo.empty()) {
+            const Use use = todo.back();
+            todo.pop_back();
+            if (!seen.insert(use).second || !defs.count(use.first)) continue;
+            const std::string &d = defs[use.first];
+            const std::vector<Use> used = uses(d);
+            if (d.find("@load_ubo") == std::string::npos) {
+                todo.insert(todo.end(), used.begin(), used.end());
+            } else if (used.size() > 1) { // (table, byte offset): two words for each buffer
+                const std::string &offset = defs[used[1].first];
+                const size_t hex = offset.find("0x");
+                if (hex == std::string::npos) continue;
+                const uint32_t word = static_cast<uint32_t>(std::strtoul(offset.c_str() + hex, nullptr, 16)) / 4u;
+                for (char c : use.second.empty() ? std::string("x") : use.second) bases.insert((word + static_cast<uint32_t>(std::string("xyzw").find(c))) / 2u);
+            }
+        }
+        result.push_back(bases);
+    }
+    return result;
+}
+
+// kernel void k(device uint *a, device uint *b, uint i) { device uint *p = i & 1 ? b + i : a + i; if (i & 2) *p += i; }
+// The pointer is made in one block and used in another. Buffers that are reached by their 64-bit address (global_addr_buffer_mask) must
+// keep the address on the way: without it the shader accesses the byte offset alone.
+static bool test_chosen_buffer_keeps_global_base(struct ir3_compiler *ir3) {
+    enum Shape { Selected, Merged, InLocal, InLocalArray };
+    static const char *const names[] = {"select", "phi", "local variable", "local array"};
+    bool good = true;
+    for (int shape = Selected; shape <= InLocalArray; ++shape) for (uint32_t mask = 1; mask < 4; ++mask) {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void(), ti1 = mb.t_int(1), ti32 = mb.t_int(32), tp = mb.t_ptr(ti32, 1);
+        const uint32_t tslots = mb.t_arr(tp, 2), tp_slots = mb.t_ptr(tslots, 0), tp_slot = mb.t_ptr(tp, 0);
+        const uint32_t fidx = mb.add_func("chosen_buffer_cs", mb.t_fn(tv, {tp, tp, ti32}), false);
+        const uint32_t u0 = mb.add_const_int(ti32, 0), u1 = mb.add_const_int(ti32, 1), u2 = mb.add_const_int(ti32, 2);
+        mb.begin_func_body(fidx, 6);
+        const std::vector<uint32_t> args = mb.mod.functions[fidx].arg_value_ids;
+        const auto op = [&](uint32_t bb, InstKind kind, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands) {
+            AirInst i{}; i.kind = kind; i.opcode = opcode; i.type_id = type; i.operands = std::move(operands);
+            return mb.emit(fidx, bb, i);
+        };
+        const auto gep = [&](uint32_t bb, uint32_t type, uint32_t element, std::vector<uint32_t> operands) {
+            AirInst i{}; i.kind = InstKind::Gep; i.type_id = type; i.aux_type_id = element; i.operands = std::move(operands);
+            return mb.emit(fidx, bb, i);
+        };
+        const auto store = [&](uint32_t bb, uint32_t ptr, uint32_t v) {
+            AirInst i{}; i.kind = InstKind::Store; i.type_id = tv; i.operands = {ptr, v};
+            mb.emit(fidx, bb, i, false);
+        };
+        const auto jump = [&](uint32_t bb, uint32_t to) {
+            AirInst i{}; i.kind = InstKind::Br; i.type_id = tv; i.br_true_bb = to;
+            mb.emit(fidx, bb, i, false);
+        };
+        const auto branch = [&](uint32_t bb, uint32_t cond, uint32_t yes, uint32_t no) {
+            AirInst i{}; i.kind = InstKind::Br; i.type_id = tv; i.br_is_cond = true; i.br_cond_val = cond; i.br_true_bb = yes; i.br_false_bb = no;
+            mb.emit(fidx, bb, i, false);
+        };
+        uint32_t local = 0;
+        if (shape >= InLocal) {
+            AirInst a{}; a.kind = InstKind::Alloca; a.type_id = tp_slots; a.aux_type_id = tslots;
+            local = mb.emit(fidx, 0, a);
+        }
+        const auto slot = [&](uint32_t bb, uint32_t index) { return gep(bb, tp_slot, tslots, {local, u0, index}); };
+        const uint32_t odd = op(0, InstKind::BinOp, 10, ti32, {args[2], u1});
+        const uint32_t is_b = op(0, InstKind::Cmp, 33, ti1, {odd, u0});
+        const uint32_t used = op(0, InstKind::Cmp, 33, ti1, {op(0, InstKind::BinOp, 10, ti32, {args[2], u2}), u0});
+        // Blocks: 0 -> 1 (b) or 2 (a) -> 3 -> 4 (use) or 5 (end). Without a branch the pointer is made in 3
+        const auto element = [&](uint32_t bb, uint32_t n) { return gep(bb, tp, ti32, {args[n], args[2]}); };
+        branch(0, is_b, 1, 2);
+        uint32_t made[2];
+        for (uint32_t bb = 1; bb < 3; ++bb) {
+            made[bb - 1] = element(bb, bb == 1 ? 1 : 0);
+            if (shape == InLocal) store(bb, slot(bb, u0), made[bb - 1]);
+            jump(bb, 3);
+        }
+        uint32_t p = 0;
+        if (shape == Merged) {
+            AirInst i{}; i.kind = InstKind::Phi; i.type_id = tp; i.phi = {{made[0], 1}, {made[1], 2}};
+            p = mb.emit(fidx, 3, i);
+        } else if (shape == InLocal) {
+            p = op(3, InstKind::Load, 0, tp, {slot(3, u0)});
+        } else {
+            const uint32_t a = element(3, 0), b = element(3, 1);
+            if (shape == Selected) {
+                p = op(3, InstKind::Select, 0, tp, {is_b, b, a});
+            } else {
+                store(3, slot(3, u0), a);
+                store(3, slot(3, u1), b);
+                p = op(3, InstKind::Load, 0, tp, {slot(3, odd)});
+            }
+        }
+        branch(3, used, 4, 5);
+        store(4, p, op(4, InstKind::BinOp, 0, ti32, {op(4, InstKind::Load, 0, ti32, {p}), args[2]}));
+        jump(4, 5);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 5, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "chosen_buffer_cs";
+        for (uint32_t n = 0; n < 3; ++n) {
+            AirArgMeta a{};
+            a.arg_index = n;
+            a.kind = n < 2 ? AirArgKind::Buffer : AirArgKind::ThreadPosInGrid;
+            if (n < 2) { a.location_index = n; a.has_location_index = true; a.access = 3; a.address_space = 1; a.type_size = 4; }
+            ep.inputs.push_back(a);
+        }
+        mb.mod.entries = {ep};
+
+        LoweringOptions opts;
+        opts.capture_nir = true;
+        opts.global_addr_buffer_mask = mask;
+        const LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, mb.mod.entries[0], opts);
+        std::string wrong;
+        if (res.status != NM_AIR_OK) wrong = "compile failed: " + res.error_detail;
+        const std::vector<std::set<uint32_t>> accesses = bases_of_global_accesses(res.nir_text);
+        if (wrong.empty() && accesses.size() < 2u) wrong = "no global load and store";
+        std::set<uint32_t> reached;
+        for (const std::set<uint32_t> &bases : accesses) {
+            if (bases.empty() && wrong.empty()) wrong = "an address has no base";
+            reached.insert(bases.begin(), bases.end());
+        }
+        for (uint32_t n = 0; n < 2; ++n) if (wrong.empty() && (mask >> n & 1u) && !reached.count(n)) wrong = "no address comes from buffer " + std::to_string(n);
+        if (wrong.empty()) continue;
+        std::fprintf(stderr, "[FAIL] chosen_buffer_keeps_global_base, %s, buffers by address 0x%x: %s\n", names[shape], mask, wrong.c_str());
+        if (std::getenv("NM_AIR_TEST_NIR")) std::fprintf(stderr, "%s\n", res.nir_text.c_str());
+        good = false;
+    }
+    if (good) std::printf("[PASS] chosen_buffer_keeps_global_base (select, phi, local variable, local array; buffer 0, 1 and both by address)\n");
+    return good;
+}
+
 static bool test_v26_cabi_max_const_and_dup_ubo_spec_guard() {
     NmAirCompiler *cc = nullptr;
     if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &cc) != NM_AIR_OK || !cc) {
@@ -8134,6 +8302,7 @@ int main() {
     if (!test_air_constant_metadata_and_refl_struct()) ++failures;
     if (!test_v24_opencl_constant_ptr_not_truncated(ir3)) ++failures;
     if (!test_v25_global_addr_buffer_mask(ir3)) ++failures;
+    if (!test_chosen_buffer_keeps_global_base(ir3)) ++failures;
     if (!test_v26_cabi_max_const_and_dup_ubo_spec_guard()) ++failures;
     if (!test_v26_disjoint_ior_and_narrow_rw_bindings(ir3)) ++failures;
     if (!test_v26_ubo_div_spec_and_wgs_div_spec(ir3)) ++failures;

@@ -741,6 +741,7 @@ private:
     struct LocalPtrSlot {
         nir_variable *base_id_var = nullptr;
         nir_variable *offset_var = nullptr;
+        nir_variable *va_var = nullptr;   // The base of a PtrKind::GlobalAddr, which is no property of the slot: each store can bring another
         nir_variable *null_var = nullptr;
         bool has_null_state = false;
         std::vector<PointerRef> bases;
@@ -2476,13 +2477,15 @@ private:
             return p;
         }
         nir_def *loaded_bo = lps.offset_var ? nir_load_var(&b_, lps.offset_var) : nir_imm_int(&b_, 0);
+        nir_def *loaded_va = lps.va_var && any_global(lps.bases) ? nir_load_var(&b_, lps.va_var) : nullptr;
         if (lps.bases.size() == 1u) {
             p = lps.bases[0];
             p.byte_offset = loaded_bo;
+            if (loaded_va) p.global_va = loaded_va;
             p.pointee_tid = ptid;
         } else {
             nir_def *bid = nir_load_var(&b_, lps.base_id_var);
-            p = build_selected_ptr_tree_rec(lps.bases, 0u, lps.bases.size(), bid, loaded_bo, ptid);
+            p = build_selected_ptr_tree_rec(lps.bases, 0u, lps.bases.size(), bid, loaded_bo, loaded_va, ptid);
         }
         if (lps.has_null_state && lps.null_var) {
             p.null_tex_cond = nir_load_var(&b_, lps.null_var);
@@ -2490,10 +2493,41 @@ private:
         return p;
     }
 
+    static bool any_global(const std::vector<PointerRef> &bases) {
+        return std::any_of(bases.begin(), bases.end(), [](const PointerRef &p) { return p.kind == PtrKind::GlobalAddr; });
+    }
+
+    // A pointer is one place, or a selection between places of different kinds. A selection keeps one byte offset for all of them,
+    // each place its own base. Three questions about the place that is selected when the shader runs: is it a 64-bit address,
+    // which base has it, and what is the whole address with the offset (zero if it is no address)?
+    nir_def *selected_is_global(const PointerRef &p) {
+        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
+            return nir_bcsel(&b_, p.sel_cond, selected_is_global(*p.sel_true), selected_is_global(*p.sel_false));
+        }
+        return nir_imm_bool(&b_, p.kind == PtrKind::GlobalAddr);
+    }
+    nir_def *selected_global_base(const PointerRef &p) {
+        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
+            return nir_bcsel(&b_, p.sel_cond, selected_global_base(*p.sel_true), selected_global_base(*p.sel_false));
+        }
+        if (p.kind != PtrKind::GlobalAddr || !p.global_va) return nir_imm_int64(&b_, 0);
+        return p.global_va->bit_size == 64 ? p.global_va : nir_u2u64(&b_, p.global_va);
+    }
+    nir_def *selected_global_va(const PointerRef &p) {
+        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
+            PointerRef t = *p.sel_true, f = *p.sel_false;
+            t.byte_offset = f.byte_offset = p.byte_offset;
+            nir_def *tv = selected_global_va(t), *fv = selected_global_va(f);
+            return nir_bcsel(&b_, p.sel_cond, tv, fv);
+        }
+        return p.kind == PtrKind::GlobalAddr ? effective_global_va(p) : nir_imm_int64(&b_, 0);
+    }
+
     bool store_local_ptr_slot(LocalPtrSlot &lps, const PointerRef &p, nir_def *cond) {
         if (!lps.base_id_var) {
             lps.base_id_var = create_temp_var(glsl_uint_type(), "lptr_bid");
             lps.offset_var = create_temp_var(glsl_uint_type(), "lptr_off");
+            lps.va_var = create_temp_var(glsl_uint64_t_type(), "lptr_va");
             lps.null_var = create_temp_var(glsl_bool_type(), "lptr_null");
         }
         if (!collect_ptr_active_bases(p, lps.bases)) {
@@ -2508,6 +2542,10 @@ private:
         }
         nir_def *poff = p.byte_offset ? p.byte_offset : nir_imm_int(&b_, 0);
         nir_def *pnull = eval_ptr_null_flag_rec(p);
+        if (lps.va_var && any_global(lps.bases)) {
+            nir_def *va = selected_global_base(p);
+            nir_store_var(&b_, lps.va_var, cond ? nir_bcsel(&b_, cond, va, nir_load_var(&b_, lps.va_var)) : va, 1);
+        }
         if (cond) {
             nir_def *old_bid = nir_load_var(&b_, lps.base_id_var);
             nir_def *old_off = nir_load_var(&b_, lps.offset_var);
@@ -2560,10 +2598,12 @@ private:
                                            size_t lo, size_t hi,
                                            nir_def *bid,
                                            nir_def *bo,
+                                           nir_def *gva,
                                            uint32_t pointee_tid) {
         if (lo + 1 >= hi) {
             PointerRef leaf = bases[lo];
             leaf.byte_offset = bo;
+            if (leaf.kind == PtrKind::GlobalAddr && gva) leaf.global_va = gva;
             if (pointee_tid) leaf.pointee_tid = pointee_tid;
             return leaf;
         }
@@ -2574,8 +2614,8 @@ private:
         sel.byte_offset = bo;
         sel.sel_cond = (lo + 1 == mid) ? nir_ieq_imm(&b_, bid, static_cast<int>(lo))
                                        : nir_ult_imm(&b_, bid, static_cast<int>(mid));
-        sel.sel_true = std::make_shared<PointerRef>(build_selected_ptr_tree_rec(bases, lo, mid, bid, nullptr, pointee_tid));
-        sel.sel_false = std::make_shared<PointerRef>(build_selected_ptr_tree_rec(bases, mid, hi, bid, nullptr, pointee_tid));
+        sel.sel_true = std::make_shared<PointerRef>(build_selected_ptr_tree_rec(bases, lo, mid, bid, nullptr, gva, pointee_tid));
+        sel.sel_false = std::make_shared<PointerRef>(build_selected_ptr_tree_rec(bases, mid, hi, bid, nullptr, gva, pointee_tid));
         return sel;
     }
 
@@ -5190,7 +5230,7 @@ private:
                 }
                 nir_def *elem_idx = nir_ushr_imm(&b_, off, 3);
                 out.is_ptr = true;
-                out.ptr = build_selected_ptr_tree_rec(elems, 0u, elems.size(), elem_idx, nir_imm_int(&b_, 0), ptid);
+                out.ptr = build_selected_ptr_tree_rec(elems, 0u, elems.size(), elem_idx, nir_imm_int(&b_, 0), nullptr, ptid);
                 return true;
             }
             if (!opts_.tier2_argbuf && ptr.kind == PtrKind::ArgumentBuffer && ptr.argbuf_fields && !ptr.argbuf_fields->empty()) {
@@ -12745,6 +12785,7 @@ private:
                 if (!lps.base_id_var) {
                     lps.base_id_var = create_temp_var(glsl_uint_type(), "lptr_bid");
                     lps.offset_var = create_temp_var(glsl_uint_type(), "lptr_off");
+                    lps.va_var = create_temp_var(glsl_uint64_t_type(), "lptr_va");
                     lps.null_var = create_temp_var(glsl_bool_type(), "lptr_null");
                 }
                 for (const auto &b : sum.bases) {
@@ -13092,12 +13133,8 @@ private:
                                            uint32_t pointee_tid) -> PointerRef {
             if (lo + 1 >= hi) {
                 PointerRef leaf = bases[lo];
-                if (leaf.kind == PtrKind::GlobalAddr && gva) {
-                    leaf.global_va = gva;
-                    leaf.byte_offset = nir_imm_int(&b_, 0);
-                } else {
-                    leaf.byte_offset = bo;
-                }
+                leaf.byte_offset = bo;
+                if (leaf.kind == PtrKind::GlobalAddr && gva) leaf.global_va = gva;
                 if (pointee_tid) leaf.pointee_tid = pointee_tid;
                 return leaf;
             }
@@ -13131,14 +13168,22 @@ private:
                 if (dv.ptr.null_tex_cond || dv.ptr.is_null_tex || dv.ptr.kind == PtrKind::Invalid) {
                     ss.has_null_state = true;
                 }
-                nir_store_var(&b_, ss.var, dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
+                // The address of a global pointer holds its byte offset already, so none is kept next to it. A selection can
+                // have global pointers among its places: whoever loads the slot finds their address here as well.
+                nir_def *slot_offset = dv.ptr.byte_offset ? dv.ptr.byte_offset : nir_imm_int(&b_, 0);
                 if (ss.global_va_var) {
-                    if (dv.ptr.kind == PtrKind::GlobalAddr) {
-                        nir_store_var(&b_, ss.global_va_var, effective_global_va(dv.ptr), 1);
-                    } else if (dv.ptr.kind == PtrKind::Invalid) {
+                    if (dv.ptr.kind == PtrKind::Invalid) {
                         nir_store_var(&b_, ss.global_va_var, nir_imm_int64(&b_, 0), 1);
+                    } else if (dv.ptr.kind == PtrKind::GlobalAddr) {
+                        nir_store_var(&b_, ss.global_va_var, effective_global_va(dv.ptr), 1);
+                        slot_offset = nir_imm_int(&b_, 0);
+                    } else if (std::vector<PointerRef> places; dv.ptr.kind == PtrKind::Selected &&
+                               collect_ptr_active_bases(dv.ptr, places) && any_global(places)) {
+                        nir_store_var(&b_, ss.global_va_var, selected_global_va(dv.ptr), 1);
+                        slot_offset = nir_bcsel(&b_, selected_is_global(dv.ptr), nir_imm_int(&b_, 0), slot_offset);
                     }
                 }
+                nir_store_var(&b_, ss.var, slot_offset, 1);
                 if (ss.base_id_var && !ss.multi_bases.empty()) {
                     nir_def *bid = nullptr;
                     if (!resolve_ptr_base_id(resolve_ptr_base_id, dv.ptr, ss.multi_bases, bid)) return false;
