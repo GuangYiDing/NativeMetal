@@ -1,0 +1,42 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Do two NMAdrenoMetal.bundle do the same? tools/compare-bundles <bundle> <bundle> [file with a Metal library]...
+# Compares the build tag, the functions, Objective-C methods and imports, and the machine code that each one's compiler makes for the Adreno
+# 829 of a fixed set of shaders: the library in the front end, and those of five frameworks of this macOS (or the files given). Bundles made by different compilers differ in every byte and must still pass. Needs the Command Line Tools; uses no GPU.
+set -euo pipefail
+export LC_ALL=C
+[ $# -ge 2 ] || { sed -n '3,7s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P); D=$(mktemp -d "${TMPDIR:-/tmp}/nm-compare.XXXXXX"); trap 'rm -rf "$D"' EXIT
+n=0; for b in "$1" "$2"; do
+    n=$((n + 1)); x="$b/Contents/MacOS/NMAdrenoMetal"; [ -f "$x" ] || { echo "$b is no NMAdrenoMetal.bundle" >&2; exit 2; }
+    cp "$x" "$D/$n.lib"
+    strings -a "$x" | grep -oE 'mesa-[0-9a-f]{40}[+0-9a-z-]*' | sort -u > "$D/$n.tag" || true
+    # Rust's symbols end in a hash of the compiler and its options; names of literals and blocks are the compiler's own counting
+    xcrun nm -U "$x" | cut -c18- | sed -E 's/17h[0-9a-f]{16}E/E/; s/Cs[0-9a-zA-Z]+_/Cs_/g; s/(\.llvm)?\.[0-9]+$//' | grep -E '^[TtS] ' |
+        grep -vE '(l_|ltmp|_OUTLINED|_block_|___|GCC_except|\.cold|\.isra|\.constprop)' | sort -u > "$D/$n.functions" || true
+    xcrun nm -u "$x" | sed 's/^ *//' | sort -u > "$D/$n.imports"
+done
+shift 2; bad=0
+verdict() { # <what> <file> <1: must be equal>
+    local a b; a=$(wc -l < "$D/1.$2" | tr -d ' '); b=$(wc -l < "$D/2.$2" | tr -d ' ')
+    if cmp -s "$D/1.$2" "$D/2.$2"; then echo "same       $1 ($a)"; return; fi
+    if [ "$3" = 1 ]; then echo "DIFFERENT  $1 ($a and $b)"; bad=1; else echo "differ     $1 ($a and $b; the compiler's inlining may do that)"; fi
+    diff "$D/1.$2" "$D/2.$2" | grep '^[<>]' | head -12 | sed 's/^/           /' || true
+}
+xcrun nm -gU "$D/1.lib" | cut -c18- | grep -E ' _nm|OBJC_CLASS' | sort -u > "$D/1.interface"; xcrun nm -gU "$D/2.lib" | cut -c18- | grep -E ' _nm|OBJC_CLASS' | sort -u > "$D/2.interface"
+grep -E '^t [-+]\[' "$D/1.functions" > "$D/1.methods" || true; grep -E '^t [-+]\[' "$D/2.functions" > "$D/2.methods" || true
+verdict "build tag" tag 1; verdict "exported functions and classes" interface 1; verdict "Objective-C methods" methods 1; verdict "imports" imports 0; verdict "all functions" functions 0
+if [ $# = 0 ]; then
+    # the bytes of the front end's own library, out of its header
+    perl -ne 'print pack("C*", map hex, /0x([0-9a-f]{2})/g) if /^ +0x/' "$ROOT/objc/NativeAdrenoMetalV2/nm_ycbcr_2p_metallib.h" > "$D/front_end.metallib"
+    set -- "$D/front_end.metallib"
+    L=/System/Library
+    for f in $L/Frameworks/{SceneKit,MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSMatrix,MetalPerformanceShaders.framework/Versions/A/Frameworks/MPSImage}.framework \
+        $L/PrivateFrameworks/{VectorKit,RenderBox}.framework; do f="$f/Versions/A/Resources/default.metallib"; [ ! -f "$f" ] || set -- "$@" "$f"; done
+fi
+xcrun clang++ -target arm64e-apple-macos27.0 -std=c++20 -O1 -I"$ROOT/cpp/air-to-nir/include" "$ROOT/tools/bundle_shaders.cpp" -o "$D/shaders"
+codesign --force --sign - --pagesize 4096 "$D/shaders" 2> /dev/null
+for k in 1 2; do "$D/shaders" "$D/$k.lib" "$@" > "$D/$k.shaders" || { echo "FAILED     bundle $k, after: $(tail -1 "$D/$k.shaders")"; bad=1; }; done
+echo "           $(grep -c ' code=' "$D/1.shaders" || true) shaders of $# libraries compiled, $(grep -c ' refused ' "$D/1.shaders" || true) refused"
+if grep -q ' code=' "$D/1.shaders"; then verdict "machine code of the shaders" shaders 1; else echo "FAILED     no shader was compiled"; bad=1; fi
+[ $bad = 0 ] && echo "PASS" || { echo "FAIL"; exit 1; }
