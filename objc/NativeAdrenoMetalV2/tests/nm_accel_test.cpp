@@ -4,6 +4,7 @@
 // nearest triangle comes from testing all of them with another formula. Build and run:
 //   c++ -std=c++20 -Wall -Wextra -I../../schema/include tests/nm_accel_test.cpp -o /tmp/nm_accel_test && /tmp/nm_accel_test
 #include "../nm_accel.h"
+#include "../nm_ray_switch.h"
 #include "../../../cpp/air-to-nir/tests/ray_model.hpp"
 
 #include <cstdio>
@@ -72,6 +73,7 @@ static Box walk(Built &b, const Triangles &t, uint32_t n, uint32_t nodes, std::s
             return box;
         }
         check(node.non_opaque() == !t[i].opaque && node.box_primitive() == t[i].box, "opaque or not, a box or not");
+        check(node.word[11] == t[i].table_offset, "the place in a table of functions");
         for (int k = 0; k < (t[i].box ? 2 : 3); ++k) check(node.vertex(static_cast<uint32_t>(k)) == corner(t[i], k), "the vertices of a leaf"), contain(box, corner(t[i], k));
         return box;
     }
@@ -207,7 +209,7 @@ static Triangles soup(uint32_t count, std::mt19937 &random, float place, float s
     for (uint32_t i = 0; i < count; ++i) {
         const float at[3] = {u(random) * place, u(random) * place, u(random) * place};
         for (auto &p : t[i].v) for (int c = 0; c < 3; ++c) p[c] = at[c] + u(random) * size;
-        t[i].primitive = i / 3, t[i].geometry = i % 3, t[i].opaque = i % 2;
+        t[i].primitive = i / 3, t[i].geometry = i % 3, t[i].opaque = i % 2, t[i].table_offset = i % 3 * 5 + 2;
     }
     return t;
 }
@@ -221,10 +223,10 @@ static void test_read() {
         NmAccelGeometry g;
         g.vertices = bytes(v), g.vertex_bytes = sizeof v, g.stride = 16, g.opaque = true;
         g.indices = wide ? bytes(i32) : bytes(i16), g.index_bytes = wide ? sizeof i32 : sizeof i16, g.index32 = wide;
-        g.count = 4;
+        g.count = 4, g.table_offset = 11;
         Triangles t;
         check(nm_accel_read(g, 7, &t) && t.size() == 4, "indexed triangles");
-        check(t[1].v[1][0] == 1 && t[1].v[1][1] == 1 && t[1].v[1][2] == 5 && t[1].v[2][1] == 1 && t[1].primitive == 1 && t[1].geometry == 7 && t[1].opaque, "an index");
+        check(t[1].v[1][0] == 1 && t[1].v[1][1] == 1 && t[1].v[1][2] == 5 && t[1].v[2][1] == 1 && t[1].primitive == 1 && t[1].geometry == 7 && t[1].opaque && t[1].table_offset == 11, "an index");
         check(nm_accel_is_active(t[0]) && nm_accel_is_active(t[1]) && !nm_accel_is_active(t[2]) && !nm_accel_is_active(t[3]), "indices and vertices outside of the buffers");
     }
     // Columns: x' = 2 y + 10, y' = 3 z + 20, z' = 4 x + 30, once by columns and once by rows
@@ -254,9 +256,9 @@ static void test_read() {
 
     const float b[] = {-1, -2, -3, 1, 2, 3, 99, 0, 0, 0, 5, -1, 5, 99, 7, 8, 9, 7, 8, 9}; // Stride 28
     g = {};
-    g.vertices = bytes(b), g.vertex_bytes = sizeof b, g.stride = 28, g.boxes = true, g.count = 4;
+    g.vertices = bytes(b), g.vertex_bytes = sizeof b, g.stride = 28, g.boxes = true, g.count = 4, g.table_offset = 12;
     t.clear();
-    check(nm_accel_read(g, 2, &t) && t.size() == 4 && t[0].box && t[0].v[0][2] == -3 && t[0].v[1][1] == 2 && t[0].geometry == 2 && t[2].primitive == 2, "boxes");
+    check(nm_accel_read(g, 2, &t) && t.size() == 4 && t[0].box && t[0].v[0][2] == -3 && t[0].v[1][1] == 2 && t[0].geometry == 2 && t[2].primitive == 2 && t[2].table_offset == 12, "boxes");
     check(nm_accel_is_active(t[0]) && !nm_accel_is_active(t[1]) && nm_accel_is_active(t[2]) && !nm_accel_is_active(t[3]), "a box that is none, one without a size and one outside of the buffer");
 }
 
@@ -281,7 +283,7 @@ static void test_refit(std::mt19937 &random) {
         for (NmAccelPrimitive &x : t) {
             const float by[3] = {u(random), u(random) + 1, u(random)};
             for (auto &v : x.v) for (int c = 0; c < 3; ++c) v[c] += by[c];
-            x.opaque = step != 1 && x.primitive % 2;
+            x.opaque = step != 1 && x.primitive % 2, x.table_offset = x.geometry * 7 + static_cast<uint32_t>(step);
         }
         uint32_t gone = 0;
         if (step == 2) for (size_t i = 0; i < t.size(); i += 7) t[i].v[1][1] = NAN, ++gone;
@@ -414,7 +416,17 @@ static void test_instances(std::mt19937 &random) {
     std::printf("instances, moved twice\n");
 }
 
+static void test_switch() {
+    check(!nm_ray_switch(nullptr, "Blender", nullptr) && !nm_ray_switch(nullptr, "Blender", "debug=0x14e -v") && !nm_ray_switch("", "Blender", ""), "no ray tracing for a program that nobody named");
+    check(nm_ray_switch("1", "Blender", nullptr) && !nm_ray_switch("0", "Blender", "nm-rt=Blender") && nm_ray_switch("yes", "Blender", "nm-rt=Blender"), "the environment comes first");
+    const char *const words = "-v nm-rt=VFXTool,Blender nm-x=1 xnm-rt=Other nm-rt=Third";
+    for (const char *name : {"VFXTool", "Blender", "Third"}) check(nm_ray_switch(nullptr, name, words), std::string("a program with a name in the boot words: ") + name);
+    for (const char *name : {"Other", "Blend", "Blender2", "VFXTool,Blender", "nm-x=1", "", "Third "}) check(!nm_ray_switch(nullptr, name, words), std::string("no program of the boot words: ") + name);
+    check(!nm_ray_switch(nullptr, nullptr, words) && !nm_ray_switch(nullptr, "a", "nm-rt=") && !nm_ray_switch(nullptr, "a", "nm-rt=,, b"), "boot words without names");
+}
+
 int main() {
+    test_switch();
     std::mt19937 random(829);
     for (uint32_t n : {0u, 1u, 2u, 3u, 4u, 7u, 8u, 9u, 10u, 15u, 16u, 17u, 33u, 64u, 65u, 200u, 3000u})
         test("soup of " + std::to_string(n), soup(n, random, 10, n > 100 ? 0.5f : 5.f), random, 20, n > 1000 ? 600 : 300);

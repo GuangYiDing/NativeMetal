@@ -14030,6 +14030,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     NMV2Function *_function;
     MTLFunctionType _functionType;
     NSString *_name;
+    uint32_t _intersectionNumber;  // in the pipeline that the handle is from (nm_v2_rt_function_number)
 }
 @end
 
@@ -23973,10 +23974,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
         }
         bundle.linkedFuncs.reserve(resolvedLinked.count);
+        uint32_t linkedNumber = 0u;
         for (NMV2Function *lf in resolvedLinked) {
             if (!bundle.appendLinkedFunction(lf, bundle.linkedFuncs, YES, error)) {
                 return NO;
             }
+            ++linkedNumber;
+            if (lf->_functionType == MTLFunctionTypeIntersection) bundle.linkedFuncs.back().intersection_function = linkedNumber;
         }
 
         NmAirCompileRequest req{};
@@ -26365,6 +26369,10 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     [self setVisibleFunctionTables:visibleFunctionTables withRange:range];
 }
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atIndex:(NSUInteger)index {
+    if (intersectionFunctionTable && nm_v2_rt_on()) {
+        [self _writeHandle:intersectionFunctionTable.gpuResourceID._impl expectedKind:kNMV2ArgBufVft atIndex:index];
+        return;
+    }
     if (intersectionFunctionTable) {
         nm_v2_oslog_err("argument encoder: setIntersectionFunctionTable non-nil atIndex=%lu unsupported (null handle written)",
                         (unsigned long)index);
@@ -26886,10 +26894,9 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     }
     return [_metallibData writeToURL:url options:NSDataWritingAtomic error:error];
 }
-// No intersection functions.
 - (id<MTLFunction>)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
                                                    error:(NSError **)error {
-    (void)descriptor;
+    if (nm_v2_rt_on()) return [self newFunctionWithDescriptor:descriptor error:error];
     if (error) {
         *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"intersection functions are unsupported");
     }
@@ -26898,6 +26905,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
                             completionHandler:(void (^)(id<MTLFunction> function, NSError *error))completionHandler {
     if (!completionHandler) return;
+    descriptor = nm_v2_async_argument(descriptor);
     dispatch_async(nm_v2_async_compile_queue(), ^{
         NSError *err = nil;
         id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descriptor error:&err];
@@ -27099,6 +27107,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     h->_function = fn;
     h->_functionType = fn->_functionType;
     h->_name = [fnSym copy];
+    h->_intersectionNumber = nm_v2_rt_function_number(_linkedFunctions, fn);
     return h;
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
@@ -27306,8 +27315,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 #endif
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
     (MTLIntersectionFunctionTableDescriptor *)descriptor {
-    (void)descriptor;
-    return nil;
+    return nm_v2_rt_new_table(_device, descriptor);
 }
 // Binary functions cannot be linked into an existing pipeline (supportsFunctionPointers == NO).
 - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
@@ -27402,6 +27410,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     h->_function = fn;
     h->_functionType = fn->_functionType;
     h->_name = [fnSym copy];
+    h->_intersectionNumber = nm_v2_rt_function_number(list, fn);
     return h;
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
@@ -27449,8 +27458,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:
                                         (MTLIntersectionFunctionTableDescriptor *)descriptor
                                                                          stage:(MTLRenderStages)stage {
-    (void)descriptor; (void)stage;
-    return nil;
+    (void)stage;
+    return nm_v2_rt_new_table(_device, descriptor);
 }
 // Binary functions cannot be linked into an existing pipeline (supportsFunctionPointersFromRender == NO).
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(id)functions
@@ -49155,6 +49164,9 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
                 fn->_functionType = MTLFunctionTypeVisible;
                 [lib->_externFunctionNames addObject:fnName];
                 break;
+            case NM_AIR_STAGE_INTERSECTION:
+                fn->_functionType = nm_v2_rt_on() ? MTLFunctionTypeIntersection : MTLFunctionTypeVisible;
+                break;
             default:                    fn->_functionType = MTLFunctionTypeVisible; break;
         }
         memcpy(fn->_bitCodeHash, funcs[i].sha256, 32);
@@ -54236,6 +54248,8 @@ static void nm_v2_register_spi_protocols(void) {
             {"NMV2ResourceGroup", "MTLResourceGroupSPI"},
             {"NMV2VisibleFunctionTable", "MTLResourceSPI"},
             {"NMV2VisibleFunctionTable", "MTLVisibleFunctionTableSPI"},
+            {"NMV2IntersectionFunctionTable", "MTLResourceSPI"},
+            {"NMV2IntersectionFunctionTable", "MTLIntersectionFunctionTableSPI"},
             {"NMV2ResidencySet", "MTLResidencySetSPI"},
         };
         for (const Entry &e : entries) {

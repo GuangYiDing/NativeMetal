@@ -131,6 +131,7 @@ static NSString *nm_v2_rt_read_descriptor(MTLAccelerationStructureDescriptor *de
     for (MTLAccelerationStructureGeometryDescriptor *one in all.geometryDescriptors) {
         NMV2RayGeometry g;
         g.geometry.opaque = one.opaque;
+        g.geometry.table_offset = (uint32_t)one.intersectionFunctionTableOffset;
         if ([one isKindOfClass:[MTLAccelerationStructureBoundingBoxGeometryDescriptor class]]) {
             MTLAccelerationStructureBoundingBoxGeometryDescriptor *d = (MTLAccelerationStructureBoundingBoxGeometryDescriptor *)one;
             g.geometry.boxes = true;
@@ -430,9 +431,110 @@ static NMV2Buffer *nm_v2_rt_argument(NMV2CommandBuffer *cb, id<MTLAccelerationSt
     return from ? from->_store : nil;
 }
 
-// The classes themselves have none of these: without the switch no program can have a structure to call them with. Those that bind a
-// structure of instances make the memory of its structures resident as well. A program has to do that itself with useResource, but
-// one that forgot it would read memory that the GPU does not have.
+// ---- Tables of intersection functions
+
+@implementation NMV2IntersectionFunctionTable
+@synthesize label = _label;
++ (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalIntersectionFunctionTable"; }
+- (id<MTLDevice>)device { return _device; }
+- (MTLResourceID)gpuResourceID { return MTLResourceID{_store.gpuAddress}; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (NSUInteger)allocatedSize { return _store.allocatedSize; }
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)heapOffset { return 0; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    (void)state;
+    return MTLPurgeableStateNonVolatile;
+}
+- (void)makeAliasable {}
+- (BOOL)isAliasable { return NO; }
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token { return [_store setOwnerWithIdentity:task_id_token]; }
+- (void)_write:(const void *)bytes size:(uint32_t)size at:(uint64_t)offset {
+    NMV2DeviceState *st = nm_v2_state(_device);
+    if (!st) return;
+    memcpy((uint8_t *)_store->_res.cpu_ptr + offset, bytes, size);
+    nm_v2_resource_mark_cpu_written_range(st->_dev, _store->_res.token_id, _store->_res.token_generation, _store->_res.token_kind, _store->_res.token_flags, offset, size);
+}
+- (void)_setNumber:(uint32_t)number atIndex:(NSUInteger)index {
+    if (index >= _count) return nm_v2_rt_error(nil, @"no such place in a table of intersection functions");
+    [self _write:&number size:4u at:sizeof(NmAccelTable) + index * 4u];
+}
+- (void)setFunction:(id<MTLFunctionHandle>)function atIndex:(NSUInteger)index {
+    NMV2FunctionHandle *handle = [(id)function isKindOfClass:[NMV2FunctionHandle class]] ? (NMV2FunctionHandle *)function : nil;
+    if (function && !(handle && handle->_intersectionNumber)) nm_v2_rt_error(nil, @"no handle of an intersection function");
+    [self _setNumber:handle ? handle->_intersectionNumber : 0u atIndex:index];
+}
+- (void)setFunctions:(const id<MTLFunctionHandle> [])functions withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setFunction:functions ? functions[i] : nil atIndex:range.location + i];
+}
+// A triangle without a function counts as hit, which is all that this function does.
+- (void)setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature atIndex:(NSUInteger)index {
+    (void)signature;
+    [self _setNumber:0u atIndex:index];
+}
+- (void)setOpaqueTriangleIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setOpaqueTriangleIntersectionFunctionWithSignature:signature atIndex:range.location + i];
+}
+// There are no curves that this one could meet.
+- (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature atIndex:(NSUInteger)index {
+    (void)signature;
+    [self _setNumber:0u atIndex:index];
+}
+- (void)setOpaqueCurveIntersectionFunctionWithSignature:(MTLIntersectionFunctionSignature)signature withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setOpaqueCurveIntersectionFunctionWithSignature:signature atIndex:range.location + i];
+}
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= NM_ACCEL_TABLE_BUFFERS) return nm_v2_rt_error(nil, @"no such buffer in a table of intersection functions");
+    NMV2Buffer *b = nm_v2_as_buffer(buffer);
+    const uint64_t address = b ? b.gpuAddress + offset : 0u;
+    _buffers[index] = b;
+    [self _write:&address size:8u at:offsetof(NmAccelTable, buffers) + index * 8u];
+}
+- (void)setBuffers:(const id<MTLBuffer> [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setBuffer:buffers ? buffers[i] : nil offset:offsets ? offsets[i] : 0u atIndex:range.location + i];
+}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
+    if (functionTable) nm_v2_rt_error(nil, @"no tables of visible functions");
+    [self setBuffer:nil offset:0u atIndex:bufferIndex];
+}
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> [])functionTables withBufferRange:(NSRange)bufferRange {
+    for (NSUInteger i = 0; i < bufferRange.length; ++i) [self setVisibleFunctionTable:functionTables ? functionTables[i] : nil atBufferIndex:bufferRange.location + i];
+}
+@end
+
+static id<MTLIntersectionFunctionTable> nm_v2_rt_new_table(id<MTLDevice> device, MTLIntersectionFunctionTableDescriptor *descriptor) {
+    if (!nm_v2_rt_on() || !descriptor || descriptor.functionCount > UINT32_MAX / 8u) return nil;
+    const NSUInteger count = descriptor.functionCount, length = sizeof(NmAccelTable) + std::max<NSUInteger>(count, 1u) * 4u;
+    NMV2Buffer *store = nm_v2_as_buffer([device newBufferWithLength:length options:MTLResourceStorageModeShared]);
+    NMV2DeviceState *st = store ? nm_v2_state(device) : nil;
+    if (!st || !store->_res.cpu_ptr) return nil;
+    memset(store->_res.cpu_ptr, 0, length);
+    const uint32_t places = (uint32_t)count;
+    memcpy((uint8_t *)store->_res.cpu_ptr + offsetof(NmAccelTable, count), &places, 4u);
+    nm_v2_rt_mark_written(st, store);
+    NMV2IntersectionFunctionTable *made = [[NMV2IntersectionFunctionTable alloc] init];
+    made->_device = device;
+    made->_store = store;
+    made->_count = count;
+    return made;
+}
+
+// What to bind in the place of a table: its memory. The command buffer keeps the table and so the buffers in it.
+static NMV2IntersectionFunctionTable *nm_v2_rt_table(NMV2CommandBuffer *cb, id<MTLIntersectionFunctionTable> table) {
+    NMV2IntersectionFunctionTable *from = [(id)table isKindOfClass:[NMV2IntersectionFunctionTable class]] ? (NMV2IntersectionFunctionTable *)table : nil;
+    if (table && !from) nm_v2_rt_error(cb, @"no table of intersection functions of this device");
+    if (from && cb) nm_v2_cb_retain_fast(cb, from);
+    return from;
+}
+
+// ---- Encoders
+
+// The classes themselves have none of these: without the switch no program can have a structure or a table to call them with. Those that
+// bind a structure of instances or a table make the memory of its structures and its buffers resident as well. A program has to do that
+// itself with useResource, but one that forgot it would read memory that the GPU does not have.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wobjc-protocol-method-implementation"
 @interface NMV2CommandBuffer (AccelerationStructure)
@@ -464,15 +566,7 @@ static NMV2Buffer *nm_v2_rt_argument(NMV2CommandBuffer *cb, id<MTLAccelerationSt
     NMV2Buffer *store = nm_v2_rt_argument(_cmdBuf, accelerationStructure);
     [self setBuffer:store offset:0u atIndex:bufferIndex];
     NSArray *parts = store ? nm_v2_rt_kept(store) : nil;
-    if (!parts.count || !_cmdBuf || !_cmdBuf->_batch) return;
-    static const char key = 0;
-    NSHashTable *done = objc_getAssociatedObject(self, &key);
-    if (!done) {
-        done = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
-        objc_setAssociatedObject(self, &key, done, OBJC_ASSOCIATION_RETAIN);
-    }
-    if ([done containsObject:parts]) return;
-    [done addObject:parts];
+    if (!parts.count || !_cmdBuf || !_cmdBuf->_batch || ![self _rtSeesFirst:parts]) return;
     // Not -useResource:, which looks for conflicts with each resource named before: there are none, the GPU never writes to these.
     if (!_declaredResources) _declaredResources = [[NSMutableArray alloc] init];
     for (id one in parts) {
@@ -484,6 +578,27 @@ static NMV2Buffer *nm_v2_rt_argument(NMV2CommandBuffer *cb, id<MTLAccelerationSt
         [_declaredResources addObject:entry];
         nm_v2_batch_use_resource(_cmdBuf->_batch, part->_res.token_id, part->_res.token_generation, part->_res.token_kind, part->_res.token_flags, nm_v2_compute_use_res_flag());
     }
+}
+// Once for each object and encoder: what is resident stays it to the end.
+- (BOOL)_rtSeesFirst:(id)object {
+    static const char key = 0;
+    NSHashTable *done = objc_getAssociatedObject(self, &key);
+    if (!done) {
+        done = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        objc_setAssociatedObject(self, &key, done, OBJC_ASSOCIATION_RETAIN);
+    }
+    if ([done containsObject:object]) return NO;
+    [done addObject:object];
+    return YES;
+}
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
+    [self setBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
+    if (!table || !_cmdBuf || !_cmdBuf->_batch) return;
+    for (NMV2Buffer *buffer : table->_buffers) if (buffer && [self _rtSeesFirst:buffer]) [self useResource:buffer usage:MTLResourceUsageRead];
+}
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
 }
 @end
 
@@ -503,6 +618,29 @@ static NMV2Buffer *nm_v2_rt_argument(NMV2CommandBuffer *cb, id<MTLAccelerationSt
 - (void)setTileAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
     [self setTileBuffer:nm_v2_rt_argument(_cmdBuf, accelerationStructure) offset:0u atIndex:bufferIndex];
 }
+- (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
+    [self setVertexBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
+    if (table) for (NMV2Buffer *buffer : table->_buffers) if (buffer) [self useResource:buffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+}
+- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setVertexIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
+}
+- (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
+    [self setFragmentBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
+    if (table) for (NMV2Buffer *buffer : table->_buffers) if (buffer) [self useResource:buffer usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+}
+- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setFragmentIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
+}
+- (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    NMV2IntersectionFunctionTable *table = nm_v2_rt_table(_cmdBuf, intersectionFunctionTable);
+    [self setTileBuffer:table ? table->_store : nil offset:0u atIndex:bufferIndex];
+}
+- (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setTileIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
+}
 @end
 
 @interface NMV2DeferredRenderCommandEncoder (AccelerationStructure)
@@ -516,6 +654,24 @@ static NMV2Buffer *nm_v2_rt_argument(NMV2CommandBuffer *cb, id<MTLAccelerationSt
 }
 - (void)setTileAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setTileAccelerationStructure:accelerationStructure atBufferIndex:bufferIndex]; }];
+}
+- (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexIntersectionFunctionTable:intersectionFunctionTable atBufferIndex:bufferIndex]; }];
+}
+- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setVertexIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
+}
+- (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentIntersectionFunctionTable:intersectionFunctionTable atBufferIndex:bufferIndex]; }];
+}
+- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setFragmentIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
+}
+- (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setTileIntersectionFunctionTable:intersectionFunctionTable atBufferIndex:bufferIndex]; }];
+}
+- (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> [])intersectionFunctionTables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) [self setTileIntersectionFunctionTable:intersectionFunctionTables ? intersectionFunctionTables[i] : nil atBufferIndex:range.location + i];
 }
 @end
 #pragma clang diagnostic pop
