@@ -210,7 +210,8 @@ step_rust() {
     for s in $PAC_IMPORTS; do p=${s#_}; p=${p#_}; p=${p#_}; r="$r --redefine-sym=$s=_nmb_pac_$p"; done
     # shellcheck disable=SC2086
     "$T/rust/lib/rustlib/$RUST_HOST/bin/rust-objcopy" $r "$a" "$OUT/lib/libnative_metal_v2_ffi.a"
-    xcrun nm -u "$OUT/lib/libnative_metal_v2_ffi.a" 2> /dev/null | sed 's/^ *//' | sort -u > "$OUT/logs/rust-imports.txt"
+    # The objects also carry rustc's bitcode. Apple's nm reads that first, does not know this newer LLVM, and then lists nothing at all.
+    xcrun nm --no-llvm-bc -u "$OUT/lib/libnative_metal_v2_ffi.a" | sed 's/^ *//' | sort -u > "$OUT/logs/rust-imports.txt"
     grep -q '^_nmb_pac_' "$OUT/logs/rust-imports.txt" || die "the imports of the Rust archive were not renamed"
     for s in $PAC_IMPORTS; do ! grep -qx -- "$s" "$OUT/logs/rust-imports.txt" || die "the Rust archive still imports $s"; done
 }
@@ -318,11 +319,12 @@ key() {
     } | shasum -a 256 | cut -c1-16
 }
 APPLE=$({ xcrun --sdk macosx --show-sdk-version; xcrun clang --version; } 2> /dev/null | tr '\n' ' ' || true)
-trap 'r=$?; [ $r = 0 ] || echo "build-bundle: stopped in the step $s; start again with the same command to go on from there" >&2' EXIT
+STEP=check
+trap 'r=$?; [ $r = 0 ] || echo "build-bundle: stopped in the step $STEP; start again with the same command to go on from there" >&2' EXIT
 for s in ${WANT:-$STEPS}; do
     k=$(key "$s"); done_file="$OUT/.done-$s"
     if [ -z "$WANT" ] && [ "$s" != check ] && [ "$(cat "$done_file" 2> /dev/null || true)" = "$k" ]; then say "$s: done before"; continue; fi
     case "$s" in check|fetch) rm -f "$done_file";; *) l=""; for x in $STEPS; do [ "$x" != "$s" ] || l=1; [ -z "$l" ] || rm -f "$OUT/.done-$x"; done;; esac # what is made of it is old now
-    t0=$(date +%s); say "$s"; "step_$s"; echo "$k" > "$done_file"; say "$s: $(( $(date +%s) - t0 )) s"
+    STEP=$s; t0=$(date +%s); say "$s"; "step_$s"; echo "$k" > "$done_file"; say "$s: $(( $(date +%s) - t0 )) s"
 done
 [ ! -d "$OUT/$NAME.bundle" ] || [ ! -f "$OUT/.done-bundle" ] || say "OK $OUT/$NAME.bundle"
