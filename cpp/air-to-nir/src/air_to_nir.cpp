@@ -6,6 +6,7 @@
 #include "air_to_nir/bindless_safe.h"
 #include "nm_words.hpp"
 #include "air_indirect_commands.hpp"
+#include "air_ray_query.hpp"
 #include "air_stage_in.hpp"
 #include "air_patch.hpp"
 
@@ -48,6 +49,7 @@ enum class PtrKind : uint8_t {
     PredicatedOff,
     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
+    RayQuery,    // An object intersection_query: metal_index is its number in rays_
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -70,6 +72,7 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::PredicatedOff: return "PredicatedOff";
         case PtrKind::GlobalAddr: return "GlobalAddr";
         case PtrKind::BufferArray: return "BufferArray";
+        case PtrKind::RayQuery: return "RayQuery";
     }
     return "Unknown";
 }
@@ -2254,6 +2257,8 @@ private:
     // carries "+noroprune", so the cache never mixes the two).
     std::unordered_set<uint32_t> written_ssbo_slots_;
     bool has_global_store_ = false;
+    std::unique_ptr<RayQueries> rays_;    // air_ray_call.inc
+    uint32_t intersector_ = UINT32_MAX;   // The one of rays_ that all calls of intersector share
     void note_device_write(const PointerRef &p) { written_ssbo_slots_.insert(p.desc_slot); }
     void note_global_write() { has_global_store_ = true; }
 
@@ -3987,6 +3992,18 @@ private:
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
                 mark_compact_slot_used(arg.location_index);
                 record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, arg, arg.location_index);
+                break;
+            }
+            case AirArgKind::AccelerationStructure: { // Only its address counts
+                if (!opts_.ray_tracing || arg.of_instances || entry_.stage != AirStage::Compute || !opts_.bindless || arg.location_index >= 31u)
+                    return fail_unsupported_arg(arg);
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::GlobalAddr;
+                av.ptr.metal_index = av.ptr.desc_slot = arg.location_index;
+                av.ptr.global_va = address_from_table(arg.location_index);
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                mark_compact_slot_used(arg.location_index);
+                record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
                 break;
             }
             case AirArgKind::VertexId:
@@ -8215,6 +8232,7 @@ private:
         return true;
     }
 #include "air_imageblock.inc"
+#include "air_ray_call.inc"
 
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
@@ -10069,6 +10087,8 @@ private:
                 return true;
             }
         }
+
+        if (is_ray_call(name)) return lower_ray_call(name, inst, args, out);
 
         // Contract 7 strict honesty: never silently drop an unsupported intrinsic!
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);

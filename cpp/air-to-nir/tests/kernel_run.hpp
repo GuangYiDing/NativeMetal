@@ -98,6 +98,9 @@ public:
     bool input_is_constant = false;   // Input 0 is a `constant` array of 64 KiB
     bool input_is_argbuf = false;     // Input 0 is a `device` argument buffer
     uint32_t global_buffers = 0;      // LoweringOptions::global_addr_buffer_mask
+    std::vector<uint32_t> structures; // Arguments primitive_acceleration_structure [[buffer(n)]], whose bytes are in memory
+    bool ray_tracing = false;         // LoweringOptions::ray_tracing
+    uint64_t rays_tested = 0, leaves_again = 0; // NirExec's, of the last run
     struct TextureArg { Texture texture; uint32_t access = 1; bool shader_write = true; }; // access: 0 sample, 1 read, 2 write, 3 read_write; shader_write: MTLTextureUsageShaderWrite
     std::vector<TextureArg> textures; // [[texture(n)]]; run() writes to them
     bool texture_levels = true;       // LoweringOptions::texture_level_slots
@@ -160,6 +163,20 @@ public:
         emit_void(c);
         return 0;
     }
+    // With types that Type has no name for: pointers and structures
+    uint32_t call_ids(const std::string &name, uint32_t ret_type, const Values &args, const Values &arg_types) {
+        if (!callees_.count(name)) callees_.emplace(name, mb_->add_func(name, mb_->t_fn(ret_type, arg_types), true));
+        return call(name, ret_type, args, {}, 0);
+    }
+    uint32_t structure_type(const Values &fields) {
+        auto it = structs_.find(fields);
+        return it != structs_.end() ? it->second : structs_[fields] = mb_->t_struct(fields);
+    }
+    uint32_t null(uint32_t type_id) {
+        auto it = nulls_.find(type_id);
+        return it != nulls_.end() ? it->second : nulls_[type_id] = mb_->add_const_null(type_id);
+    }
+    uint32_t void_type() const { return void_; }
     void call_void(const std::string &name, const Values &args, const std::vector<Type> &arg_types) { call(name, void_, args, arg_types, 0); }
     // A function that returns { first, second }, and one of the two.
     uint32_t call_pair(const std::string &name, Type first, Type second, const Values &args, const std::vector<Type> &arg_types) {
@@ -303,6 +320,7 @@ public:
         for (AirBasicBlock &b : mb_->mod.functions[fidx_].blocks)
             for (AirInst &i : b.insts) if (i.kind == InstKind::Phi && i.value_id == phi) i.phi[n].val_id = v;
     }
+    uint32_t structure(uint32_t n) const { return params_[params_.size() - (textures_in_heap ? 0 : textures.size()) - structures.size() + n]; }
     uint32_t texture(uint32_t n) const { return params_[params_.size() - textures.size() + n]; }
     uint32_t buffer(uint32_t n) const { return params_[n]; } // Pointer to element 0 of input n, then of output n - inputs
 
@@ -315,6 +333,8 @@ public:
         constants_.clear();
         callees_.clear();
         pairs_.clear();
+        structs_.clear();
+        nulls_.clear();
         void_ = mb_->t_void();
         build(in, out, body); // Constants and callees are numbered before the kernel's own values: the first pass only finds them
         build(in, out, body);
@@ -347,6 +367,7 @@ public:
         opts.tier2_argbuf = textures_in_heap;
         opts.stage_in = stage_in_from;
         opts.global_addr_buffer_mask = global_buffers;
+        opts.ray_tracing = ray_tracing;
         opts.capture_disasm = std::getenv("NM_AIR_TEST_ASM") != nullptr;
         opts.inspect_nir = [&](const nir_shader *n) {
             nir.reset(nir_shader_clone(nullptr, n));
@@ -373,6 +394,8 @@ public:
         }
         const bool finished = exec.run(nir.get());
         constant_buffers = exec.constant_buffers;
+        rays_tested = exec.rays_tested;
+        leaves_again = exec.leaves_again;
         if (!finished) throw std::runtime_error("not run: " + exec.error + "\n" + text(nir.get()));
         std::vector<Bytes> r;
         if (vertex) {
@@ -399,6 +422,8 @@ private:
     std::map<std::pair<Type, uint64_t>, uint32_t> constants_;
     std::map<std::string, uint32_t> callees_;
     std::map<std::pair<Type, Type>, uint32_t> pairs_;
+    std::map<Values, uint32_t> structs_;
+    std::map<uint32_t, uint32_t> nulls_;
     Values params_;
     AirEntryPointMeta entry_;
     uint32_t fidx_ = 0, block_ = 0, void_ = 0;
@@ -468,7 +493,7 @@ private:
         for (size_t i = 0; i < builtins.size(); ++i) params.push_back(type(I32));
         for (size_t i = 0; i < builtins3.size(); ++i) params.push_back(type(I32.of(3)));
         for (const StageInArg &a : stage_in) params.push_back(type(a.type));
-        for (size_t i = 0; i < textures.size() && !textures_in_heap; ++i) params.push_back(pointer(I8, 1));
+        for (size_t i = 0; i < structures.size() + (textures_in_heap ? 0 : textures.size()); ++i) params.push_back(pointer(I8, 1));
         fidx_ = mb_->add_func("k", mb_->t_fn(void_, params), false);
         mb_->mod.fast_math_enabled = fast_math;
         mb_->begin_func_body(fidx_, 1);
@@ -515,6 +540,11 @@ private:
             entry_.inputs.back().location_index = a.location;
             entry_.inputs.back().has_location_index = a.kind == AirArgKind::VertexInput;
             entry_.inputs.back().type_name = a.type_name;
+        }
+        for (uint32_t number : structures) {
+            entry_.inputs.push_back(make_buf_arg(n++, number, 1, 0, 0));
+            entry_.inputs.back().kind = AirArgKind::AccelerationStructure;
+            entry_.inputs.back().access = 1;
         }
         for (uint32_t i = 0; i < textures.size() && !textures_in_heap; ++i) {
             AirArgMeta a = make_sys_arg(n++, AirArgKind::Texture);

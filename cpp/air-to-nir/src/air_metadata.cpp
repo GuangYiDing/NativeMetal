@@ -157,6 +157,9 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool me
             arg.kind = AirArgKind::ArgumentBuffer;
         } else if (key == "air.visible_function_table") {
             arg.kind = AirArgKind::VisibleFunctionTable;
+        } else if (key == "air.primitive_acceleration_structure" || key == "air.instance_acceleration_structure") {
+            arg.kind = AirArgKind::AccelerationStructure;
+            arg.of_instances = key == "air.instance_acceleration_structure";
         } else if (key == "air.struct_type_info") {
             if (i < node.operands.size()) {
                 const uint32_t md_id = node.operands[i++];

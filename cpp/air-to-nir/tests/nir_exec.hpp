@@ -6,6 +6,7 @@
 #pragma once
 
 #include "air_to_nir_internal.hpp"
+#include "ray_model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -59,6 +60,8 @@ public:
     // mad rounds twice. sin and cos lose accuracy near their zeros.
     bool hardware = false;
     std::string error;
+    uint64_t rays_tested = 0; // How often a ray met a node (ray_model.hpp)
+    uint64_t leaves_again = 0; // How often a thread tested a triangle or box that it had tested before
     std::map<uint32_t, std::vector<uint32_t>> outputs; // Of a vertex shader, 4 words for each vertex, by VARYING_SLOT. The vertices are the lanes
 
     static constexpr uint32_t kSetStep = 1u << 20; // Between the slots of two descriptor sets
@@ -102,6 +105,7 @@ private:
     std::vector<uint8_t> shared_;
     std::set<const Texture *> written_;
     std::vector<const nir_block *> came_from_;
+    std::set<std::array<uint64_t, 3>> leaves_seen_; // Workgroup, lane, address
     struct Loop { Mask brk, cont; };
     std::vector<Loop> loops_;
 
@@ -490,6 +494,25 @@ private:
                 atomic(in, m, 1, in->intrinsic == nir_intrinsic_global_atomic_swap,
                        [&](uint32_t l, uint32_t o, uint32_t n) { return va_at(usrc(in->src[0], l) + o, n); });
                 return;
+            case nir_intrinsic_ray_intersection_ir3: {
+                std::vector<std::array<uint32_t, 5>> r(lanes_);
+                for (uint32_t l = 0; l < lanes_; ++l) {
+                    if (!m[l]) continue;
+                    ++rays_tested;
+                    const uint64_t base = usrc(in->src[0], l, 0) | usrc(in->src[0], l, 1) << 32;
+                    const uint8_t *p = va_at(base + usrc(in->src[1], l) * 64, 64);
+                    if (!p) return;
+                    uint32_t words[16];
+                    std::memcpy(words, p, sizeof words);
+                    float ray[8];
+                    for (uint32_t c = 0; c < 8; ++c) ray[c] = src(in->src[2], l, c).f32;
+                    if (base % 64 || RayNode{words}.extra_primitives()) { fail("node of rays"); return; }
+                    if (RayNode{words}.leaf()) leaves_again += !leaves_seen_.insert({group_[0], l, base + usrc(in->src[1], l) * 64}).second;
+                    r[l] = ray_intersection({words}, ray, static_cast<uint32_t>(usrc(in->src[3], l)));
+                }
+                per_component(in, m, [&](uint32_t l, uint32_t c) { return r[l][c]; });
+                return;
+            }
             case nir_intrinsic_load_shared:
                 load(in, m, [&](uint32_t l, uint32_t o, uint32_t n) { return shared_at(nir_intrinsic_base(in) + usrc(in->src[0], l) + o, n); });
                 return;

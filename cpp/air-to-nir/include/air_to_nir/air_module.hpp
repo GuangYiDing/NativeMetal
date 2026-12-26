@@ -251,6 +251,7 @@ enum class AirArgKind : uint8_t {
     StageInGridSize,
     BarycentricCoord,
     Imageblock,
+    AccelerationStructure,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -293,6 +294,7 @@ struct AirArgMeta {
     uint32_t buffer_size = 0;
     bool unused = false;
     bool is_by_val_constant = false;
+    bool of_instances = false;   // AccelerationStructure: instance_acceleration_structure, not primitive_acceleration_structure
     AirInterpMode interp = AirInterpMode::Smooth;
     bool sample_interp = false;
     bool centroid_interp = false;

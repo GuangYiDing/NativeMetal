@@ -825,6 +825,8 @@ constexpr uint32_t kMtlArgThreadgroupMemory    = 1u;
 constexpr uint32_t kMtlArgTexture              = 2u;
 constexpr uint32_t kMtlArgSampler              = 3u;
 constexpr uint32_t kMtlArgVisibleFunctionTable = 24u;
+constexpr uint32_t kMtlArgPrimitiveAccelerationStructure = 25u;
+constexpr uint32_t kMtlArgInstanceAccelerationStructure  = 26u;
 
 constexpr uint32_t kMtlAccessReadOnly  = 0u;
 constexpr uint32_t kMtlAccessReadWrite = 1u;
@@ -1784,6 +1786,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
             raw_a.kind != nm::air::AirArgKind::Texture &&
             raw_a.kind != nm::air::AirArgKind::Sampler &&
+            raw_a.kind != nm::air::AirArgKind::AccelerationStructure &&
             raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable) {
             continue;
         }
@@ -1886,6 +1889,9 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             ra.access = kMtlAccessReadOnly;
         } else if (raw_a.kind == nm::air::AirArgKind::VisibleFunctionTable) {
             ra.type = kMtlArgVisibleFunctionTable;
+            ra.access = kMtlAccessReadOnly;
+        } else if (raw_a.kind == nm::air::AirArgKind::AccelerationStructure) {
+            ra.type = raw_a.of_instances ? kMtlArgInstanceAccelerationStructure : kMtlArgPrimitiveAccelerationStructure;
             ra.access = kMtlAccessReadOnly;
         }
 
@@ -2110,6 +2116,7 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
     lopts.tessellation = (req->flags & NM_AIR_FLAG_TESSELLATION) != 0;
     lopts.barycentric_order = (req->flags & NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK) >> NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT;
     lopts.indirect_commands = (req->flags & NM_AIR_FLAG_INDIRECT_COMMANDS) != 0;
+    lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
     lopts.stage_in = req->stage_in;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u

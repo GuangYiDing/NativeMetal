@@ -79,6 +79,9 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT = 14,
     NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK  = 7u << NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT,
     NM_AIR_FLAG_INDIRECT_COMMANDS = 1u << 17, /* Kernels that encode into an indirect command buffer (native_metal/icb_layout.h); refused without */
+    /* Kernels that send rays through a primitive acceleration structure (native_metal/accel_layout.h); refused without. The
+     * argument is a binding NM_AIR_BIND_BUFFER_DEVICE: the buffer that holds the structure, at its first byte. */
+    NM_AIR_FLAG_RAY_TRACING      = 1u << 18,
 };
 #define NM_AIR_BARYCENTRIC_ORDERS 6u
 
