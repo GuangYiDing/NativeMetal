@@ -835,6 +835,7 @@ int32_t nm_v2_batch_bind_render_pipeline_full(NmV2CommandBatch *batch,
 #define NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1 (1u << 7)
 #define NM_V2_RP_EXT2_LOGIC_OP_SHIFT     8u
 #define NM_V2_RP_EXT2_LOGIC_OP_MASK      (0xFu << NM_V2_RP_EXT2_LOGIC_OP_SHIFT)
+#define NM_V2_RP_EXT2_POINT_SIZE_INLINE  (1u << 12)
 
 typedef struct NmV2RenderPipelineExt2 {
     uint64_t vs_pvtmem_va;

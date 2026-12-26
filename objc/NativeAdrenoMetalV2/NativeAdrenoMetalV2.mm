@@ -171,6 +171,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
 #include "native_metal/command_batch.h"
+#include "native_metal/gl_raster_state.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
@@ -15731,6 +15732,8 @@ struct NMV2PatchFactors {
     float _depthSlopeScale;
     float _depthBiasClamp;
     uint32_t _depthClipClamp;
+    uint32_t _glLineBits;   // OpenGL's line width and point size as flags of the depth bias state (gl_raster_state.h)
+    uint32_t _glPointBits;
     BOOL _depthBiasDirty;
     BOOL _passOpenGLModeEnabled;
     BOOL _viewportTransformEnabled;
@@ -35194,6 +35197,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_depthSlopeScale = 0.0f;
     enc->_depthBiasClamp = 0.0f;
     enc->_depthClipClamp = 0u;
+    enc->_glLineBits = 0u;
+    enc->_glPointBits = 0u;
     enc->_viewportTransformEnabled = YES;
     {
         SEL glModeSel = sel_registerName("openGLModeEnabled");
@@ -40628,8 +40633,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     (void)backFillMode;
     [self setTriangleFillMode:frontFillMode];
 }
-- (void)setLineWidth:(float)width { (void)width; }
-- (void)setPointSize:(float)size { (void)size; }
+// Not in Metal's headers: Apple's OpenGL renderer sets glLineWidth and glPointSize with them, on every device.
+- (void)setLineWidth:(float)width {
+    if (_ended) return;
+    const uint32_t bits = nm_gl_line_bits(width);
+    if (_glLineBits != bits) {
+        _glLineBits = bits;
+        _depthBiasDirty = YES;
+    }
+}
+- (void)setPointSize:(float)size {
+    if (_ended) return;
+    const uint32_t bits = nm_gl_point_bits(size);
+    if (_glPointBits != bits) {
+        _glPointBits = bits;
+        _depthBiasDirty = YES;
+    }
+}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
     if (mode == _visibilityMode &&
@@ -41871,7 +41891,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
-            _passOpenGLModeEnabled || !_viewportTransformEnabled) {
+            _passOpenGLModeEnabled || !_viewportTransformEnabled || (_glLineBits | _glPointBits) != 0u) {
             needDepthBias = YES;
         }
     }
@@ -41939,6 +41959,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (!_viewportTransformEnabled) {
             dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
         }
+        dbFlags |= _glLineBits | _glPointBits;
         bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
         bnd.depth_bias = _depthBias;
         bnd.depth_slope_scale = _depthSlopeScale;
@@ -43967,6 +43988,8 @@ regularIndexed:
     _depthSlopeScale = 0.0f;
     _depthBiasClamp = 0.0f;
     _depthClipClamp = 0u;
+    _glLineBits = 0u;
+    _glPointBits = 0u;
     _viewportTransformEnabled = YES;
     _depthBiasDirty = YES;
     if (_passOpenGLModeEnabled) {
@@ -44200,8 +44223,12 @@ regularIndexed:
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
-- (void)setLineWidth:(float)width { (void)width; }
-- (void)setPointSize:(float)size { (void)size; }
+- (void)setLineWidth:(float)width {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setLineWidth:width]; }];
+}
+- (void)setPointSize:(float)size {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setPointSize:size]; }];
+}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVisibilityResultMode:mode offset:offset]; }];
 }
@@ -52500,6 +52527,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
         }
     }
+    // GL_SAMPLE_COVERAGE: Apple's OpenGL renderer hands it over in the pipeline (1 when it is off). Only its pipelines are asked.
+    if (openGLModeEnabled && sampleCount > 1u) {
+        const SEL covSel = sel_registerName("sampleCoverage"), invSel = sel_registerName("sampleCoverageInvert");
+        const float coverage = [descriptor respondsToSelector:covSel] ? ((float (*)(id, SEL))objc_msgSend)(descriptor, covSel) : 1.0f;
+        const BOOL inverted = [descriptor respondsToSelector:invSel] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, invSel);
+        maskedSamples |= nm_gl_uncovered_samples(sampleCount, coverage, inverted);
+    }
     uint8_t cacheDigest[16]{};
     const uint64_t featureBits =
         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
@@ -52862,7 +52896,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                            ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
     }
     if (openGLModeEnabled) {
-        ext2.ext2_flags |= NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1;
+        ext2.ext2_flags |= NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1 | NM_V2_RP_EXT2_POINT_SIZE_INLINE;
     }
     pso->_openGLModeEnabled = openGLModeEnabled;
     pso->_ext2 = ext2;

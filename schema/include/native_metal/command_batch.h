@@ -280,6 +280,7 @@ enum NmIbSegmentFlags {
 #define NM_DEPTH_BIAS_FLAG_FRONT_CW             (1u << 5)
 #define NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 (1u << 6)
 #define NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE     (1u << 7)
+/* Bits 8..31: OpenGL's line width and point size, see gl_raster_state.h. */
 
 typedef enum NmEmitStatus {
     NM_EMIT_OK                                = 0,
@@ -553,6 +554,7 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1  (1u << 7)
 #define NM_EXT2_FLAG_LOGIC_OP_SHIFT        8u
 #define NM_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << NM_EXT2_FLAG_LOGIC_OP_SHIFT)
+#define NM_EXT2_FLAG_POINT_SIZE_INLINE   (1u << 12) /* the point size can change between draws (OpenGL): not in the pre-baked state */
 
 typedef struct NmRenderPipelineMrtExtPayload {
     uint32_t mrt_count;

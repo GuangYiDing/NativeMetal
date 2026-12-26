@@ -270,6 +270,7 @@ pub mod depth_bias_flags {
     pub const FRONT_CW: u32 = 1 << 5;
     pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 6;
     pub const VP_XFORM_DISABLE: u32 = 1 << 7;
+    // Bits 8..31: OpenGL's line width and point size (gl_raster_state.h).
 }
 
 /// Flag bits for `NmViewportScissorPayload::flags`.
@@ -319,6 +320,7 @@ pub mod ext2_flags {
     pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 7;
     pub const LOGIC_OP_SHIFT: u32 = 8;
     pub const LOGIC_OP_MASK: u32 = 0xFu32 << LOGIC_OP_SHIFT;
+    pub const POINT_SIZE_INLINE: u32 = 1 << 12;
 }
 
 pub mod ib_segment_flags {

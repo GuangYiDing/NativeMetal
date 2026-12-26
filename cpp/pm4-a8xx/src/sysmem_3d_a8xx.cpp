@@ -7,6 +7,7 @@
 #include "pm4_a8xx/fail_site.hpp"
 #include "pm4_a8xx/ib_writer.hpp"
 #include "pm4_a8xx/ubwc_a8xx.h"
+#include "native_metal/gl_raster_state.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2938,6 +2939,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(NM_PM4_CHIP, .min = 0.0625f, .max = 4092.0f);
     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(NM_PM4_CHIP, .gras_su_point_size = 1.0f);
+    // OpenGL pipelines: the size comes with the depth bias state (gl_raster_state.h). In the draw state group, which the command
+    // processor loads at the draw, 1.0 would replace it; so these pipelines write it inline, and the group leaves it out.
+    const bool point_size_inline = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_POINT_SIZE_INLINE) != 0u);
     const bool neg1_to_1 = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
     const auto gras_cl = GRAS_CL_CNTL(
         NM_PM4_CHIP,
@@ -3113,6 +3117,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         };
         for (const auto &r : bin_pkt4_imm) {
             if (r.reg == 0u) continue;  // NM_PM4_GEN7_ONLY slot on A8XX
+            if (point_size_inline && r.reg == gras_pt_sz.reg) continue;
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
@@ -3245,6 +3250,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             rb_blend,
         };
         for (const auto &r : pipe_pkt4_imm) {
+            if (point_size_inline && r.reg == gras_pt_sz.reg) continue;
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
@@ -3268,6 +3274,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             // not enabled in BINNING); every other register here is rasterizer state Turnip keeps.
             if (binning && r.reg == sp_init_tex.reg) continue;
             st = writer.emit_reg32(r);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (point_size_inline) {
+            st = writer.emit_reg32(gras_pt_sz);
             if (st != NM_EMIT_OK) return st;
         }
         // gen8 rasterizer state beside VPC/PC_DGEN_RAST_CNTL and GRAS_SU_CNTL (Turnip
@@ -3941,7 +3951,7 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
         .cull_front = (eff_cull == NM_CULL_FRONT),
         .cull_back = (eff_cull == NM_CULL_BACK),
         .front_cw = eff_front_cw,
-        .linehalfwidth = 0.5f,
+        .linehalfwidth = nm_gl_line_half_width(flags),
         .poly_offset = poly_en,
         .line_mode = RECTANGULAR,
     );
@@ -3950,6 +3960,11 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
     const struct fd_reg_pair db_pkt4[] = {po_scale, po_offset, po_clamp, gras_su};
     for (const auto &r : db_pkt4) {
         const NmEmitStatus st = writer.emit_reg32(r);
+        if (st != NM_EMIT_OK) return st;
+    }
+    // Only OpenGL sets the [-1, 1] clip range; there the point size is part of this state (gl_raster_state.h).
+    if ((flags & NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u) {
+        const NmEmitStatus st = writer.emit_reg32(GRAS_SU_POINT_SIZE(NM_PM4_CHIP, .gras_su_point_size = nm_gl_point_size(flags)));
         if (st != NM_EMIT_OK) return st;
     }
     if ((flags & NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
