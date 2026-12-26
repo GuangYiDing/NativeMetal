@@ -3962,8 +3962,8 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
         const NmEmitStatus st = writer.emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
     }
-    // Only OpenGL sets the [-1, 1] clip range; there the point size is part of this state (gl_raster_state.h).
-    if ((flags & NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u) {
+    // Only OpenGL has a point size here (gl_raster_state.h).
+    if (nm_gl_has_point_size(flags)) {
         const NmEmitStatus st = writer.emit_reg32(GRAS_SU_POINT_SIZE(NM_PM4_CHIP, .gras_su_point_size = nm_gl_point_size(flags)));
         if (st != NM_EMIT_OK) return st;
     }

@@ -181,10 +181,12 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
 #include "nm_accel.h"
 #include "nm_barrier_limit.h"
+#include "nm_border_color.h"
 #include "nm_format_places.h"
 #include "nm_gpu_times.h"
 #include "nm_icb.h"
 #include "nm_io.h"
+#include "nm_logic_op.h"
 #include "nm_ws_capture_skip.h"
 #include "nm_shcache_files.h"
 #include "nm_surface_sync.h"
@@ -4708,7 +4710,7 @@ struct NMV2AirInFlightCompile {
     NmV2DeviceInfo _devInfo;
     uint64_t _registryID;
     // NM_A840_BORDER: gen8 border-colour table (device-lifetime BO owned by the
-    // Rust device; guarded by _tier2HeapLock). Slots are handed out monotonically and never
+    // Rust device; guarded by _tier2HeapLock). Slots are handed out once per colour and never
     // freed (256 cap), so LOD clones sharing a slot stay valid.
     NmV2ResourceInfo _borderTableInfo;
     BOOL _borderTableReady;
@@ -4718,7 +4720,7 @@ struct NMV2AirInFlightCompile {
     NmV2ResourceInfo _timesInfo;
     uint32_t _timesTaken;
     NmGpuClock _gpuClock;
-    uint32_t _borderNextSlot;
+    std::vector<NmBorderColor> _borderColors;
     dispatch_queue_t _completionQueue;
     // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
@@ -4908,7 +4910,7 @@ struct NMV2AirInFlightCompile {
 - (void)_freeTier2TexSlots:(uint32_t)slot count:(uint32_t)count;
 - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
 - (void)_freeTier2SmpSlot:(uint32_t)slot;
-- (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot;
+- (BOOL)_borderSlotOfColor:(const NmBorderColor &)color outSlot:(uint32_t *)outSlot;
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
 - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
 - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
@@ -12154,8 +12156,8 @@ nmv2_ios_root_unlocked:
 // NM_A840_BORDER: hand out one custom border-colour slot (index >= 0 maps to
 // TPL1 table entry 6 + slot). The table BO is device-lifetime (owned by the Rust device; the
 // emitter points TPL1_GFX/CS_BORDER_COLOR_BASE at it on gen8). Slots are never freed.
-- (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot {
-    if (!rgba || !outSlot || !_dev) return NO;
+- (BOOL)_borderSlotOfColor:(const NmBorderColor &)color outSlot:(uint32_t *)outSlot {
+    if (!outSlot || !_dev) return NO;
     BOOL ok = NO;
     NMV2_LOCK_RAW(_tier2HeapLock) {
         if (!_borderTableReady) {
@@ -12182,16 +12184,20 @@ nmv2_ios_root_unlocked:
                                             info.token_flags);
             _borderTableInfo = info;
             _borderTableReady = YES;
-            _borderNextSlot = 0u;
         }
-        if (_borderNextSlot >= 256u) return NO;
-        const uint32_t slot = _borderNextSlot++;
-        uint32_t entry[32];
-        if (nm_a8xx_pack_border_color_entry(rgba, entry) != NM_EMIT_OK) return NO;
-        memcpy((uint8_t *)_borderTableInfo.cpu_ptr + (size_t)(6u + slot) * 128u, entry, 128u);
-        nm_v2_resource_mark_cpu_written(_dev, _borderTableInfo.token_id, _borderTableInfo.token_generation,
-                                        _borderTableInfo.token_kind, _borderTableInfo.token_flags);
-        *outSlot = slot;
+        bool fresh = false;
+        const int slot = nm_border_place(_borderColors, color, &fresh);
+        if (slot < 0) return NO;
+        if (fresh) {
+            float rgba[4];
+            uint32_t entry[32];
+            color.rgba(rgba);
+            if (nm_a8xx_pack_border_color_entry(rgba, entry) != NM_EMIT_OK) return NO;
+            memcpy((uint8_t *)_borderTableInfo.cpu_ptr + (size_t)(6 + slot) * 128u, entry, 128u);
+            nm_v2_resource_mark_cpu_written(_dev, _borderTableInfo.token_id, _borderTableInfo.token_generation,
+                                            _borderTableInfo.token_kind, _borderTableInfo.token_flags);
+        }
+        *outSlot = (uint32_t)slot;
         ok = YES;
     }
     return ok;
@@ -27048,9 +27054,62 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (uint64_t)gpuAddress { return _shaderRes.gpu_va; }
 - (MTLResourceID)gpuResourceID { return MTLResourceID{nm_v2_icb_on() ? nm_v2_icb_state_id(self) : _shaderRes.gpu_va}; }
 - (NSUInteger)resourceIndex { return 0; }
+// Apple's OpenCL renderer looks up which images and samplers a kernel has in a property list that its GLSL compiler writes for
+// shaders (LinkerScript_*). The names, and that buffers count from 3 in it, are from lenzhang's UniXNU port (patch 0146).
+static NMV2ComputePipelineReflection *nm_v2_opencl_image_reflection(NSString *name, NSArray<NMV2Argument *> *own) {
+    static NSString *const kBuiltIn[3] = {@"__global_offset_and_num_dims", @"__printf_buffer", @"__image_order_data_type_table"};
+    NSMutableArray<NMV2Argument *> *arguments = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *buffers = [NSMutableArray array], *textures = [NSMutableArray array], *samplers = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 3; ++i) {
+        NMV2Argument *a = [[NMV2Argument alloc] init];
+        a->_name = kBuiltIn[i];
+        a->_type = MTLArgumentTypeBuffer;
+        a->_index = i;
+        a->_access = MTLBindingAccessReadOnly;
+        a->_active = NO;
+        [arguments addObject:a];
+    }
+    for (NMV2Argument *a in own) {
+        NMV2Argument *shown = a;
+        if (a->_type == MTLArgumentTypeBuffer) { // The function keeps its own object
+            shown = [[NMV2Argument alloc] init];
+            shown->_name = a->_name;
+            shown->_type = a->_type;
+            shown->_access = a->_access;
+            shown->_index = a->_index + 3u;
+            shown->_active = a->_active;
+            shown->_arrayLength = a->_arrayLength;
+            shown->_bufferAlignment = a->_bufferAlignment;
+            shown->_bufferDataSize = a->_bufferDataSize;
+            shown->_bufferDataType = a->_bufferDataType;
+            shown->_bufferStructType = a->_bufferStructType;
+            shown->_bufferPointerType = a->_bufferPointerType;
+            shown->_typeDescription = a->_typeDescription;
+            [buffers addObject:@((unsigned)shown->_index)];
+        } else if (a->_type == MTLArgumentTypeTexture) {
+            [textures addObject:@((unsigned)a->_index)];
+        } else if (a->_type == MTLArgumentTypeSampler) {
+            [samplers addObject:@((unsigned)a->_index)];
+        }
+        [arguments addObject:shown];
+    }
+    if (!textures.count && !samplers.count) return nil;
+    NSMutableDictionary *places = [NSMutableDictionary dictionary];
+    places[@"LinkerScript_function_name"] = name ?: @"";
+    if (buffers.count) places[@"LinkerScript_buffer_bindings"] = buffers;
+    if (textures.count) places[@"LinkerScript_texture_bindings"] = textures;
+    if (samplers.count) places[@"LinkerScript_sampler_bindings"] = samplers;
+    NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
+    refl->_arguments = arguments;
+    refl->_pluginReturnData = [NSPropertyListSerialization dataWithPropertyList:places format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    return refl->_pluginReturnData ? refl : nil;
+}
 - (id)reflection {
     NMV2ComputePipelineReflection *refl = [[NMV2ComputePipelineReflection alloc] init];
     NSArray<NMV2Argument *> *baseArgs = _function ? [_function _airReflectionArguments] : @[];
+    if (_isOpenCL) { // Kernels without images keep the reflection they work with
+        if (NMV2ComputePipelineReflection *cl = nm_v2_opencl_image_reflection([_function name], baseArgs)) return cl;
+    }
     if (_isOpenCL && baseArgs.count < 3) {
         NSMutableArray<NMV2Argument *> *padded = [baseArgs mutableCopy];
         while (padded.count < 3) {
@@ -35220,19 +35279,9 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_viewportTransformEnabled = YES;
     {
         SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if (desc && [desc respondsToSelector:glModeSel]) {
-            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
-        } else {
-            enc->_passOpenGLModeEnabled = NO;
-        }
+        enc->_passOpenGLModeEnabled = desc && [desc respondsToSelector:glModeSel] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
     }
-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
-    if (enc->_passOpenGLModeEnabled) {
-        enc->_viewportScissorDirty = YES;
-        enc->_depthBiasDirty = YES;
-    } else {
-        enc->_depthBiasDirty = NO;
-    }
+    enc->_depthBiasDirty = NO;
     enc->_pipelineStateDirty = NO;
     enc->_depthStencilDirty = NO;
     enc->_vertexBuffersDirty = NO;
@@ -39541,9 +39590,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (indirectBuf && indirectBuf->_physRange.byteExtent != 0ULL) {
             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, indirectBuf, (uint64_t)indirectOffset, 12ULL, NO);
         }
-        if (_pipeline->_usesStageInRegion && _stageInRegionBuffer && _stageInRegionBuffer->_physRange.byteExtent != 0ULL) {
-            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, _stageInRegionBuffer, (uint64_t)_stageInRegionOffset,
-                                                sizeof(MTLStageInRegionIndirectArguments), NO);
+        if (_pipeline->_usesStageInRegion) {
+            __unsafe_unretained NMV2Buffer *b = _pipeline->_isOpenCL ? _boundBuffers[0] : _stageInRegionBuffer;
+            const uint64_t at = _pipeline->_isOpenCL ? (uint64_t)_boundOffsets[0] : (uint64_t)_stageInRegionOffset;
+            if (b && b->_physRange.byteExtent != 0ULL) {
+                nm_v2_append_buffer_subrange_access(_scratchPhysAcc, b, at, sizeof(MTLStageInRegionIndirectArguments), NO);
+            }
         }
         if (_declaredResources && _declaredResources.count > 0) {
             for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
@@ -39607,9 +39659,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
     const uint32_t openClShift = _pipeline->_isOpenCL ? 3u : 0u;
+    // Slot 0 of an OpenCL kernel is the global offset and the number of dimensions (__global_offset_and_num_dims), four words that the
+    // OpenCL renderer sets for every dispatch. The compiler reads them where a Metal kernel has its stage-in region.
+    const BOOL clRange = _pipeline->_isOpenCL && _pipeline->_usesStageInRegion;
     const BOOL needCsBindless =
         nm_v2_disable_bindless_skip() || _csBindlessDirty || !_csHasEmittedBindless || _cachedCsHasBoundTex ||
-        (((_csDirtyBufMask >> openClShift) & csReflBufMask) != 0u);
+        (((_csDirtyBufMask >> openClShift) & csReflBufMask) != 0u) || (clRange && (_csDirtyBufMask & 1u) != 0u);
     __unsafe_unretained NMV2TransientBO *descPool = nil;
     uint64_t descPoolOff = 0ULL;
     size_t csPoolBytes = 0u;
@@ -39924,7 +39979,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     tgOff += (uint32_t)((_threadgroupMemLengths[slot] + 15ULL) & ~15ULL);
                 }
             }
-            if (_pipeline->_usesStageInRegion && _stageInRegionBuffer) {
+            if (clRange && _boundBuffers[0] && _boundBuffers[0]->_res.token_id != 0) {
+                vaTable.slotVAs[31] = _boundBuffers[0]->_res.gpu_va + _boundOffsets[0];
+                pushRef(_boundBuffers[0]->_res, 0u);
+            } else if (clRange && _boundTransientBuffers[0] && _boundTransientBuffers[0]->_res.token_id != 0) {
+                vaTable.slotVAs[31] = _boundTransientBuffers[0]->_res.gpu_va + _boundOffsets[0];
+                pushRef(_boundTransientBuffers[0]->_res, 0u);
+            } else if (_pipeline->_usesStageInRegion && _stageInRegionBuffer) {
                 vaTable.slotVAs[31] = _stageInRegionBuffer->_res.gpu_va + _stageInRegionOffset;
                 pushRef(_stageInRegionBuffer->_res, 0u);
             } else if (_pipeline->_usesStageInRegion) {
@@ -40132,7 +40193,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 return;
             }
             _csBindlessDirty = NO;
-            _csDirtyBufMask &= ~(uint32_t)((uint64_t)csReflBufMask << openClShift);
+            _csDirtyBufMask &= ~((uint32_t)((uint64_t)csReflBufMask << openClShift) | (clRange ? 1u : 0u));
             _cachedCsHasBoundTex = csAnyBoundTex;
             _csHasEmittedBindless = YES;
             _lastCsBindlessPso = _pipeline;
@@ -40454,7 +40515,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         if (needCsBindless) {
             _csBindlessDirty = NO;
-            _csDirtyBufMask &= ~(uint32_t)((uint64_t)csReflBufMask << openClShift);
+            _csDirtyBufMask &= ~((uint32_t)((uint64_t)csReflBufMask << openClShift) | (clRange ? 1u : 0u));
             _cachedCsHasBoundTex = csAnyBoundTex;
             _csHasEmittedBindless = YES;
             _lastCsBindlessPso = _pipeline;
@@ -41082,15 +41143,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_pipeline == pso) {
         return;
     }
-    const BOOL prevEffGl = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
-    const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
+    if (!_passOpenGLModeEnabled && (_pipeline && _pipeline->_openGLModeEnabled) != pso->_openGLModeEnabled) _depthBiasDirty = YES;
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     _pipelineStateDirty = YES;
-    if (prevEffGl != newEffGl) {
-        _viewportScissorDirty = YES;
-        _depthBiasDirty = YES;
-    }
     // Only dirty VS/FS bindless stages whose descriptor layout, UBO/RW reflection, inline samplers,
     // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO, or whose
     // shader reads a higher slot than the slice emitted for that PSO covers.
@@ -41174,8 +41230,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
     const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
     const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
-    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
-    const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
     NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
     for (uint32_t i = 0; i < count; ++i) {
         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
@@ -41208,7 +41262,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         entries[i].scissor_w = (uint32_t)sw;
         entries[i].scissor_h = (uint32_t)sh;
         entries[i].viewport_index = i;
-        entries[i].flags = vpFlags;
+        entries[i].flags = 0u;
     }
     if (![self _flushPendingIndexedDraws]) return;
     const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
@@ -41916,18 +41970,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.flags |= NM_V2_DRAW_BUNDLE_FS_PREFETCH;
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
-        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
-            _passOpenGLModeEnabled || !_viewportTransformEnabled || (_pipeline->_openGLModeEnabled && (_glLineBits | _glPointBits) != 0u)) {
+        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u || !_viewportTransformEnabled ||
+            ((_passOpenGLModeEnabled || _pipeline->_openGLModeEnabled) && (_glLineBits != 0u || nm_gl_point_size(_glPointBits) != 1.0f))) {
             needDepthBias = YES;
         }
     }
 
-    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     if (_viewportScissorDirty) {
         const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
         const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
         const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
-        const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
         for (uint32_t i = 0; i < count; ++i) {
             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
@@ -41956,7 +42008,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             vpEntries[i].scissor_w = (uint32_t)sw;
             vpEntries[i].scissor_h = (uint32_t)sh;
             vpEntries[i].viewport_index = i;
-            vpEntries[i].flags = vpFlags;
+            vpEntries[i].flags = 0u;
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_VIEWPORTS;
         bnd.viewports = vpEntries;
@@ -41979,13 +42031,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
         }
-        if (effectiveOpenGLMode) {
-            dbFlags |= NM_V2_DEPTH_BIAS_DEPTH_CLIP_NEG1_TO_1;
-        }
         if (!_viewportTransformEnabled) {
             dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
         }
-        if (effectiveOpenGLMode) dbFlags |= _glLineBits | _glPointBits;  // Metal has no wide lines, and the size of a point only from its function
+        if (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled)) dbFlags |= _glLineBits | _glPointBits;
         bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
         bnd.depth_bias = _depthBias;
         bnd.depth_slope_scale = _depthSlopeScale;
@@ -44022,9 +44071,6 @@ regularIndexed:
     _glPointBits = 0u;
     _viewportTransformEnabled = YES;
     _depthBiasDirty = YES;
-    if (_passOpenGLModeEnabled) {
-        _viewportScissorDirty = YES;
-    }
     _pipelineStateDirty = NO;
     _depthStencilDirty = YES;
     _vertexBuffersDirty = YES;
@@ -52556,14 +52602,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (sampleCount != reqSampleCount) maskedSamples = maskedSamples == all ? (1u << sampleCount) - 1u : 0u;
     }
     BOOL logicOpEnabled = NO;
-    uint32_t logicOpCode = 3u; // Default COPY if logicOperation getter is unavailable
+    uint32_t logicOpCode = kNmLogicOpCopy;
     {
         SEL enSel = sel_registerName("isLogicOperationEnabled");
         SEL opSel = sel_registerName("logicOperation");
         if ([descriptor respondsToSelector:enSel] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, enSel)) {
             logicOpEnabled = YES;
             if ([descriptor respondsToSelector:opSel]) {
-                logicOpCode = (uint32_t)(((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, opSel) & 0xFu);
+                logicOpCode = nm_logic_op_of_metal(((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, opSel));
             }
         }
     }
@@ -52942,9 +52988,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ext2.ext2_flags |= NM_V2_RP_EXT2_LOGIC_OP_ENABLE |
                            ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
     }
-    if (openGLModeEnabled) {
-        ext2.ext2_flags |= NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1 | NM_V2_RP_EXT2_POINT_SIZE_INLINE;
-    }
+    if (openGLModeEnabled) ext2.ext2_flags |= NM_GL_PIPELINE_EXT2_FLAGS;
     pso->_openGLModeEnabled = openGLModeEnabled;
     pso->_ext2 = ext2;
     pso->_hasExt2 = YES;
@@ -53688,21 +53732,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         sp.unnormalized_coords = descriptor.normalizedCoordinates ? 0u : 1u;
         sp.border_color = nm_v2_map_sampler_border(descriptor.borderColor);
-        // NM_A840_BORDER: a custom RGBA border colour (read dynamically, so this
-        // compiles against any SDK) takes a TPL1 table slot on gen8; the gen8 packer writes
-        // BCOLOR = slot + 6 with the fast path off. Any failure keeps the builtin fast colour.
-        if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(self)) &&
-            [descriptor respondsToSelector:@selector(customBorderColor)]) {
-            const MTLClearColor cc =
-                ((MTLClearColor (*)(id, SEL))objc_msgSend)(descriptor, @selector(customBorderColor));
-            const float rgba[4] = {(float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha};
-            if (NMV2DeviceState *st = nm_v2_state(self)) {
-                uint32_t slot = 0u;
-                if ([st _borderAllocSlotWithRGBA:rgba outSlot:&slot]) {
-                    sp.border_custom = 1u;
-                    sp.border_index = slot;
-                    for (int i = 0; i < 4; ++i) sp.border_rgba[i] = rgba[i];
-                }
+        // NM_A840_BORDER: a custom RGBA border colour (OpenGL's; nm_border_color.h) takes a
+        // TPL1 table slot on gen8; the gen8 packer writes BCOLOR = slot + 6 with the fast path
+        // off. Any failure keeps the builtin fast colour.
+        if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(self)) && nm_border_is_custom((uint64_t)descriptor.borderColor)) {
+            static const SEL parts[4] = {
+                sel_registerName("customBorderColorValue_0"), sel_registerName("customBorderColorValue_1"),
+                sel_registerName("customBorderColorValue_2"), sel_registerName("customBorderColorValue_3")};
+            NmBorderColor color{};
+            for (int i = 0; i < 4; ++i) {
+                if ([descriptor respondsToSelector:parts[i]]) color.bits[i] = ((uint32_t (*)(id, SEL))objc_msgSend)(descriptor, parts[i]);
+            }
+            NMV2DeviceState *st = nm_v2_state(self);
+            uint32_t slot = 0u;
+            if ([st _borderSlotOfColor:color outSlot:&slot]) {
+                sp.border_custom = 1u;
+                sp.border_index = slot;
+                color.rgba(sp.border_rgba);
             }
         }
         sp.lod_min_clamp = descriptor.lodMinClamp;

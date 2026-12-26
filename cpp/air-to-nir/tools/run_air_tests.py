@@ -345,7 +345,7 @@ def main():
         subprocess.check_call([exec_bin])
 
         # 8. Whole functions run on the CPU in the same way
-        for name in ("test_air_ray_query", "test_air_indirect", "test_air_patch", "test_air_stage_in", "test_air_barycentric"):
+        for name in ("test_air_ray_query", "test_air_indirect", "test_air_patch", "test_air_stage_in", "test_air_barycentric", "test_air_geometry_out"):
             test_bin = os.path.join(tmp, name)
             subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", name + ".cpp")] + cache_objs + mesa_libs + ["-o", test_bin])
             subprocess.check_call([test_bin])

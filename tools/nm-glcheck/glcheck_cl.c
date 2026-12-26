@@ -84,7 +84,8 @@ static void copies(void) {
     uint32_t *m = clEnqueueMapBuffer(gQueue, b, CL_TRUE, CL_MAP_READ | CL_MAP_WRITE, 0, sizeof(out), 0, NULL, NULL, &e);
     good(e, "clEnqueueMapBuffer");
     if (m[32] != in[16] || m[95] != in[79] || m[96] != in[96]) fail("copy with offsets");
-    if (m[256] != word || m[383] != word || m[384] != in[384] || m[255] != in[255]) fail("clEnqueueFillBuffer");
+    if (m[256] != word || m[383] != word) fail("clEnqueueFillBuffer: %08x and %08x at the ends, not %08x (there before: %08x)", m[256], m[383], word, in[256]);
+    if (m[384] != in[384] || m[255] != in[255]) fail("clEnqueueFillBuffer wrote outside: %08x before, %08x behind", m[255], m[384]);
     if (m[1] != in[0] || m[2] != in[1] || m[3] != in[3]) fail("clEnqueueWriteBuffer");
     m[4000] = 5;
     good(clEnqueueUnmapMemObject(gQueue, b, m, 0, NULL, NULL), "clEnqueueUnmapMemObject");
@@ -203,6 +204,9 @@ static void images(void) {
     const size_t global[2] = {W, H}, zero[3] = {0, 0, 0}, all[3] = {W, H, 1};
     good(clEnqueueNDRangeKernel(gQueue, k, 2, NULL, global, NULL, 0, NULL, NULL), "clEnqueueNDRangeKernel");
     good(clEnqueueReadImage(gQueue, b, CL_TRUE, zero, all, 0, 0, out, 0, NULL, NULL), "clEnqueueReadImage");
+    int written = 0;
+    for (int i = 0; i < W * H * 4; ++i) written += out[i] != 0;
+    if (!written) fail("nothing was written");
     for (int y = 0; y < H; ++y) for (int x = 2; x < W; ++x) {
         const uint8_t *p = out + (y * W + x) * 4;
         if (p[0] != (W - 1 - x) * 4 || p[1] != (H - 1 - y) * 8 || p[2] != 7 || p[3] != 255) fail("(%d,%d) is %d %d %d %d", x, y, p[0], p[1], p[2], p[3]);

@@ -1224,14 +1224,17 @@ static void coreGeometry(void) {
     complete();
     black();
     program((Stages){.vs = V410 "void main() { gl_Position = vec4(0); }\n",
-                  .gs = V410 "layout(points, invocations = 4) in; layout(triangle_strip, max_vertices = 4) out;\n"
-                             "void main() { for (int i = 0; i < 4; ++i) { gl_Layer = gl_InvocationID; gl_PrimitiveID = gl_InvocationID; gl_Position = vec4(vec2(i & 1, i >> 1) * 2.0 - 1.0, 0, 1); EmitVertex(); } }\n",
-                  .fs = V410 "out vec4 o; void main() { o = vec4(float(gl_PrimitiveID + 1) * 0.2, 0, 0, 1); }\n"});
+                  .gs = V410 "layout(points, invocations = 4) in; layout(triangle_strip, max_vertices = 4) out; out float own;\n"
+                             "void main() { for (int i = 0; i < 4; ++i) { own = float(gl_InvocationID + 1) * 0.2; gl_Layer = gl_InvocationID; gl_PrimitiveID = gl_InvocationID; gl_Position = vec4(vec2(i & 1, i >> 1) * 2.0 - 1.0, 0, 1); EmitVertex(); } }\n",
+                  .fs = V410 "in float own; out vec4 o; void main() { o = vec4(float(gl_PrimitiveID + 1) * 0.2, own, 0, 1); }\n"});
     glDrawArrays(GL_POINTS, 0, 1);
+    unsigned char p[4][4];
     for (int i = 0; i < 4; ++i) {
         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, i);
-        expect(33, 9, 51 * (i + 1), 0, 0, 255, 1, "gl_Layer");
+        glReadPixels(33, 9, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p[i]);
     }
+    for (int i = 0; i < 4; ++i) if (abs(p[i][1] - 51 * (i + 1)) > 1) fail("gl_Layer: layer %d has the picture of %.1f", i, p[i][1] / 51.0 - 1);
+    for (int i = 0; i < 4; ++i) if (abs(p[i][0] - 51 * (i + 1)) > 1) fail("gl_PrimitiveID: %.1f in layer %d", p[i][0] / 51.0 - 1, i);
 }
 static void coreViewports(void) {
     context(kCore);
@@ -1651,9 +1654,8 @@ static void oldStipple(void) {
     glBegin(GL_LINES);
     glVertex2f(0, 9.5f); glVertex2f(S, 9.5f);
     glEnd();
-    expectLit(0, 9, 8, 1, 8, "the first 8 pixels of the pattern");
-    expectLit(8, 9, 8, 1, 0, "the next 8");
-    expectLit(0, 9, S, 1, 32, "half of the line");
+    unsigned long long line = 0;                                          // bit 0 is the leftmost pixel
+    for (int x = 0; x < S; ++x) line |= (unsigned long long)(lit(x, 9, 1, 1) != 0) << x;
     glDisable(GL_LINE_STIPPLE);
     unsigned char mask[128];
     for (int i = 0; i < 128; ++i) mask[i] = i / 4 % 2 ? 0x00 : 0xFF;       // every other row
@@ -1664,6 +1666,7 @@ static void oldStipple(void) {
     expectLit(0, 0, S, S, S * S / 2, "a polygon with half of its rows");
     expectLit(0, 2, S, 1, S, "row 2");
     expectLit(0, 3, S, 1, 0, "row 3");
+    if (line != 0x00FF00FF00FF00FFull) fail("line pattern 00ff: the pixels of the line are %016llx, not 00ff00ff00ff00ff", line);
 }
 static void oldPoints(void) {
     legacy();
