@@ -278,7 +278,7 @@ enum NmIbSegmentFlags {
 #define NM_DEPTH_BIAS_CULL_SHIFT                3u
 #define NM_DEPTH_BIAS_CULL_MASK                 0x3u
 #define NM_DEPTH_BIAS_FLAG_FRONT_CW             (1u << 5)
-#define NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 (1u << 6)
+#define NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 (1u << 6) /* no front end sets it: OpenGL's shaders write 0..1 as well */
 #define NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE     (1u << 7)
 /* Bits 8..31: OpenGL's line width and point size, see gl_raster_state.h. */
 

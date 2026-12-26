@@ -35218,19 +35218,9 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_viewportTransformEnabled = YES;
     {
         SEL glModeSel = sel_registerName("openGLModeEnabled");
-        if (desc && [desc respondsToSelector:glModeSel]) {
-            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
-        } else {
-            enc->_passOpenGLModeEnabled = NO;
-        }
+        enc->_passOpenGLModeEnabled = desc && [desc respondsToSelector:glModeSel] && ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
     }
-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
-    if (enc->_passOpenGLModeEnabled) {
-        enc->_viewportScissorDirty = YES;
-        enc->_depthBiasDirty = YES;
-    } else {
-        enc->_depthBiasDirty = NO;
-    }
+    enc->_depthBiasDirty = NO;
     enc->_pipelineStateDirty = NO;
     enc->_depthStencilDirty = NO;
     enc->_vertexBuffersDirty = NO;
@@ -40649,7 +40639,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     (void)backFillMode;
     [self setTriangleFillMode:frontFillMode];
 }
-// Not in Metal's headers: Apple's OpenGL renderer sets glLineWidth and glPointSize with them, on every device.
+// Not in Metal's headers: Apple's OpenGL renderer sets glLineWidth and glPointSize with them, on every device. They count only for
+// pipelines and passes in OpenGL mode.
 - (void)setLineWidth:(float)width {
     if (_ended) return;
     const uint32_t bits = nm_gl_line_bits(width);
@@ -41072,15 +41063,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_pipeline == pso) {
         return;
     }
-    const BOOL prevEffGl = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
-    const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
+    if (!_passOpenGLModeEnabled && (_pipeline && _pipeline->_openGLModeEnabled) != pso->_openGLModeEnabled) _depthBiasDirty = YES;
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     _pipelineStateDirty = YES;
-    if (prevEffGl != newEffGl) {
-        _viewportScissorDirty = YES;
-        _depthBiasDirty = YES;
-    }
     // Only dirty VS/FS bindless stages whose descriptor layout, UBO/RW reflection, inline samplers,
     // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO, or whose
     // shader reads a higher slot than the slice emitted for that PSO covers.
@@ -41164,8 +41150,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
     const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
     const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
-    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
-    const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
     NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
     for (uint32_t i = 0; i < count; ++i) {
         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
@@ -41198,7 +41182,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         entries[i].scissor_w = (uint32_t)sw;
         entries[i].scissor_h = (uint32_t)sh;
         entries[i].viewport_index = i;
-        entries[i].flags = vpFlags;
+        entries[i].flags = 0u;
     }
     if (![self _flushPendingIndexedDraws]) return;
     const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
@@ -41906,18 +41890,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.flags |= NM_V2_DRAW_BUNDLE_FS_PREFETCH;
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
-        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
-            _passOpenGLModeEnabled || !_viewportTransformEnabled || (_glLineBits | _glPointBits) != 0u) {
+        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u || !_viewportTransformEnabled ||
+            ((_passOpenGLModeEnabled || _pipeline->_openGLModeEnabled) && (_glLineBits != 0u || nm_gl_point_size(_glPointBits) != 1.0f))) {
             needDepthBias = YES;
         }
     }
 
-    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     if (_viewportScissorDirty) {
         const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
         const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
         const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
-        const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
         for (uint32_t i = 0; i < count; ++i) {
             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
@@ -41946,7 +41928,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             vpEntries[i].scissor_w = (uint32_t)sw;
             vpEntries[i].scissor_h = (uint32_t)sh;
             vpEntries[i].viewport_index = i;
-            vpEntries[i].flags = vpFlags;
+            vpEntries[i].flags = 0u;
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_VIEWPORTS;
         bnd.viewports = vpEntries;
@@ -41969,13 +41951,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
         }
-        if (effectiveOpenGLMode) {
-            dbFlags |= NM_V2_DEPTH_BIAS_DEPTH_CLIP_NEG1_TO_1;
-        }
         if (!_viewportTransformEnabled) {
             dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
         }
-        dbFlags |= _glLineBits | _glPointBits;
+        if (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled)) dbFlags |= _glLineBits | _glPointBits;
         bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
         bnd.depth_bias = _depthBias;
         bnd.depth_slope_scale = _depthSlopeScale;
@@ -44008,9 +43987,6 @@ regularIndexed:
     _glPointBits = 0u;
     _viewportTransformEnabled = YES;
     _depthBiasDirty = YES;
-    if (_passOpenGLModeEnabled) {
-        _viewportScissorDirty = YES;
-    }
     _pipelineStateDirty = NO;
     _depthStencilDirty = YES;
     _vertexBuffersDirty = YES;
@@ -52924,9 +52900,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ext2.ext2_flags |= NM_V2_RP_EXT2_LOGIC_OP_ENABLE |
                            ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
     }
-    if (openGLModeEnabled) {
-        ext2.ext2_flags |= NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1 | NM_V2_RP_EXT2_POINT_SIZE_INLINE;
-    }
+    if (openGLModeEnabled) ext2.ext2_flags |= NM_GL_PIPELINE_EXT2_FLAGS;
     pso->_openGLModeEnabled = openGLModeEnabled;
     pso->_ext2 = ext2;
     pso->_hasExt2 = YES;

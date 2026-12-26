@@ -13,6 +13,7 @@
 #include <map>
 #include <vector>
 
+#include "native_metal/command_batch.h"
 #include "native_metal/gl_raster_state.h"
 #include "pm4_a8xx/ib_writer.hpp"
 
@@ -33,7 +34,7 @@ int g_fail = 0, g_run = 0;
     } while (0)
 
 // Register numbers of gen8 (a6xx.xml, variants="A8XX-").
-constexpr uint32_t kRegSuCntl = 0x8209u, kRegPointSize = 0x820bu;
+constexpr uint32_t kRegSuCntl = 0x8209u, kRegPointSize = 0x820bu, kRegClCntl = 0x8200u, kZeroGbScaleZ = 0x40u;
 
 // Every register the words set, in order: type-4 packets and register bunches.
 std::vector<std::pair<uint32_t, uint32_t>> writes(const std::vector<uint32_t> &w) {
@@ -85,11 +86,11 @@ void test_numbers() {
     for (const auto &l : lines)
         CHECK(nm_gl_line_bits(l.width) == l.half << 8, "line %g: 0x%x", l.width, nm_gl_line_bits(l.width));
     const struct { float size; uint32_t fixed; } points[] = {
-        {1.0f, 0}, {0.0f, 0}, {-1.0f, 0}, {NAN, 0}, {0.01f, 1}, {0.5f, 8}, {2.0f, 32}, {8.0f, 128}, {64.0f, 1024}, {4092.0f, 65472},
+        {1.0f, 16}, {0.0f, 16}, {-1.0f, 16}, {NAN, 16}, {0.01f, 1}, {0.5f, 8}, {2.0f, 32}, {8.0f, 128}, {64.0f, 1024}, {4092.0f, 65472},
         {5000.0f, 65472}, {INFINITY, 65472}};
     for (const auto &p : points)
         CHECK(nm_gl_point_bits(p.size) == p.fixed << 16, "point %g: 0x%x", p.size, nm_gl_point_bits(p.size));
-    CHECK(nm_gl_line_half_width(0) == 0.5f && nm_gl_point_size(0) == 1.0f, "no bits: the state of Metal");
+    CHECK(nm_gl_line_half_width(0) == 0.5f && nm_gl_point_size(0) == 1.0f && !nm_gl_has_point_size(0), "no bits: the state of Metal");
     CHECK(nm_gl_line_half_width(nm_gl_line_bits(7.0f)) == 3.5f && nm_gl_point_size(nm_gl_point_bits(7.25f)) == 7.25f, "back again");
     // The other flags of the command stay untouched.
     CHECK(((nm_gl_line_bits(127.5f) | nm_gl_point_bits(4092.0f)) & 0xFFu) == 0u, "bits below 8");
@@ -116,11 +117,12 @@ void test_state() {
     auto state = [&](uint32_t flags) {
         return words_of([&](IbWriter &w) { return emit_depth_bias_state(w, 0, 0, 0, 0, flags, NM_CULL_NONE, true); }, "depth bias");
     };
-    const auto metal = state(gl), plain = state(gl | NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1);
+    const auto metal = state(gl), plain = state(gl | nm_gl_line_bits(1.0f) | nm_gl_point_bits(1.0f));
     CHECK(((last(metal, kRegSuCntl) >> 3) & 0xFFu) == 2u, "Metal: half a pixel to each side");
     CHECK(count(metal, kRegPointSize) == 0, "Metal: the point size is not part of the depth bias state");
-    CHECK(((last(plain, kRegSuCntl) >> 3) & 0xFFu) == 2u && last(plain, kRegPointSize) == 16u, "OpenGL without a width and a size: 1 and 1");
-    const auto wide = state(gl | NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 | nm_gl_line_bits(5.0f) | nm_gl_point_bits(8.0f));
+    CHECK(((last(plain, kRegSuCntl) >> 3) & 0xFFu) == 2u && last(plain, kRegPointSize) == 16u, "back to one pixel: 1 and 1");
+    const auto wide = state(gl | nm_gl_line_bits(5.0f) | nm_gl_point_bits(8.0f));
+    CHECK(last(wide, kRegClCntl) == last(metal, kRegClCntl) && last(metal, kRegClCntl) != ~0u, "the clip range is that of Metal");
     CHECK(((last(wide, kRegSuCntl) >> 3) & 0xFFu) == 10u, "a line of 5 pixels: 2.5 to each side");
     CHECK(last(wide, kRegPointSize) == 128u, "a point of 8 pixels");
     CHECK((last(wide, kRegSuCntl) & ~(0xFFu << 3)) == (last(metal, kRegSuCntl) & ~(0xFFu << 3)), "the rest of GRAS_SU_CNTL is the same");
@@ -141,7 +143,7 @@ void test_pipeline() {
     NmRenderPipelineLinkageExtPayload link{};
     for (const bool open_gl : {false, true}) {
         NmRenderPipelineExt2Payload ext{};
-        ext.ext2_flags = open_gl ? NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1 | NM_EXT2_FLAG_POINT_SIZE_INLINE : 0u;
+        ext.ext2_flags = open_gl ? NM_GL_PIPELINE_EXT2_FLAGS : 0u;
         const auto baked = words_of([&](IbWriter &w) { return emit_render_pipeline_state_immutable(w, pl, &mrt, &link, &ext); }, "immutable");
         const auto bin = words_of([&](IbWriter &w) { return emit_render_pipeline_state_binning_immutable(w, pl, &mrt, &link, &ext); }, "binning");
         const auto dyn = words_of([&](IbWriter &w) { return emit_render_pipeline_state_dynamic(w, pl, &mrt, &link, &ext); }, "dynamic");
@@ -153,8 +155,10 @@ void test_pipeline() {
               count(baked, kRegPointSize), count(bin, kRegPointSize));
         CHECK(count(dyn, kRegPointSize) == (open_gl ? 1 : 0) && count(bdyn, kRegPointSize) == (open_gl ? 1 : 0), "%s: inline",
               open_gl ? "OpenGL" : "Metal");
-        for (const auto *w : {&full, &vs})
+        for (const auto *w : {&full, &vs}) {
+            CHECK((last(*w, kRegClCntl) & kZeroGbScaleZ) != 0u, "%s: a clip range of 0..1", open_gl ? "OpenGL" : "Metal");
             CHECK(count(*w, kRegPointSize) == 1 && last(*w, kRegPointSize) == 16u, "%s: one pixel after a bind", open_gl ? "OpenGL" : "Metal");
+        }
         CHECK(dyn.size() <= 56u, "%zu words inline; a bind has 64, 8 of them for the draw state group and a stencil-only target", dyn.size());
     }
 }
