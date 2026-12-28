@@ -20,3 +20,14 @@ tools/compare-bundles build/out/NMAdrenoMetal.bundle <another one>
 Every input is pinned: Mesa by commit and tree (`manifests/mesa_pin_a8xx.json`), the tools and Rust by SHA-256 (`manifests/bundle_downloads.txt`).
 `tools/build-bundle --help` lists the steps. The bundle is signed ad hoc; the system that loads it has to trust its CDHash. This branch is kept for the
 [OPPO Pad Mini port](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release), which pins a commit of it. Origins and licences: [NOTICE](NOTICE).
+
+## Optional Hexagon offload on OPD2515
+
+The bundle includes the [MPSGraph and matrix client](objc/NativeAdrenoMetalV2/npu/README.md).
+It runs on the GPU by default. With the matching [OPDNativeNPU daemon](https://github.com/Weverses/OPPO-Pad-Mini-macOS-Release/tree/b60f838ace0090860593c77cb9f2f8e5a799279f/tools/tablet/OPDNativeNPU)
+and DSP module (ABI 0x0001001d), set `NM_NPU_OFFLOAD=1` for one application. FP32 stays on the GPU
+unless you also opt into reduced precision with `NM_NPU_FP32=1`. Unsupported calls, failed comparisons
+and slower candidates stay on Metal. The other Adreno devices do not install the offload hooks.
+
+`tools/build-bundle-a829 build/out` is the same builder under the name expected by the Pad Mini integration.
+To check the queue path locally, run `NMV2_OBJC_TEST_FILTER=test_npu_submission python3 tools/run_objc_tests.py --npu`.

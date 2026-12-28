@@ -9,6 +9,7 @@ The test binary links:
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 It runs twice: the mock device is an Adreno 740, then an Adreno 840 (NM_V2_MOCK_DEVICE=a840).
+With --npu it also checks the A829 queue integration, including the opt-in implicit wait mode.
 
 With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
 pointing at a host build of the pinned Mesa, cpp/air-to-nir is linked in instead and NM_V2_NO_AIR_COMPILER is not
@@ -83,6 +84,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mesa-src", default=os.environ.get("NM_MESA_SRC", ""))
     ap.add_argument("--mesa-build", default=os.environ.get("NM_MESA_BUILD", ""))
+    ap.add_argument("--npu", action="store_true", help="also link the OPD2515 offload client and exercise the NativeMetal queue")
     args = ap.parse_args()
     with_air = bool(args.mesa_src or args.mesa_build)
     if with_air and (not args.mesa_src or not os.path.isfile(os.path.join(args.mesa_build, "src/compiler/nir/libnir.a"))):
@@ -100,6 +102,9 @@ def main() -> int:
         env = os.environ.copy()
         cargo_target = Path(env.get("CARGO_TARGET_DIR") or (td_path / "cargo-target"))
         env["CARGO_TARGET_DIR"] = str(cargo_target)
+        # Unoptimised prepare_batch_impl exhausts the macOS GCD worker stack.
+        # Keep debug assertions and overflow checks for the host transport.
+        env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
 
         run(
             [
@@ -142,7 +147,20 @@ def main() -> int:
         ]
         objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
 
+        probe = subprocess.run(
+            ["xcrun", "clang++", "-isysroot", sdk, "-x", "objective-c++", "-fsyntax-only", "-"],
+            input=b"#import <Metal/Metal.h>\nMTLForwardProgressUsage probe;\n", stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode:
+            objc_flags.append("-DNM_SDK_NO_FORWARD_PROGRESS_USAGE")
         objs: list[str] = []
+        if args.npu:
+            objc_flags.append("-DNM_A829_NPU=1")
+            npu = objc_dir / "npu"
+            for name, flags in (("Offload.mm", objc_flags), ("opd_npu_client.cpp", ["-fno-exceptions"])):
+                obj = td_path / (name + ".o")
+                run(clang + flags + ["-c", str(npu / name), "-o", str(obj)])
+                objs.append(str(obj))
         for src_rel in PM4_SOURCES:
             obj = td_path / (Path(src_rel).stem + ".o")
             run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
@@ -217,6 +235,13 @@ def main() -> int:
             print(f"== mock device {chip}", flush=True)
             if subprocess.run([str(bin_path)], env={**os.environ, "NM_V2_MOCK_DEVICE": chip}).returncode != 0:
                 failed.append(chip)
+        if args.npu:
+            for chip, enable, waits in (("a740", "1", "0"), ("a840", "1", "0"), ("a829", "0", "0"), ("a829", "1", "0"), ("a829", "1", "1")):
+                print(f"== {chip}: offload={enable}, implicit commit={waits}", flush=True)
+                run([str(bin_path)], timeout=30, env={
+                    **os.environ, "NM_V2_MOCK_DEVICE": chip, "NMV2_OBJC_TEST_FILTER": "test_npu_submission",
+                    "NM_NPU_OFFLOAD": enable, "NATIVE_METAL_WAIT_COMMITS": waits,
+                })
         if failed:
             raise SystemExit(f"FAIL: runtime tests on the mock device {', '.join(failed)}")
     return 0

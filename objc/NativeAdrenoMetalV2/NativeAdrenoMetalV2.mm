@@ -187,6 +187,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "nm_icb.h"
 #include "nm_io.h"
 #include "nm_logic_op.h"
+#include "npu/Offload.hpp"
 #include "nm_ws_capture_skip.h"
 #include "nm_shcache_files.h"
 #include "nm_surface_sync.h"
@@ -27369,7 +27370,7 @@ static NMV2ComputePipelineReflection *nm_v2_opencl_image_reflection(NSString *na
     _shaderSlab = nil;
 }
 - (MTLSize)requiredThreadsPerThreadgroup { return MTLSizeMake(0, 0, 0); }
-#if defined(__MAC_27_0)
+#if defined(__MAC_27_0) && !defined(NM_SDK_NO_FORWARD_PROGRESS_USAGE)
 - (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
 #else
 - (NSUInteger)forwardProgressUsage { return 0; }
@@ -54372,6 +54373,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     nm_v2_fill_base_limits(deviceObj);
+    if (state->_devInfo.chip_id == NM_ADRENO829_CHIP_ID) nm_npu_install(deviceObj);
     return deviceObj;
 }
 
@@ -54511,13 +54513,8 @@ extern "C" uint32_t nm_v2_host_test_air_compile_flags(id<MTLDevice> device,
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
     if (!state) return nil;
-    Class cls = nm_v2_metal_device_class();
-    if (!cls) return nil;
-    id deviceObj = [[cls alloc] init];
+    id deviceObj = nm_v2_make_metal_device(state);
     if (!deviceObj) return nil;
-    state->_device = deviceObj;
-    objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    nm_v2_fill_base_limits(deviceObj);
     SEL initFQ = sel_registerName("initFeatureQueries");
     if ([deviceObj respondsToSelector:initFQ]) {
         ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);

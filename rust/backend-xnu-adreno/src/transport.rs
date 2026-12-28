@@ -864,10 +864,25 @@ impl MockXnuTransport {
         }
     }
 
-    /// Host-mock device selection by name (`a840` = [`Self::adreno840`]); anything else = default.
+    /// Host-mock device selection by name or chip ID; unrecognised names use the default.
     #[must_use]
     pub fn for_mock_device(name: Option<&str>) -> Self {
         match name {
+            // OPD2515 shares the A840 VA window, trap and UBWC layout, but has 2432 KiB GMEM.
+            Some("a829") | Some("0x44030a20") => Self {
+                params_flags: params_flags::HOST_IMPORT
+                    | params_flags::OWNED_COHERENT
+                    | params_flags::SUBMIT_MANIFEST
+                    | params_flags::SUBMIT_MANIFEST_SEED
+                    | params_flags::STATUS_PAGE
+                    | params_flags::SUBMIT_MANIFEST_FLEX,
+                device_info_override: Some(NativeAdrenoAbiDeviceInfo {
+                    chip_id: native_metal_schema::ADRENO829_CHIP_ID,
+                    gmem_bytes: native_metal_schema::ADRENO829_GMEM_BYTES,
+                    ..crate::chip::a840_device_info_stub()
+                }),
+                ..Self::default()
+            },
             Some("a840") | Some("0x44050a31") => Self::adreno840(),
             _ => Self::default(),
         }
