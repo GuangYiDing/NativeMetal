@@ -5515,7 +5515,7 @@ static uint16_t nmv2_last_buffer_texture_copy(id<MTLTexture> t, NmBufferTextureC
 }
 
 // Stands for a CAMetalLayer, with the colour space rule of its -setPixelFormat: (macOS 27.3): a layer whose program has set none
-// gets the default one of the format, a linear one for half-float.
+// gets the default one of the format, a linear one for half-float. It raises for a wide format, as QuartzCore does on this device.
 static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only their addresses are used
 @interface NMV2TestLayer : NSObject {
 @public
@@ -5523,14 +5523,18 @@ static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only thei
     BOOL _opaque;
     BOOL _ownSpace;
     const void *_space;
+    id _spaceKept;   // as the layer does with a real one
 }
 - (void)setPixelFormat:(NSUInteger)format;
 - (void)setOpaque:(BOOL)opaque;
 - (BOOL)nonDefaultColorspace;
 - (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own;
+- (void)setColorspace:(CGColorSpaceRef)space;
+- (CGColorSpaceRef)colorspace;
 @end
 @implementation NMV2TestLayer
 - (void)setPixelFormat:(NSUInteger)format {
+    if (format >= 550 && format <= 555) [NSException raise:@"CAMetalLayerInvalid" format:@"unsupported extended range format"];
     if (!_space || !_ownSpace) {
         _space = format == (NSUInteger)MTLPixelFormatRGBA16Float ? &gTestLinearSpace : &gTestCodedSpace;
         _ownSpace = NO;
@@ -5540,9 +5544,13 @@ static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only thei
 - (void)setOpaque:(BOOL)opaque { _opaque = opaque; }
 - (BOOL)nonDefaultColorspace { return _ownSpace; }
 - (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own {
+    const void *const given = space;
+    _spaceKept = given == nullptr || given == &gTestLinearSpace || given == &gTestCodedSpace || given == &gTestProgramSpace ? nil : (__bridge id)space;
     _space = space;
     _ownSpace = own;
 }
+- (void)setColorspace:(CGColorSpaceRef)space { [self setColorspace:space nonDefault:YES]; }
+- (CGColorSpaceRef)colorspace { return (CGColorSpaceRef)_space; }
 @end
 
 // Wide colour (BGR10_XR, BGRA10_XR) in a program (nm-xr10-apps, gen8): half-float inside, 10-bit codes for the processor, a
@@ -5755,6 +5763,45 @@ static void test_xr10_apps(id<MTLDevice> dev) {
     [layer setColorspace:(CGColorSpaceRef)&gTestProgramSpace nonDefault:YES];
     [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
     assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_space == &gTestProgramSpace && layer->_ownSpace);
+    // The sRGB kinds: half-float holds the linear light the codes are made of, so the colour space is the linear one.
+    const auto named = [](const char *name) -> CGColorSpaceRef {
+        const auto create = (CGColorSpaceRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "CGColorSpaceCreateWithName");
+        const auto text = (const CFStringRef *)dlsym(RTLD_DEFAULT, name);
+        assert(create && text);
+        return create(*text);
+    };
+    const CGColorSpaceRef p3 = named("kCGColorSpaceDisplayP3"), linearP3 = named("kCGColorSpaceExtendedLinearDisplayP3");
+    const CGColorSpaceRef linearSrgb = named("kCGColorSpaceExtendedLinearSRGB");
+    layer = [[NMV2TestLayer alloc] init];
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA10_XR_sRGB];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && !layer->_opaque && CFEqual(layer->_space, linearSrgb) && !layer->_ownSpace);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR_sRGB];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_opaque && CFEqual(layer->_space, linearSrgb) && !layer->_ownSpace);
+    // A space the program sets, after the format or before it: its linear twin. Another format gets the program's own back.
+    [layer setColorspace:p3];
+    assert(layer->_ownSpace && CFEqual(layer->_space, linearP3));
+    // The same format again, or the space read from the layer and given back, changes nothing.
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR_sRGB];
+    [layer setColorspace:layer.colorspace];
+    assert(layer->_ownSpace && CFEqual(layer->_space, linearP3));
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatBGRA8Unorm && layer->_ownSpace && layer->_space == p3);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA10_XR_sRGB];
+    assert(layer->_ownSpace && CFEqual(layer->_space, linearP3));
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
+    assert(layer->_ownSpace && layer->_space == p3);
+    // With any other format the program's space goes on as it is.
+    [layer setColorspace:linearP3];
+    assert(layer->_space == linearP3);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
+    // What QuartzCore refuses it still refuses, and the program can catch that.
+    BOOL raised = NO;
+    @try {
+        [layer setPixelFormat:550];
+    } @catch (NSException *) {
+        raised = YES;
+    }
+    assert(raised && layer->_format == (NSUInteger)MTLPixelFormatBGRA8Unorm);
     printf("PASS: test_xr10_apps\n");
 }
 

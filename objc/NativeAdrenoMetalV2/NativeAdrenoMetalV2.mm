@@ -60131,19 +60131,52 @@ static const void *nm_v2_extended_srgb(void) {
     }();
     return space;
 }
-static void (*gNMV2LayerSetPixelFormat)(id, SEL, NSUInteger) = nullptr;
-static void nm_v2_layer_set_pixel_format(id layer, SEL sel, NSUInteger asked) {
-    if (__builtin_expect(!nm_xr10_is((uint64_t)asked), 1)) {
-        gNMV2LayerSetPixelFormat(layer, sel, asked);
-        return;
-    }
-    gNMV2LayerSetPixelFormat(layer, sel, (NSUInteger)kNmMtlRGBA16Float);
+//
+// A picture of an _sRGB kind holds codes that the chip makes of linear light. Ours is half-float as well and keeps the linear light, and
+// so do the pipelines for these formats. The layer therefore gets the linear twin of the colour space that the codes would have. The
+// program may set its space before the format or after it; the one it gave is kept with the layer and comes back with another format.
+static const char kNMV2LayerCodedSpace = 0;   // while the layer shows an _sRGB kind: the program's colour space, NSNull for none
+static void (*gNMV2LayerSetPixelFormat)(void *, SEL, NSUInteger) = nullptr;
+static void (*gNMV2LayerSetColorspace)(void *, SEL, const void *) = nullptr;
+static void nm_v2_layer_give_space(id layer, const void *space, BOOL own) {
+    ((void (*)(id, SEL, const void *, BOOL))objc_msgSend)(layer, sel_registerName("setColorspace:nonDefault:"), space, own);
+}
+static const void *nm_v2_layer_space(id layer) {
+    return ((const void *(*)(id, SEL))objc_msgSend)(layer, sel_registerName("colorspace"));
+}
+static bool nm_v2_layer_is_linear(void *self) {
+    return objc_getAssociatedObject((__bridge id)self, &kNMV2LayerCodedSpace) != nil;
+}
+__attribute__((noinline)) static void nm_v2_layer_set_linear_space(void *self, SEL, const void *coded) {
+    static const auto create = (const void *(*)(const void *))dlsym(RTLD_DEFAULT, "CGColorSpaceCreateExtendedLinearized");
+    id const layer = (__bridge id)self;
+    // The program gives back what it has read from the layer, which is the twin: nothing changes.
+    if (coded && nm_v2_layer_is_linear(self) && coded == nm_v2_layer_space(layer)) return;
+    const void *const from = coded ? coded : nm_v2_extended_srgb();
+    const void *const linear = create && from ? create(from) : nullptr;
+    objc_setAssociatedObject(layer, &kNMV2LayerCodedSpace, coded ? (__bridge id)coded : (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // One without a twin is linear itself. None at all: a default, which the next change of the format replaces.
+    nm_v2_layer_give_space(layer, linear ? linear : coded, coded != nullptr);
+    if (linear) CFRelease(linear);
+}
+__attribute__((noinline)) static void nm_v2_layer_leave_linear_space(void *self) {
+    id const layer = (__bridge id)self;
+    id const coded = objc_getAssociatedObject(layer, &kNMV2LayerCodedSpace);
+    if (coded != (id)[NSNull null]) nm_v2_layer_give_space(layer, (__bridge const void *)coded, YES);
+    objc_setAssociatedObject(layer, &kNMV2LayerCodedSpace, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+__attribute__((noinline)) static void nm_v2_layer_set_wide(void *self, SEL sel, NSUInteger asked) {
+    id const layer = (__bridge id)self;
+    gNMV2LayerSetPixelFormat(self, sel, (NSUInteger)kNmMtlRGBA16Float);
     const BOOL ownSpace = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("nonDefaultColorspace"));
-    const void *const space = ownSpace ? nullptr : nm_v2_extended_srgb();
-    if (space)
-        ((void (*)(id, SEL, const void *, BOOL))objc_msgSend)(layer, sel_registerName("setColorspace:nonDefault:"), space, NO);
+    if (nm_xr10_srgb((uint64_t)asked)) {
+        if (!ownSpace) nm_v2_layer_set_linear_space(self, sel, nullptr);
+        else if (!nm_v2_layer_is_linear(self)) nm_v2_layer_set_linear_space(self, sel, nm_v2_layer_space(layer));
+    } else if (const void *const space = ownSpace ? nullptr : nm_v2_extended_srgb()) {
+        nm_v2_layer_give_space(layer, space, NO);
+    }
     // A picture without alpha covers what is behind it; half-float has an alpha the program does not know of.
-    if (!nm_xr10_alpha((uint64_t)asked))
+    if (!nm_xr10_alpha((uint64_t)asked) && !nm_xr10_srgb_alpha((uint64_t)asked))
         ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setOpaque:"), YES);
     static std::atomic<bool> sFirst{false};
     if (!sFirst.exchange(true, std::memory_order_relaxed)) {
@@ -60152,6 +60185,17 @@ static void nm_v2_layer_set_pixel_format(id layer, SEL sel, NSUInteger asked) {
                (unsigned long)asked, ownSpace ? 1u : 0u);
     }
 }
+// Every other format goes on to QuartzCore by a jump. It raises an exception for one it does not know, which a program may catch; this file
+// is built without exceptions, so none gets through a frame of ours, and the program would end.
+static void nm_v2_layer_set_pixel_format(void *self, SEL sel, NSUInteger asked) {
+    if (!nm_xr10_srgb((uint64_t)asked) && nm_v2_layer_is_linear(self)) nm_v2_layer_leave_linear_space(self);
+    if (nm_xr10_is((uint64_t)asked) || nm_xr10_srgb((uint64_t)asked)) [[clang::musttail]] return nm_v2_layer_set_wide(self, sel, asked);
+    [[clang::musttail]] return gNMV2LayerSetPixelFormat(self, sel, asked);
+}
+static void nm_v2_layer_set_colorspace(void *self, SEL sel, const void *space) {
+    if (nm_v2_layer_is_linear(self)) [[clang::musttail]] return nm_v2_layer_set_linear_space(self, sel, space);
+    [[clang::musttail]] return gNMV2LayerSetColorspace(self, sel, space);
+}
 static BOOL nm_v2_install_layer_formats(Class layer) {
     if (!layer) return NO;   // a program without windows
     static std::atomic<bool> sDone{false};
@@ -60159,6 +60203,8 @@ static BOOL nm_v2_install_layer_formats(Class layer) {
         {"setPixelFormat:", "v24@0:8Q16"},
         {"nonDefaultColorspace", "B16@0:8"},
         {"setColorspace:nonDefault:", "v28@0:8^{CGColorSpace=}16B24"},
+        {"setColorspace:", "v24@0:8^{CGColorSpace=}16"},
+        {"colorspace", "^{CGColorSpace=}16@0:8"},
     };
     for (const auto &used : kUsed) {
         Method method = class_getInstanceMethod(layer, sel_registerName(used.name));
@@ -60169,8 +60215,11 @@ static BOOL nm_v2_install_layer_formats(Class layer) {
     }
     if (sDone.exchange(true)) return YES;
     Method m = class_getInstanceMethod(layer, sel_registerName(kUsed[0].name));
-    gNMV2LayerSetPixelFormat = (void (*)(id, SEL, NSUInteger))method_getImplementation(m);
+    gNMV2LayerSetPixelFormat = (void (*)(void *, SEL, NSUInteger))method_getImplementation(m);
     method_setImplementation(m, (IMP)nm_v2_layer_set_pixel_format);
+    Method space = class_getInstanceMethod(layer, sel_registerName(kUsed[3].name));
+    gNMV2LayerSetColorspace = (void (*)(void *, SEL, const void *))method_getImplementation(space);
+    method_setImplementation(space, (IMP)nm_v2_layer_set_colorspace);
     return YES;
 }
 
