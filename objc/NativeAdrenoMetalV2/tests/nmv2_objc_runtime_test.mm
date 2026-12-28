@@ -7990,6 +7990,19 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
 }
 
+#if NM_A829_NPU
+extern "C" bool nm_npu_test_submission(id<MTLDevice>, bool, bool);
+static void test_npu_submission(id<MTLDevice> dev) {
+    const bool enabled = getenv("NM_NPU_OFFLOAD") && !strcmp(getenv("NM_NPU_OFFLOAD"), "1");
+    const bool implicit = getenv("NATIVE_METAL_WAIT_COMMITS") && !strcmp(getenv("NATIVE_METAL_WAIT_COMMITS"), "1");
+    const char *chip = getenv("NM_V2_MOCK_DEVICE") ?: "";
+    const bool a829 = !strcmp(chip, "a829") || !strcmp(chip, "0x44030a20");
+    if (a829) assert([dev.name containsString:@"829"]);
+    assert(nm_npu_test_submission(dev, a829 && enabled, implicit));
+    printf("PASS: test_npu_submission (%s, %s)\n", a829 && enabled ? "on" : "off", implicit ? "commit and waits" : "commit");
+}
+#endif
+
 int main() {
     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
@@ -7998,6 +8011,9 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+#if NM_A829_NPU
+        NMV2_RUN_TEST(test_npu_submission, dev);
+#endif
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);

@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Mac-only Apple Metal vs the OPD2515 simulator; never contacts a tablet."""
+import contextlib
+import itertools
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+os.chdir(Path(__file__).resolve().parents[1])
+runtime = Path(os.environ.get('OPD2515_ROOT') or '../../OPPO-Pad-Mini-npu')
+if len(sys.argv) != 1:
+    sys.exit(f'usage: tools/test-npu (source: {runtime})')
+out = Path('build/npu')
+check = out / 'check'
+daemon = out / 'simulator/opd-npud'
+source = runtime / 'tools/tablet/OPDNativeNPU'
+tests = Path('objc/NativeAdrenoMetalV2/npu/tests')
+env = dict(os.environ, NM_NPU_OFFLOAD='1', NM_NPU_FP32='1')
+# The simulator computes in seconds what the DSP does in milliseconds.
+env['OPD_NPU_SIM_BUDGET_MS'] = '30000'
+env.pop('OPD_NPU_FAULT', None)
+env.pop('NM_NPU_STATS', None)
+instances = itertools.count()
+
+def run(*args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+@contextlib.contextmanager
+def service(fault=''):
+    env['OPD_NPU_SERVICE'] = f'org.opd2515.npud.metal.{os.getpid()}.{next(instances)}'
+    with subprocess.Popen([daemon, '--simulate'], env=dict(env, OPD_NPU_FAULT=fault),
+                          stderr=subprocess.PIPE, text=True) as p:
+        try:
+            line = p.stderr.readline()
+            if 'ready' not in line:
+                raise RuntimeError(line)
+            yield p
+        finally:
+            if p.poll() is None:
+                p.terminate()
+            p.wait(timeout=5)
+
+run('tools/check-npu-client')
+run('tools/build-npu-test')
+run('xcrun','clang++','-std=c++20','-O2','-Wall','-Wextra','-fblocks',
+    tests/'Convert.cpp','-o',out/'convert')
+run(out/'convert')
+run('bash',source/'daemon/build-sim.sh',daemon.parent)
+run('xcrun','clang++','-std=c++20','-DOPD_NPU_SIMULATOR=1','-I',source,
+    tests/'InFlight.cpp','-o',out/'in-flight')
+run(check,env=dict(env,NM_NPU_OFFLOAD='0'))
+run(check,'waiting',env=dict(env,NM_NPU_OFFLOAD='0'))
+env['OPD_NPU_SERVICE'] = f'org.opd2515.npud.metal.absent.{os.getpid()}'
+run(check,'no-daemon',env=env)
+for fault in ['cold','paused1s']:
+    with service(fault):
+        print(f'Testing {fault} without preflight', flush=True)
+        run(check,'startup',env=env,timeout=10)
+with service('cold'):
+    result = subprocess.run([check],env=env,capture_output=True,text=True,timeout=60)
+    print(result.stdout,end='',flush=True)
+    ready = re.search(r'^READY wait_ms=([0-9.]+)$',result.stdout,re.M)
+    if (result.returncode or not ready or not 1000 <= float(ready[1]) < 5000 or
+            result.stdout.count('PASS ') != 64):
+        raise RuntimeError('cold preflight or graph checks failed: ' + result.stderr)
+# A registered but unresponsive private daemon must cause one bounded
+# startup failure, never a full suite of spurious graph failures.
+with service() as p:
+    p.send_signal(signal.SIGSTOP)
+    try:
+        result = subprocess.run([check],env=env,capture_output=True,text=True,timeout=8)
+    finally:
+        p.send_signal(signal.SIGCONT)
+    failed = re.fullmatch(r'FAIL NPU startup wait_ms=([0-9.]+) reason=READY timeout\n',result.stdout)
+    if result.returncode != 1 or not failed or not 4900 <= float(failed[1]) < 5500:
+        raise RuntimeError('READY timeout: ' + result.stdout + result.stderr)
+    print(f'PASS one startup timeout at {failed[1]} ms',flush=True)
+# Three missed warm samples used to consume calls 2–4, leaving the graph
+# "qualified" at call 7 but with no measured runs on the chosen path.
+for mode in ['basic','matrix']:
+    with service('retry3'):
+        result = subprocess.run([check,mode],env=env,capture_output=True,text=True,timeout=12)
+        print(result.stdout,end='',flush=True)
+        if result.returncode or result.stdout.count('eagain=3 samples=12 ') != 1:
+            raise RuntimeError('lost warm-up sample: ' + result.stderr)
+with service('eagain'):
+    start = time.monotonic()
+    result = subprocess.run([check,'basic'],env=env,capture_output=True,text=True,timeout=10)
+    elapsed = time.monotonic() - start
+    timeout = re.search(r'^FAIL relu reason=EAGAIN eagain=(\d+) samples=0 timeout_ms=5000$',result.stdout,re.M)
+    if result.returncode != 1 or not timeout or int(timeout[1]) < 2 or not 4.9 <= elapsed < 8:
+        raise RuntimeError('sample timeout: ' + result.stdout + result.stderr)
+    print(f'PASS persistent EAGAIN: {timeout[1]} deferrals, one failure after {elapsed:.2f} s',flush=True)
+for fault, reason in [('eagain','EAGAIN'),('eio','EIO'),('corrupt','output-nonfinite')]:
+    with service(fault):
+        run(check,'fault',reason,env=env)
+with service('delay') as p:
+    with subprocess.Popen([check,'fault','EPIPE'],env=env) as app:
+        run(out/'in-flight',env=env)
+        p.kill()
+        if app.wait(timeout=10):
+            raise RuntimeError('daemon death fallback')
+    print('PASS simulator killed during RUN', flush=True)
+with service():
+    default = env.copy()
+    default.pop('NM_NPU_FP32')
+    run(check,'precision',env=default)
+    for mode in ['precision','review','matrix']:
+        run(check,mode,env=dict(env,NM_NPU_FP32='0'))
+    for mode in ['precision','waiting','review','rechecks','storage','ranges','varied','refusals','threads','stress','bench','variants']:
+        run(check,mode,env=env)
+    run('leaks','--atExit','--',check,'basic',env=env)

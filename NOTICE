@@ -49,6 +49,12 @@ published under MIT; its notice, at the end of this file, has to stay with them.
 
 8. Weverses/NativeMetal-A829 (https://github.com/Weverses/NativeMetal-A829), BSD-2-Clause-Patent: the idea of an RGB
    picture for YCbCr surfaces, and other methods named in the commits that use them.
+   Optional OPD2515 offload: objc/NativeAdrenoMetalV2/npu and the companion check tools are based on
+   Weverses/NativeMetal-A829 e7742ea. The NativeMetal integration is under BSD-2-Clause-Patent.
+   The original MIT portions retain their MIT licence and notice below. The client and wire headers
+   are BSD-2-Clause-Patent. Capture.hpp, Compiler.hpp and Graph.hpp include adaptations of
+   sqlsec/Snapdragon-Hackintosh (https://github.com/sqlsec/Snapdragon-Hackintosh), eaa3489, MIT.
+   Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors.
    tools/build-bundle takes from its tools/build-bundle-a829, tools/a830-build-config and tools/a830-pac (MIT) the list of
    Mesa's libraries, the renamed imports of the Rust archive and the checks of the finished library. They are derived from
    tools/native-bundle/build-native-bundle.sh of deanu/onepluspad-2pro-macos
