@@ -3364,9 +3364,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             (rp.sample_count <= 1u) &&
                             (rp.reserved <= 1u) &&
                             plan.total_tiles >= 2u &&
-                            !hw_vsc_disabled() &&
-                            limits.vsc_bo_va != 0ULL &&
-                            limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
                             limits.lrz_tracker &&
                             limits.lrz_tracker->slot_bytes >= 0x2000u &&
                             rp.has_depth_stencil &&
@@ -3375,10 +3372,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             scan_pass_fb_fetch_mask(ci, end_ci) == 0u) {
                             const auto &ds = rp.depth_stencil;
                             if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
-                                gmem_lrz_eligible = true;
+                                // GMEM CLEAR populates LRZ inside the HW VSC binning pass, so it requires vsc_bo.
+                                if (!hw_vsc_disabled() &&
+                                    limits.vsc_bo_va != 0ULL &&
+                                    limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES) {
+                                    gmem_lrz_eligible = true;
+                                }
                             } else if (ds.load_action == NM_LOAD_ACTION_LOAD &&
                                        !sDisableCrossPassLrzGmem &&
                                        (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u) {
+                                // Cross-pass LOAD reuse reads existing slot.lrz_buf_va from lrz_scratch_bo and
+                                // works even on <4-draw GMEM passes without a VSC BO (run_hw_vsc == false).
                                 for (uint32_t si = 0u; si < nm::kPm4LrzSlots; ++si) {
                                     const auto &s = limits.lrz_tracker->slots[si];
                                     if (s.valid && s.depth_va == ds.va &&

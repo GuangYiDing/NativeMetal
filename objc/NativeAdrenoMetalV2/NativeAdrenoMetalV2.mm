@@ -184,6 +184,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "nm_accel.h"
 #include "nm_barrier_limit.h"
 #include "nm_border_color.h"
+#include "nm_commit_offload.h"
 #include "nm_format_places.h"
 #include "nm_gpu_times.h"
 #include "nm_icb.h"
@@ -6341,20 +6342,29 @@ static bool nm_v2_boot_word_present(const char *word) {
     }
     return false;
 }
-// The number behind the boot word `key` ("name="); `absent` when the line cannot be read or has no such word with a number.
-static uint32_t nm_v2_boot_word_number(const char *key, uint32_t absent) {
+// The number behind the boot word `key` ("name="); returns true and stores into `*out` (clamped to UINT32_MAX on
+// overflow) when present, or false when absent.
+static bool nm_v2_boot_word_number_opt(const char *key, uint32_t *out) {
     char args[2048];
     size_t len = sizeof(args) - 1;
-    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return absent;
+    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return false;
     args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
     const size_t keyLen = strlen(key);
     for (const char *w = strstr(args, key); w; w = strstr(w + 1, key)) {
         if ((w != args && w[-1] != ' ') || w[keyLen] < '0' || w[keyLen] > '9') continue;
         char *end = nullptr;
         const unsigned long v = strtoul(w + keyLen, &end, 10);
-        if (*end == '\0' || *end == ' ') return (v <= UINT32_MAX) ? (uint32_t)v : UINT32_MAX;
+        if (*end == '\0' || *end == ' ') {
+            if (out) *out = (v <= UINT32_MAX) ? (uint32_t)v : UINT32_MAX;
+            return true;
+        }
     }
-    return absent;
+    return false;
+}
+// The number behind the boot word `key` ("name="); `absent` when the line cannot be read or has no such word with a number.
+static uint32_t nm_v2_boot_word_number(const char *key, uint32_t absent) {
+    uint32_t val = absent;
+    return nm_v2_boot_word_number_opt(key, &val) ? val : absent;
 }
 // When the shader processors of a gen8 chip throw their bindless descriptors away: boot word nm-bindless-invalidate=<n> for
 // every process, WindowServer too, or NM_A840_BINDLESS_INVALIDATE=<n> in the environment of one. 2, built in: at the start of a
@@ -6372,18 +6382,25 @@ __attribute__((constructor)) static void nm_v2_bindless_invalidate_bridge(void) 
 // buffers are joined into one submission (measured on Cyberpunk 2077: a third fewer submissions, +0.9 FPS), and one that
 // only computes from 128 dispatches on.
 static uint32_t nm_v2_commit_offload_ops(BOOL pureCompute) {
-    static const auto fromEnv = [](const char *name) -> uint32_t {
+    struct OptU32 { bool set; uint32_t val; };
+    static const auto fromEnv = [](const char *name) -> OptU32 {
         const char *e = getenv(name);
-        return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : UINT32_MAX;
+        if (!e || e[0] == '\0') return {false, 0u};
+        const unsigned long v = strtoul(e, nullptr, 10);
+        return {true, (v <= UINT32_MAX) ? (uint32_t)v : UINT32_MAX};
     };
-    static const uint32_t envOps = fromEnv("NM_V2_INLINE_COMMIT_MAX_OPS");
-    static const uint32_t envCompute = fromEnv("NM_V2_INLINE_COMPUTE_MAX_OPS");
-    static const uint32_t bootOps = nm_v2_boot_word_number("nm-commit-offload=", 0u);
+    static const OptU32 envOps = fromEnv("NM_V2_INLINE_COMMIT_MAX_OPS");
+    static const OptU32 envCompute = fromEnv("NM_V2_INLINE_COMPUTE_MAX_OPS");
+    static const OptU32 bootOps = []() -> OptU32 {
+        uint32_t v = 0u;
+        return {nm_v2_boot_word_number_opt("nm-commit-offload=", &v), v};
+    }();
     const bool gen8 = nm_chip_is_gen8(nm_v2_desc_chip()) != 0;
-    if (pureCompute && envCompute != UINT32_MAX) return envCompute;
-    if (envOps != UINT32_MAX && (!pureCompute || gen8)) return envOps;
-    if (bootOps != 0u) return bootOps;
-    return gen8 ? 16u : (pureCompute ? 128u : 0u);
+    return nm_resolve_commit_offload_ops(
+        gen8, pureCompute != NO,
+        envOps.set, envOps.val,
+        envCompute.set, envCompute.val,
+        bootOps.set, bootOps.val);
 }
 // The read-only pack of ready-made shaders in the bundle (Contents/Resources/air-cache.nmpack, made with
 // cpp/air-to-nir/tools/pack_air_cache.py). It has a switch of its own: it works with nm-disk-cache=0 too, and in the sandboxes
