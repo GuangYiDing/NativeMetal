@@ -93,7 +93,7 @@ def run_compiler_shim_tests(repo_root: Path) -> None:
 def run_accel_tests(repo_root: Path) -> None:
     """The builder of acceleration structures and the rules of ray tracing, parts of the Objective-C++ front end that are plain C++."""
     with tempfile.TemporaryDirectory() as td:
-        for name in ("nm_accel_test", "nm_ray_rules_test"):
+        for name in ("nm_accel_test", "nm_ray_rules_test", "nm_commit_offload_test"):
             bin_path = Path(td) / name
             cmd = [
                 "g++",

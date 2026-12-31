@@ -1154,6 +1154,35 @@ fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
     mb * MIB
 }
 
+/// Returns whether this batch can actually use the HW VSC binning BO.
+///
+/// Mirrors `emitter_a8xx.cpp` (`a840_vsc_gmem_candidate` / `vsc_tile_draw_fit`):
+/// pure-SYSMEM passes and Gen8 GMEM passes with `< 4` total draws never emit HW VSC
+/// binning, so 2D/UI clients and low-draw Metal passes pay 0 bytes and 0 ms (no lazy
+/// 8 MiB `vsc_bo` alloc under `d.inner.lock()`). Using batch-wide `gmem_draw_count`
+/// preserves VSC eligibility if `try_merge_gmem_rp` combines two 2-draw GMEM passes.
+#[allow(dead_code)]
+fn batch_needs_vsc_bo(
+    gen8: bool,
+    prepared: Option<&metal_plan::BatchTelemetryStats>,
+    taken_pass_count: usize,
+    taken_draw_count: u64,
+) -> bool {
+    const GEN8_VSC_MIN_DRAWS: u64 = 4;
+    match prepared {
+        Some(t) => {
+            if t.gmem_pass_count == 0 {
+                false
+            } else if gen8 {
+                t.gmem_draw_count >= GEN8_VSC_MIN_DRAWS
+            } else {
+                true
+            }
+        }
+        None => taken_pass_count > 0 && (!gen8 || taken_draw_count >= GEN8_VSC_MIN_DRAWS),
+    }
+}
+
 impl Drop for DeviceInner {
     fn drop(&mut self) {
         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
@@ -13505,20 +13534,22 @@ fn batch_commit_impl(
                     !is_a750 && !gen8
                 };
                 if !vsc_disabled {
-                    let has_rp = opt_prepared.as_ref().map_or_else(
-                        || taken_plan.pass_count() > 0,
-                        |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
+                    let need_vsc = batch_needs_vsc_bo(
+                        gen8,
+                        opt_prepared.as_ref().map(|p| &p.telemetry),
+                        taken_plan.pass_count(),
+                        taken_plan.total_draw_count(),
                     );
                     let need_vsc_alloc = match g.vsc_bo {
                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
-                            if has_rp {
+                            if need_vsc {
                                 g.vsc_last_used = Some(std::time::Instant::now());
                             }
                             vsc_va = va;
                             vsc_bytes = sz;
                             false
                         }
-                        _ => has_rp,
+                        _ => need_vsc,
                     };
                     if need_vsc_alloc {
                         if let Some((_, old_tok, _, _)) = g.vsc_bo.take() {
@@ -13580,6 +13611,21 @@ fn batch_commit_impl(
                                                         VSC_META_BYTES,
                                                     );
                                                 }
+                                            }
+                                        }
+                                    } else if gen8 {
+                                        // A8XX (gmem_a8xx.cpp) uses fixed NM_A740_VSC_SIZE_OFFSET (0x600000) +
+                                        // STATE_OFFSET (0x601000) = 8 KiB tail; prim/draw streams are written by
+                                        // VSC_BINNING_START before read (and kernel mBoAlloc already zeroed pages).
+                                        const A8XX_VSC_META_OFF: usize = 0x600000;
+                                        const A8XX_VSC_META_BYTES: usize = 0x2000;
+                                        if len >= A8XX_VSC_META_OFF + A8XX_VSC_META_BYTES {
+                                            unsafe {
+                                                core::ptr::write_bytes(
+                                                    ptr.add(A8XX_VSC_META_OFF),
+                                                    0,
+                                                    A8XX_VSC_META_BYTES,
+                                                );
                                             }
                                         }
                                     } else {
@@ -24209,6 +24255,44 @@ mod tests {
             assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
         }
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_batch_needs_vsc_bo_gating() {
+        let pure_sysmem = metal_plan::BatchTelemetryStats {
+            sysmem_pass_count: 2,
+            gmem_pass_count: 0,
+            gmem_draw_count: 0,
+            ..Default::default()
+        };
+        // Pure-SYSMEM batches never need VSC BO on Gen8 or Gen7 (0 bytes for 2D/UI & metal_light/t9/t35).
+        assert!(!batch_needs_vsc_bo(true, Some(&pure_sysmem), 2, 10));
+        assert!(!batch_needs_vsc_bo(false, Some(&pure_sysmem), 2, 10));
+
+        // Gen8 GMEM passes with < 4 total draws cannot pass vsc_tile_draw_fit -> skip 8 MiB alloc.
+        let gen8_low_draw = metal_plan::BatchTelemetryStats {
+            gmem_pass_count: 1,
+            gmem_draw_count: 3,
+            ..Default::default()
+        };
+        assert!(!batch_needs_vsc_bo(true, Some(&gen8_low_draw), 1, 3));
+        // Gen7 keeps allocating on any GMEM pass.
+        assert!(batch_needs_vsc_bo(false, Some(&gen8_low_draw), 1, 3));
+
+        // Gen8 GMEM passes with >= 4 total draws (single pass or 2+2 mergeable passes) allocate VSC BO.
+        let gen8_vsc_eligible = metal_plan::BatchTelemetryStats {
+            gmem_pass_count: 2,
+            gmem_draw_count: 4,
+            ..Default::default()
+        };
+        assert!(batch_needs_vsc_bo(true, Some(&gen8_vsc_eligible), 2, 4));
+
+        // Non-inprocess fallback (prepared == None):
+        assert!(!batch_needs_vsc_bo(true, None, 0, 10));
+        assert!(!batch_needs_vsc_bo(true, None, 1, 1));
+        assert!(!batch_needs_vsc_bo(true, None, 1, 3));
+        assert!(batch_needs_vsc_bo(true, None, 1, 4));
+        assert!(batch_needs_vsc_bo(false, None, 1, 0));
     }
 
     #[test]

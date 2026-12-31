@@ -1035,6 +1035,24 @@ impl CommandPlan {
             .any(|d| d.depth_stencil_attachment.is_some())
     }
 
+    #[inline]
+    pub fn total_draw_count(&self) -> u64 {
+        let mut total = 0u64;
+        for op in &self.ops {
+            match *op {
+                PlannedOp::DrawPrimitives { .. } | PlannedOp::DrawIndexedPrimitives { .. } => {
+                    total = total.saturating_add(1);
+                }
+                PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
+                | PlannedOp::DrawIndexedPrimitivesIndirect { draw_count, .. } => {
+                    total = total.saturating_add(u64::from(draw_count));
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
     /// Collect unique `SetGraphicsBindless` descriptor-pool BO tokens referenced by this plan
     /// that are present in `self.explicit_leases` (typically 1..4 arena BOs).
     pub fn collect_pinned_bindless_tokens(&self, out: &mut Vec<NmResourceToken>) {
@@ -6887,6 +6905,12 @@ impl CommandPlan {
                         }
                         if pl.render_mode == RenderMode::Gmem as u32 {
                             telemetry.gmem_pass_count += 1;
+                            let gmem_draws = pass_draw_counts
+                                .get(pass_id as usize)
+                                .copied()
+                                .unwrap_or(0);
+                            telemetry.gmem_draw_count =
+                                telemetry.gmem_draw_count.saturating_add(u64::from(gmem_draws));
                         } else {
                             telemetry.sysmem_pass_count += 1;
                         }
@@ -10830,6 +10854,7 @@ pub struct GpuClassFeatures {
 pub struct BatchTelemetryStats {
     pub gmem_pass_count: u64,
     pub gmem_fused_pass_count: u64,
+    pub gmem_draw_count: u64,
     pub sysmem_pass_count: u64,
     pub ubwc_pass_count: u64,
     pub depth_pass_count: u64,
@@ -15058,5 +15083,211 @@ mod gpu_class_features_tests {
         // The scan is read-only: a second scan returns the same features and the
         // plan still reports its ops (prepare/wire path untouched).
         assert_eq!(plan.gpu_class_features(), f);
+    }
+
+    #[test]
+    fn test_total_draw_count_and_gmem_draw_count_telemetry() {
+        use native_metal_schema::{
+            batch_flags, visibility_flags, CoherencyMode, NmGpuAddress, ADRENO740_VA_START,
+        };
+
+        let mut reg = ResourceRegistry::new(1, crate::MemoryLimits::default());
+        reg.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        let mk_vis = || {
+            let mut v =
+                ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+            v.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+            v
+        };
+        let tiled = crate::compute_tiled63_layout(512, 512, PixelFormat::Bgra8Unorm as u16, 1, 1)
+            .expect("tiled63 layout");
+        let rt_sys = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 10,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x100_0000,
+                        address_space_generation: 1,
+                        size_bytes: tiled.total_bo_bytes,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: mk_vis(),
+                    layout: ImageLayout::Tiled6_3 as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 512,
+                    height: 512,
+                    stride_bytes: tiled.pixel_pitch,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let rt_gmem = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 11,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x200_0000,
+                        address_space_generation: 1,
+                        size_bytes: tiled.total_bo_bytes,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: mk_vis(),
+                    layout: ImageLayout::Tiled6_3 as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 512,
+                    height: 512,
+                    stride_bytes: tiled.pixel_pitch,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let idx_buf = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 12,
+                        generation: 1,
+                        kind: ResourceKind::Buffer as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x300_0000,
+                        address_space_generation: 1,
+                        size_bytes: 4096,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: mk_vis(),
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: 0,
+                    width: 4096,
+                    height: 1,
+                    stride_bytes: 4096,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let ind_buf = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 13,
+                        generation: 1,
+                        kind: ResourceKind::Buffer as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x400_0000,
+                        address_space_generation: 1,
+                        size_bytes: 4096,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: mk_vis(),
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: 0,
+                    width: 4096,
+                    height: 1,
+                    stride_bytes: 4096,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mk_rp = |mode: RenderMode, tex: NmResourceToken, load: LoadAction| RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: tex,
+                resolve_texture: None,
+                load_action: load,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+            }],
+            depth_stencil_attachment: None,
+            render_width: 512,
+            render_height: 512,
+            sample_count: 1,
+            render_mode: mode,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+
+        let mut plan = CommandPlan::new(
+            1,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        plan.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+        assert_eq!(plan.total_draw_count(), 0);
+
+        // Pass 1: SYSMEM with 1 direct + 1 indexed + indirect(5) + indexed_indirect(3) = 10 draws
+        plan.begin_render_pass_with_desc(mk_rp(RenderMode::Sysmem, rt_sys, LoadAction::Clear), true)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.draw_indexed_primitives(
+            PrimitiveType::TriangleList,
+            idx_buf,
+            0,
+            IndexType::UInt16,
+            3,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        plan.draw_primitives_indirect(PrimitiveType::TriangleList, ind_buf, 0, 5, 16)
+            .unwrap();
+        plan.draw_indexed_primitives_indirect(
+            PrimitiveType::TriangleList,
+            idx_buf,
+            0,
+            IndexType::UInt16,
+            ind_buf,
+            0,
+            3,
+            20,
+        )
+        .unwrap();
+        plan.end_render_pass().unwrap();
+
+        // Pass 2 & Pass 3: two 2-draw GMEM passes (= 4 GMEM draws total)
+        plan.begin_render_pass_with_desc(mk_rp(RenderMode::Gmem, rt_gmem, LoadAction::Clear), true)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+
+        plan.begin_render_pass_with_desc(mk_rp(RenderMode::Gmem, rt_gmem, LoadAction::Load), true)
+            .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+
+        // total_draw_count sums all 4 draw op kinds across passes: 10 + 2 + 2 = 14
+        assert_eq!(plan.total_draw_count(), 14);
+
+        // Verify prepare_inprocess computes telemetry.gmem_draw_count = 4 (excluding SYSMEM's 10
+        // draws, and preserving total draws even if intra-CB GMEM pass fusion merges passes 2 & 3).
+        let mut cache = CacheOwnershipTracker::default();
+        let prep = plan.prepare_inprocess(&reg, &mut cache, 0).unwrap();
+        assert_eq!(prep.telemetry.sysmem_pass_count, 1);
+        assert!(prep.telemetry.gmem_pass_count >= 1);
+        assert_eq!(prep.telemetry.gmem_draw_count, 4);
     }
 }

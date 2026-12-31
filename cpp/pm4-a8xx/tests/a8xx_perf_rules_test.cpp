@@ -1956,6 +1956,59 @@ void test_gmem_lrz(bool on, const char *rd_dir = nullptr) {
                       lrz.tracker.slots[0].valid);
                 std::printf("%-30s reuse clears=%u flush=%d wr=%u rd=%u slot_valid=%u\n", "A840 GMEM depth LOAD reuse",
                             s2.clears, f2, wr2, rd2, lrz.tracker.slots[0].valid);
+                // Cold-Diff OPEN-1 regression: a <4-draw 2-tile GMEM depth LOAD pass with
+                // vsc_bo_va == 0 (when FFI skips vsc_bo allocation for low-draw GMEM batches)
+                // stays in GMEM and MUST still reuse the cross-pass LRZ slot read-only without
+                // a VSC binning pass. (Use 2048x1536 = 2 tiles so a840_fewdraw_demote does not
+                // demote to SYSMEM and 20-draw CLEAR populates the 2048x1536 slot first.)
+                LrzScratch lrz2t(4u << 20);
+                Pass p2t_clr{G, 2048, 1536, 20, C, true, true};
+                const GOut g2t_clr = emit_g(k.chip, k.gen8, make_batch(p2t_clr, true), &lrz2t);
+                CHECK(g2t_clr.st == NM_EMIT_OK && lrz2t.tracker.slots[0].valid == 1u,
+                      "GMEM 2-tile CLEAR setup: rc=%d slot_valid=%u",
+                      static_cast<int>(g2t_clr.st), lrz2t.tracker.slots[0].valid);
+                Pass lp_low = p2t_clr;
+                lp_low.draws = 2u;
+                lp_low.load = NM_LOAD_ACTION_LOAD;
+                lp_low.depth_load = true;
+                NmPm4EmitConfig cfg_novsc = live_cfg(k.chip);
+                cfg_novsc.vsc_bo_va = 0ULL;
+                cfg_novsc.vsc_bo_bytes = 0u;
+                cfg_novsc.lrz_scratch_va = kLrzVa;
+                cfg_novsc.lrz_scratch_bytes = lrz2t.bytes;
+                cfg_novsc.lrz_tracker = &lrz2t.tracker;
+                const std::vector<uint8_t> b_low = make_batch(lp_low, true);
+                nm_pm4_a8xx_reset_pass_emit_stats();
+                NmPm4SegmentedResult r_low{};
+                const NmEmitStatus st3 =
+                    nm_pm4_a8xx_emit_batch_inprocess(b_low.data(), b_low.size(), kAsGen, &cfg_novsc, &r_low);
+                GOut got3;
+                got3.st = st3;
+                if (st3 == NM_EMIT_OK && r_low.words) {
+                    got3.ib1.assign(r_low.words, r_low.words + r_low.word_count);
+                    if (r_low.ib2_words && r_low.ib2_word_count > 0u) {
+                        got3.ib2.assign(r_low.ib2_words, r_low.ib2_words + r_low.ib2_word_count);
+                    }
+                }
+                nm_pm4_a8xx_result_free(&r_low);
+                NmPm4PassEmitStats ps3{};
+                nm_pm4_a8xx_get_pass_emit_stats(&ps3);
+                const LrzStream s3(got3.ib1);
+                unsigned wr3 = 0, rd3 = 0;
+                cntl_classes(got3.ib2, wr3, rd3);
+                const int b3 = ev_index(got3.ib1, VSC_BINNING_START);
+                CHECK(got3.st == NM_EMIT_OK && ps3.gmem_emitted == 1u && ps3.sysmem_emitted == 0u &&
+                          b3 < 0 && s3.clears == 0u &&
+                          s3.wrote(kRegLrzBase, static_cast<uint32_t>(kLrzVa)) &&
+                          wr3 == 0u && rd3 >= 1u && lrz2t.tracker.slots[0].valid == 1u,
+                      "GMEM LOAD reuse no-vsc (<4 draws): rc=%d gmem=%llu sys=%llu bin=%d clears=%u "
+                      "wr=%u rd=%u slot_valid=%u",
+                      static_cast<int>(got3.st), static_cast<unsigned long long>(ps3.gmem_emitted),
+                      static_cast<unsigned long long>(ps3.sysmem_emitted), b3, s3.clears, wr3, rd3,
+                      lrz2t.tracker.slots[0].valid);
+                std::printf("%-30s no-vsc clears=%u bin=%d wr=%u rd=%u slot_valid=%u\n",
+                            "A840 GMEM LOAD reuse <4d", s3.clears, b3, wr3, rd3,
+                            lrz2t.tracker.slots[0].valid);
             }
         } else {
             CHECK(same, "%s: stream %s the no-tracker stream (on=%d eligible=%d)", k.name,
