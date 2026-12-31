@@ -24,6 +24,19 @@ bool fast_sync_disabled() {
     return sDisabled;
 }
 
+// Mesa Turnip (tu_shader.cc:2009-2019, 2192-2239; freedreno_devices.py:1243-1252):
+// All Gen8/A8xx GPUs set supports_double_threadsize = false and has_dual_wave_dispatch = true,
+// so compute shaders unconditionally emit THREAD128 in SP_CS_CNTL_0, SP_CS_WGE_CNTL, and
+// SP_CS_WIE_CNTL_1 (while SP_PS_WAVE_CNTL remains THREAD64). Single-variable rollback switch:
+// NM_A8XX_FORCE_CS_THREAD64=1.
+bool cs_force_thread64() {
+    static const bool sForce = []() {
+        const char *e = std::getenv("NM_A8XX_FORCE_CS_THREAD64");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sForce;
+}
+
 // FAST_SUBMIT_END off-word (upstream 8a563a8, adapted to A840): with the kernel bit set,
 // NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1 (boot word nm-fast-submit-end=0, bridged in the
 // .mm) restores the full final-segment close byte-identically.
@@ -2038,7 +2051,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
-    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+    const enum a6xx_threadsize ts = cs_force_thread64() ? THREAD64 : THREAD128;
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
     if (state.constlen_vec4s > 256) {
         ram_mode = CONSTLEN_512;
