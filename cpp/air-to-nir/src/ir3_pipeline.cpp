@@ -11480,6 +11480,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // Copies from before a step that can cost registers, for the retries.
     nir_shader *pre_lsr_unroll_nir = nullptr, *pre_licm_nir = nullptr, *pre_f2f32_phi_nir = nullptr;
     nir_shader *pre_hoist_nir = nullptr, *pre_global_ir3_nir = nullptr;
+    uint32_t initial_hoisted_scalars = 0u;
     NmAirReflection ubo_div_refl{};
     auto run_post_unroll_frontend_tail = [compiler](nir_shader *s) {
         promote_readonly_ssbo_can_reorder(s);
@@ -11626,7 +11627,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 ? nir_shader_clone(nullptr, nir)
                 : nullptr;
         mark_speculatable_global_const_loads(nir);
-        hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
+        initial_hoisted_scalars = hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
+        if (initial_hoisted_scalars == 0u && pre_hoist_nir) {
+            ralloc_free(pre_hoist_nir);
+            pre_hoist_nir = nullptr;
+        }
         mark_speculatable_global_const_loads(nir);
         // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
         // sharing 64-bit base pointers across long live ranges pushes a borderline 48-GPR shader

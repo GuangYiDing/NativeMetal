@@ -9899,6 +9899,7 @@ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
         nm_v2_resource_destroy(_dev, dupRes.token_id, dupRes.token_generation,
                                dupRes.token_kind, dupRes.token_flags);
     }
+    (void)dupSlab;
     dupSlab = nil;
     return YES;
 }
