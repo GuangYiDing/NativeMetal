@@ -14496,7 +14496,7 @@ fn batch_commit_impl(
             let mut b_start = u32::MAX;
             let mut b_end = u32::MAX;
             let n = unsafe {
-                if borrowed_pm4.1 == Pm4Route::A8xx {
+                if borrowed_pm4.route == Pm4Route::A8xx {
                     nm_pm4_a8xx_profile_take(
                         entries.as_mut_ptr(),
                         entries.len() as u32,
@@ -14888,19 +14888,15 @@ fn batch_commit_impl(
             None
         };
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let submit_tunnel = submit_tunnel.filter(|_| seg_res.segment_count > 0);
+        let submit_tunnel =
+            submit_tunnel.filter(|_| direct_emit_out.is_some() || seg_res.segment_count > 0);
         let pre_pin_leases = pin_in_phase1 || submit_tunnel.is_some();
         let pin_as_gen = g.registry.address_space_generation();
 
         // P0 Fix / R15-3 / R16-4 + Item 5: Pre-validate inflight slot capacity and resource/ancestor
         // lease liveness IN PLACE on `frozen.leases` reusing `lease_ancestors_scratch` (zero heap
-        // allocs!). On macOS unlocked-ioctl submits with >=1 segment, fuse `active_leases += 1`
-        // pinning into the exact same pass (eliminating the separate `pin_prepared_leases` pass!).
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
-        let pre_pin_leases = pin_in_phase1
-            || (unlocked_submit && (direct_emit_out.is_some() || seg_res.segment_count > 0));
-        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
-        let pre_pin_leases = pin_in_phase1;
+        // allocs!). When `pre_pin_leases` is true (Phase 1a pins or unlocked submit tunnel), fuse
+        // `active_leases += 1` pinning into the exact same pass.
         let prepared_submit = {
             let mut inflight_err_leases: Option<metal_plan::ResourceLeaseSet> = None;
             let DeviceInner {
