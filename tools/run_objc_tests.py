@@ -100,6 +100,9 @@ def main() -> int:
         env = os.environ.copy()
         cargo_target = Path(env.get("CARGO_TARGET_DIR") or (td_path / "cargo-target"))
         env["CARGO_TARGET_DIR"] = str(cargo_target)
+        # Keep batch_commit_impl + prepare_batch_impl debug frames well under macOS's
+        # 512 KiB GCD worker thread stack (inline gen8 commits run on caller GCD queues).
+        env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
 
         run(
             [

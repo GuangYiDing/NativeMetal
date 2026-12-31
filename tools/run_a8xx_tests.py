@@ -56,6 +56,8 @@ RULES = [
     ("times", ""),
     ("gmemlrz-on", ""),
     ("gmemlrz-off", "NM_A840_GMEM_LRZ=0"),
+    ("cs-thread128-on", ""),
+    ("cs-thread128-off", "NM_A8XX_FORCE_CS_THREAD64=1"),
 ]
 
 

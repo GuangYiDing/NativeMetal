@@ -143,6 +143,7 @@
 #include <vector>
 
 #include "native_metal/command_batch.h"
+#include "pm4_a8xx/ib_writer.hpp"
 #include "native_metal/resource_contract.h"
 #include "pm4_a8xx/mesa_a8xx_regs.hpp"  // packet and event numbers (adreno_pm4.xml.h)
 #include "pm4_a740/pm4_a740_cabi.h"
@@ -4240,6 +4241,18 @@ void test_batch_times() {
         CHECK(inside > 0u && outside == 0u, "times: %u draws between the two, %u outside", inside, outside);
         CHECK(rest == plain, "times: the rest of the stream differs (%zu words, %zu)", rest.size(), plain.size());
     }
+    // Regression [OPEN-6]: an early header/bounds validation error must still disarm
+    // TLS batch_times_va so a stale VA never leaks into the next valid batch on this thread.
+    {
+        const std::vector<uint8_t> valid_batch = make_batch(passes[0], false);
+        std::vector<uint32_t> plain, after_err;
+        CHECK(emit(kA840, true, valid_batch, &plain) == NM_EMIT_OK, "times-err: plain stream");
+        const std::vector<uint8_t> bad_batch = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+        nm_pm4_a8xx_batch_times_arm(0x00000001deadbeefULL);
+        CHECK(emit(kA840, true, bad_batch, nullptr) != NM_EMIT_OK, "times-err: invalid batch must fail");
+        CHECK(emit(kA840, true, valid_batch, &after_err) == NM_EMIT_OK, "times-err: valid batch after error");
+        CHECK(after_err == plain, "times-err: stale times_va leaked past validation failure");
+    }
 }
 
 } // namespace
@@ -5404,6 +5417,111 @@ void test_srgb_tile_resolve() {
     }
 }
 
+// Mesa Turnip (tu_shader.cc:2009-2019, 2192-2239; freedreno_devices.py:1243-1252):
+// Gen8/A8xx (e.g. A829 0x44030a20) sets supports_double_threadsize = false, has_dual_wave_dispatch = true.
+// Compute shaders must unconditionally emit THREAD128 in SP_CS_CNTL_0, SP_CS_WGE_CNTL, and SP_CS_WIE_CNTL_1
+// (even when IR3 reflection reports threadsize_mode = 0 and full_regs > 12), while SP_PS_WAVE_CNTL stays THREAD64.
+// Escape hatch: NM_A8XX_FORCE_CS_THREAD64=1 forces THREAD64 across all three CS registers for E3 A/B comparison.
+void test_cs_thread128(bool want_t128) {
+    constexpr uint32_t kA829 = 0x44030a20u;
+    constexpr uint64_t kCsVa = 0x000000011c000000ULL;
+    constexpr uint32_t kRegCsCntl0 = 0x0000a9b0u;    // REG_A6XX_SP_CS_CNTL_0, THREADSIZE bit 20
+    constexpr uint32_t kRegCsWie1 = 0x0000a9c3u;     // REG_A7XX_SP_CS_WIE_CNTL_1, THREADSIZE bit 8
+    constexpr uint32_t kRegPsWave = 0x0000a9c6u;     // REG_A8XX_SP_PS_WAVE_CNTL, THREADSIZE bit 0
+    constexpr uint32_t kRegCsWge = 0x0000a9dbu;      // REG_A7XX_SP_CS_WGE_CNTL, THREADSIZE bit 9
+
+    std::vector<NmResourceDescriptor> ress = {
+        make_res(101, NM_RES_SHADER_BINARY, kCsVa, 4096),
+    };
+    nm::pm4_a8xx::NmComputePipelineReflection refl{};
+    refl.instrlen = 4;
+    refl.shared_size_bytes = 0;
+    refl.threadsize_mode = 0; // IR3 reports 0 on A829 because !supports_double_threadsize
+    refl.flags = nm::pm4_a8xx::NM_CS_REFLECT_BINDLESS_TEX | nm::pm4_a8xx::NM_CS_REFLECT_BINDLESS_SAMP |
+                 nm::pm4_a8xx::NM_CS_REFLECT_BINDLESS_UAV | nm::pm4_a8xx::NM_CS_REFLECT_BINDLESS_UBO;
+    refl.local_id_regid = 0xFCu;
+    refl.linear_local_id_regid = 0xFCu;
+    refl.wgid_constid = 0xFCu;
+    refl.wgsize_constid = 0xFCu;
+    refl.wgoffset_constid = 0xFCu;
+
+    std::vector<uint8_t> payload(sizeof(refl));
+    std::memcpy(payload.data(), &refl, sizeof(refl));
+
+    NmCommandRecord bind{};
+    bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+    bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    bind.resource_start = 0;
+    bind.resource_count = 1;
+    bind.payload_offset = 0;
+    bind.payload_bytes = static_cast<uint32_t>(sizeof(refl));
+    bind.inline_args[0] = kCsVa;
+    bind.inline_args[1] = 24; // full_regs = 24 (> 12), matching heavy FP32/FP16 ALU compute kernels
+    bind.inline_args[2] = 0;  // half_regs
+    bind.inline_args[3] = 2;  // branchstack
+    bind.inline_args[4] = 1;  // constlen_vec4s
+
+    NmCommandRecord disp{};
+    disp.opcode = NM_CMD_DISPATCH_COMPUTE;
+    disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    disp.inline_args[0] = 64ULL | (1ULL << 32);
+    disp.inline_args[1] = 1ULL;
+    disp.inline_args[2] = 256ULL | (1ULL << 32);
+    disp.inline_args[3] = 1ULL;
+
+    const std::vector<NmRelocEntry> rels{{0, 0, 0, kCsVa, 4, 0}};
+    const auto batch = build_batch({bind, disp}, ress, rels, payload);
+    std::vector<uint32_t> words;
+    const NmEmitStatus st = emit(kA829, true, batch, &words);
+    CHECK(st == NM_EMIT_OK && !words.empty(),
+          "cs-thread128: emit failed st=%d detail=%s", static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
+    if (st != NM_EMIT_OK || words.empty()) return;
+
+    // Collect every register written via TYPE4 or TYPE7 CP_REG_WRITE / CP_CONTEXT_REG_BUNCH.
+    std::map<uint32_t, uint32_t> regs;
+    const uint32_t *w = words.data();
+    const uint32_t n = static_cast<uint32_t>(words.size());
+    for (uint32_t i = 0; i < n;) {
+        const uint32_t h = w[i];
+        const uint32_t type = h >> 28;
+        if (type == 4u) {
+            const uint32_t cnt = h & 0x7Fu;
+            const uint32_t reg = (h >> 8) & 0x3FFFFu;
+            for (uint32_t k = 0; k < cnt && (i + 1u + k) < n; ++k) regs[reg + k] = w[i + 1u + k];
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t cnt = h & 0x7FFFu;
+            const uint32_t op = (h >> 16) & 0x7Fu;
+            if (op == CP_CONTEXT_REG_BUNCH && (cnt & 1u) == 0u) {
+                for (uint32_t k = 0; k + 1u < cnt && (i + 2u + k) < n; k += 2u) {
+                    regs[w[i + 1u + k]] = w[i + 2u + k];
+                }
+            } else if (op == CP_REG_WRITE && cnt >= 2u && (i + 2u) < n) {
+                regs[w[i + 1u]] = w[i + 2u];
+            }
+            i += 1u + cnt;
+        } else {
+            ++i;
+        }
+    }
+
+    CHECK(regs.count(kRegCsCntl0) && regs.count(kRegCsWge) && regs.count(kRegCsWie1) && regs.count(kRegPsWave),
+          "cs-thread128: missing CS regs cntl0=%zu wge=%zu wie1=%zu pswave=%zu",
+          regs.count(kRegCsCntl0), regs.count(kRegCsWge), regs.count(kRegCsWie1), regs.count(kRegPsWave));
+    if (!regs.count(kRegCsCntl0) || !regs.count(kRegCsWge) || !regs.count(kRegCsWie1) || !regs.count(kRegPsWave)) return;
+
+    const uint32_t want = want_t128 ? 1u : 0u;
+    const uint32_t cntl0_ts = (regs[kRegCsCntl0] >> 20) & 1u;
+    const uint32_t wge_ts = (regs[kRegCsWge] >> 9) & 1u;
+    const uint32_t wie1_ts = (regs[kRegCsWie1] >> 8) & 1u;
+    const uint32_t pswave_ts = regs[kRegPsWave] & 1u;
+
+    CHECK(cntl0_ts == want, "cs-thread128: SP_CS_CNTL_0.THREADSIZE=%u want=%u (raw=0x%08x)", cntl0_ts, want, regs[kRegCsCntl0]);
+    CHECK(wge_ts == want, "cs-thread128: SP_CS_WGE_CNTL.THREADSIZE=%u want=%u (raw=0x%08x)", wge_ts, want, regs[kRegCsWge]);
+    CHECK(wie1_ts == want, "cs-thread128: SP_CS_WIE_CNTL_1.THREADSIZE=%u want=%u (raw=0x%08x)", wie1_ts, want, regs[kRegCsWie1]);
+    CHECK(pswave_ts == 0u, "cs-thread128: SP_PS_WAVE_CNTL.THREADSIZE=%u must stay THREAD64(0) (raw=0x%08x)", pswave_ts, regs[kRegPsWave]);
+}
+
 int main(int argc, char **argv) {
     static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
@@ -5416,7 +5534,8 @@ int main(int argc, char **argv) {
                                          "present-on", "present-off", "profext-on", "profext-off",
                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
                                          "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips",
-                                         "copyfmt", "layered", "vstep", "msaa", "blinv", "blinv-change", "blinv-off", "times"};
+                                         "copyfmt", "layered", "vstep", "msaa", "blinv", "blinv-change", "blinv-off", "times",
+                                         "cs-thread128-on", "cs-thread128-off"};
     bool known = false;
     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
     if (argc < 2 || argc > 3 || !known) {
@@ -5639,6 +5758,20 @@ int main(int argc, char **argv) {
                                 "passes keep sysmem; A740 unchanged"
                               : "NM_A840_VSC=0: every A840 pass keeps the pre-narrowing sysmem-first stream; "
                                 "A740 unchanged");
+        return 0;
+    }
+    // cs-thread128-on/cs-thread128-off verify Gen8 A829 compute THREAD128 dual-wave dispatch
+    // and NM_A8XX_FORCE_CS_THREAD64=1 rollback.
+    const bool cs_t128_on = std::strcmp(argv[1], "cs-thread128-on") == 0;
+    const bool cs_t128_off = std::strcmp(argv[1], "cs-thread128-off") == 0;
+    if (cs_t128_on || cs_t128_off) {
+        test_cs_thread128(cs_t128_on);
+        if (g_fail) {
+            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+            return 1;
+        }
+        std::printf("PASS: A829 compute THREAD128 %s: SP_CS_CNTL_0/WGE/WIE_1=%s, SP_PS_WAVE_CNTL=THREAD64\n",
+                    argv[1], cs_t128_on ? "THREAD128" : "THREAD64 (NM_A8XX_FORCE_CS_THREAD64=1)");
         return 0;
     }
     // gmemlrz-on/gmemlrz-off run only the GMEM+VSC LRZ cases (caller sets NM_A840_GMEM_LRZ=0

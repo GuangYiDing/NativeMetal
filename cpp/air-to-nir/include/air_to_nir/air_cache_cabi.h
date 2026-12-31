@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: v12 (UBO integer-divisor reflection & specialization + global_addr_buffer_mask) and an entry ends with the description of its program (nm_air_request_describe) */
+#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(14) /* v14: merged NmAirFuncConstInfo::name 256B + program description trailer */
 #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 
@@ -38,11 +38,23 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
                                      NmAirCacheKey *out_key);
 
 /* Load and SHA-256-validate a cached IR3 shader + full A740 hardware reflection.
+ * Auto-detects flat Apple Seatbelt Metal sandbox naming (`functions<u64>.data`) when
+ * cache_dir contains `/com.apple.metal/` or `/com.apple.metalfe/`; otherwise uses sharded
+ * `<cache_dir>/<h01>/<h23>/<hex>.nmir3`.
  * On NM_AIR_CACHE_HIT, caller owns out_shader and frees it with nm_air_shader_free(). */
 NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
                                    uint32_t chip_id,
                                    const NmAirCacheKey *key,
                                    NmAirCompiledShader *out_shader);
+
+/* Load with explicit layout control: metal_sandbox_naming != 0 reads flat
+ * `<cache_dir>/functions<u64>.data` (matching Seatbelt `functions[0-9]*\.data(\.tmp)?$`);
+ * metal_sandbox_naming == 0 reads sharded `<cache_dir>/<h01>/<h23>/<hex>.nmir3`. */
+NmAirCacheStatus nm_air_cache_load_ex(const char *cache_dir,
+                                      uint32_t chip_id,
+                                      const NmAirCacheKey *key,
+                                      int metal_sandbox_naming,
+                                      NmAirCompiledShader *out_shader);
 
 /* Load and SHA-256-validate a cached IR3 shader from a single read-only packed NMAIRPK1 file
  * (process-wide PROT_READ mmap + O(log N) binary search). */
@@ -108,8 +120,9 @@ NmAirCacheStatus nm_air_archive_serialize(const NmAirArchive *archive,
                                           size_t *out_size);
 
 /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
- * via unique temp file + POSIX atomic rename. Not flushed to storage: the loader refuses an entry whose SHA-256 does
- * not match, so one torn by a power loss is a miss. */
+ * (or flat `<cache_dir>/functions<u64>.data` when cache_dir contains `/com.apple.metal/` or
+ * `/com.apple.metalfe/`) via unique temp file + POSIX atomic rename. Not flushed to storage:
+ * the loader refuses an entry whose SHA-256 does not match, so one torn by a power loss is a miss. */
 NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
                                     const NmAirCacheKey *key,
                                     const NmAirCompiledShader *shader);
@@ -119,6 +132,15 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
                                        const NmAirCacheKey *key,
                                        const NmAirCompiledShader *shader,
                                        const NmAirCompileRequest *req);
+
+/* Atomically persist with explicit layout control: metal_sandbox_naming != 0 writes flat
+ * `<cache_dir>/functions<u64>.data` via `.data.tmp` + rename (zero subdirs / chmod);
+ * metal_sandbox_naming == 0 writes sharded `<cache_dir>/<h01>/<h23>/<hex>.nmir3`. */
+NmAirCacheStatus nm_air_cache_store_sandbox(const char *cache_dir,
+                                            const NmAirCacheKey *key,
+                                            int metal_sandbox_naming,
+                                            const NmAirCompiledShader *shader,
+                                            const NmAirCompileRequest *req);
 
 /* Which program a request asks for, as one line of JSON without the program itself:
  *   {"fn":"name","flags":N,"local_size":[x,y,z],"lib":"<hash>","code":"<hash>","fcs":[[index,type,"hex"],...]}

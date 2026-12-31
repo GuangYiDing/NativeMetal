@@ -1137,6 +1137,14 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
                                             int verify_checksum, SegmentedBatch &out) {
+    // Disarm TLS profiling and batch-times state on EVERY exit path (including early
+    // header/bounds validation errors) so a failed emit can never leak a stale times_va
+    // or armed profiler handle into the next batch on the same thread.
+    struct ProfDisarmGuard {
+        ~ProfDisarmGuard() { t_prof.armed = false; }
+    } prof_disarm_guard;
+    const uint64_t times_va = std::exchange(t_batch_times_va, 0ULL);
+
     NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
                                                      verify_checksum);
     if (st != NM_EMIT_OK) {
@@ -2604,10 +2612,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         return (v && v[0]) ? atoi(v) : -1;
     }();
 
-    struct ProfDisarmGuard {
-        ~ProfDisarmGuard() { t_prof.armed = false; }
-    } prof_disarm_guard;
-    const uint64_t times_va = std::exchange(t_batch_times_va, 0ULL);
     if (times_va != 0ULL) {
         st = writer.emit_counter_when_done(times_va);
         if (st != NM_EMIT_OK) return st;
