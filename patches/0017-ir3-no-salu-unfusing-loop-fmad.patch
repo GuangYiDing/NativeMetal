@@ -1,5 +1,5 @@
 diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
-index 5b2f6e8..778d03b 100644
+index 5b2f6e8..4871e3e 100644
 --- a/src/freedreno/ir3/ir3_context.c
 +++ b/src/freedreno/ir3/ir3_context.c
 @@ -14,6 +14,7 @@
@@ -10,7 +10,7 @@ index 5b2f6e8..778d03b 100644
  
  static bool
  should_lower_undef(nir_undef_instr *undef)
-@@ -21,6 +22,270 @@ should_lower_undef(nir_undef_instr *undef)
+@@ -21,6 +22,320 @@ should_lower_undef(nir_undef_instr *undef)
     return undef->def.bit_size == 1;
  }
  
@@ -67,33 +67,48 @@ index 5b2f6e8..778d03b 100644
 +   return changed;
 +}
 +
-+static bool
-+block_has_jump(nir_block *block)
-+{
-+   nir_instr *last = nir_block_last_instr(block);
-+   return last && last->type == nir_instr_type_jump;
-+}
++struct ir3_jump_flags {
++   bool has_break;
++   bool has_continue;
++   bool has_return;
++};
 +
-+static bool
-+cf_list_has_jump(struct exec_list *cf_list)
++static void
++cf_list_collect_jumps(struct exec_list *cf_list, struct ir3_jump_flags *flags,
++                      bool inside_nested_loop)
 +{
 +   foreach_list_typed (nir_cf_node, node, node, cf_list) {
 +      if (node->type == nir_cf_node_block) {
-+         if (block_has_jump(nir_cf_node_as_block(node)))
-+            return true;
++         nir_block *block = nir_cf_node_as_block(node);
++         nir_instr *last = nir_block_last_instr(block);
++         if (last && last->type == nir_instr_type_jump) {
++            switch (nir_instr_as_jump(last)->type) {
++            case nir_jump_break:
++               if (!inside_nested_loop)
++                  flags->has_break = true;
++               break;
++            case nir_jump_continue:
++               if (!inside_nested_loop)
++                  flags->has_continue = true;
++               break;
++            case nir_jump_return:
++            case nir_jump_halt:
++               flags->has_return = true;
++               break;
++            default:
++               break;
++            }
++         }
 +      } else if (node->type == nir_cf_node_if) {
 +         nir_if *nif = nir_cf_node_as_if(node);
-+         if (cf_list_has_jump(&nif->then_list) ||
-+             cf_list_has_jump(&nif->else_list))
-+            return true;
++         cf_list_collect_jumps(&nif->then_list, flags, inside_nested_loop);
++         cf_list_collect_jumps(&nif->else_list, flags, inside_nested_loop);
 +      } else if (node->type == nir_cf_node_loop) {
 +         nir_loop *loop = nir_cf_node_as_loop(node);
-+         if (cf_list_has_jump(&loop->body) ||
-+             cf_list_has_jump(&loop->continue_list))
-+            return true;
++         cf_list_collect_jumps(&loop->body, flags, true);
++         cf_list_collect_jumps(&loop->continue_list, flags, true);
 +      }
 +   }
-+   return false;
 +}
 +
 +static bool
@@ -115,12 +130,39 @@ index 5b2f6e8..778d03b 100644
 +   }
 +
 +   /* If the divergent if contains break/continue/return, mark enclosing loop
-+    * phis and post-loop exit phis divergent as well.
++    * divergence flags/phis, post-loop exit phis, and enclosing if merge phis
++    * (for return/halt) divergent as well.
 +    */
-+   if (cf_list_has_jump(&nif->then_list) || cf_list_has_jump(&nif->else_list)) {
++   struct ir3_jump_flags jumps = { false, false, false };
++   cf_list_collect_jumps(&nif->then_list, &jumps, false);
++   cf_list_collect_jumps(&nif->else_list, &jumps, false);
++   if (jumps.has_break || jumps.has_continue || jumps.has_return) {
++      bool handled_innermost_loop = false;
 +      for (nir_cf_node *p = nif->cf_node.parent; p; p = p->parent) {
-+         if (p->type == nir_cf_node_loop) {
++         if (p->type == nir_cf_node_if) {
++            nir_block *p_after = nir_cf_node_cf_tree_next(p);
++            if (p_after) {
++               nir_foreach_phi (phi, p_after) {
++                  if (!phi->def.divergent) {
++                     phi->def.divergent = true;
++                     changed = true;
++                  }
++               }
++            }
++         } else if (p->type == nir_cf_node_loop) {
 +            nir_loop *loop = nir_cf_node_as_loop(p);
++            if ((!handled_innermost_loop && jumps.has_break) || jumps.has_return) {
++               if (!loop->divergent_break) {
++                  loop->divergent_break = true;
++                  changed = true;
++               }
++            }
++            if (!handled_innermost_loop && jumps.has_continue) {
++               if (!loop->divergent_continue) {
++                  loop->divergent_continue = true;
++                  changed = true;
++               }
++            }
 +            changed |= mark_cf_list_phis_divergent(&loop->body);
 +            changed |= mark_cf_list_phis_divergent(&loop->continue_list);
 +            nir_block *loop_after = nir_cf_node_cf_tree_next(&loop->cf_node);
@@ -132,6 +174,9 @@ index 5b2f6e8..778d03b 100644
 +                  }
 +               }
 +            }
++            handled_innermost_loop = true;
++            if (!jumps.has_return)
++               break;
 +         }
 +      }
 +   }
@@ -164,11 +209,10 @@ index 5b2f6e8..778d03b 100644
 +}
 +
 +static bool
-+intrinsic_is_uniform_producing(nir_intrinsic_op op)
++intrinsic_is_uniform_producing(const nir_intrinsic_instr *intr)
 +{
-+   switch (op) {
++   switch (intr->intrinsic) {
 +   case nir_intrinsic_read_first_invocation:
-+   case nir_intrinsic_read_invocation:
 +   case nir_intrinsic_read_invocation_cond_ir3:
 +   case nir_intrinsic_brcst_active_ir3:
 +   case nir_intrinsic_vote_any:
@@ -177,11 +221,17 @@ index 5b2f6e8..778d03b 100644
 +   case nir_intrinsic_vote_ieq:
 +   case nir_intrinsic_ballot:
 +   case nir_intrinsic_ballot_relaxed:
-+   case nir_intrinsic_reduce:
-+   case nir_intrinsic_elect:
 +   case nir_intrinsic_elect_any_ir3:
 +   case nir_intrinsic_preamble_start_ir3:
 +      return true;
++   case nir_intrinsic_read_invocation:
++      /* Uniform only if the lane index (src[1]) is uniform. */
++      return !intr->src[1].ssa->divergent;
++   case nir_intrinsic_reduce:
++      /* Full-subgroup reduction (cluster_size == 0) is uniform; clustered/quad
++       * reductions produce per-cluster divergent results.
++       */
++      return nir_intrinsic_cluster_size(intr) == 0;
 +   default:
 +      return false;
 +   }
@@ -261,7 +311,7 @@ index 5b2f6e8..778d03b 100644
 +               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
 +               if (!nir_intrinsic_infos[intr->intrinsic].has_dest ||
 +                   intr->def.divergent ||
-+                   intrinsic_is_uniform_producing(intr->intrinsic))
++                   intrinsic_is_uniform_producing(intr))
 +                  continue;
 +               for (unsigned i = 0;
 +                    i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
@@ -281,13 +331,14 @@ index 5b2f6e8..778d03b 100644
  struct ir3_context *
  ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
                   struct ir3_shader_variant *so)
-@@ -130,6 +395,10 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+@@ -130,6 +445,11 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
      * correctly marked.
      */
     nir_divergence_analysis(ctx->s);
 +   const char *allow_salu_loop_fmad = getenv("NM_IR3_ALLOW_SALU_LOOP_FMAD");
 +   if (ctx->compiler->info->props.has_scalar_alu &&
-+       !(allow_salu_loop_fmad && allow_salu_loop_fmad[0] == '1'))
++       !(allow_salu_loop_fmad && allow_salu_loop_fmad[0] != '\0' &&
++         allow_salu_loop_fmad[0] != '0'))
 +      ir3_mark_loop_fmad_divergent(ctx->s);
  
     /* Super crude heuristic to limit # of tex prefetch in small

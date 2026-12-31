@@ -7688,6 +7688,55 @@ static void test_command_queue_honours_max_command_buffer_count(id<MTLDevice> de
 // The kernel's GPU status polled outside a fence wait. A restart that worked moves `suspends`
 // only and command buffers go on; a restart that failed is reported once, with the address-space generation moved.
 // Runs last: it moves the device's generation.
+// Regression [OPEN-1]: IOSurfaces with kIOSurfaceProhibitUseCount must never trigger
+// IOSurfaceGetUseCount() inside nm_v2_root_has_external_owner() when evaluated by the
+// idle IOSurface LRU TTL/sweep path (which otherwise aborts the host process on macOS).
+static void test_prohibit_use_count_iosurface_idle_lru_no_abort(id<MTLDevice> dev) {
+    const NSUInteger w = 64, h = 64, bpr = w * 4;
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow: @(bpr),
+        (id)kIOSurfaceAllocSize: @(bpr * h),
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+        @"IOSurfaceProhibitUseCount": @YES,
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    assert(surf != nullptr);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    @autoreleasepool {
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+        assert(tex != nil);
+        tex = nil;
+    }
+    // Drop our external CFRef so the idle LRU root holds the sole local retain;
+    // then import another surface to force idle-LRU TTL inspection on the prohibited root.
+    CFRelease(surf);
+    surf = nullptr;
+    NSDictionary *props2 = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow: @(bpr),
+        (id)kIOSurfaceAllocSize: @(bpr * h),
+        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+    };
+    IOSurfaceRef surf2 = IOSurfaceCreate((__bridge CFDictionaryRef)props2);
+    assert(surf2 != nullptr);
+    @autoreleasepool {
+        id<MTLTexture> tex2 = [dev newTextureWithDescriptor:td iosurface:surf2 plane:0];
+        assert(tex2 != nil);
+        tex2 = nil;
+    }
+    CFRelease(surf2);
+    printf("PASS: test_prohibit_use_count_iosurface_idle_lru_no_abort\n");
+}
+
 static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
     NmV2DeviceStatus s0 = {}, s1 = {}, s2 = {}, s3 = {};
     assert(nm_v2_host_test_poll_device_status(dev, &s0) == NM_V2_OK);
@@ -10865,6 +10914,7 @@ int main() {
             NMV2_RUN_TEST(test_live_ubwc_publisher_survives_idle_ttl_and_mempressure_and_fastpath, dev);
         }
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+        NMV2_RUN_TEST(test_prohibit_use_count_iosurface_idle_lru_no_abort, dev);
         NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

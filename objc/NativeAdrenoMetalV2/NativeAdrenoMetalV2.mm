@@ -1183,8 +1183,7 @@ static const char *nm_v2_pso_cache_dir_ex(BOOL *outMetalSandboxNaming) {
     static BOOL sCacheMetalNaming = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *disableAll = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
-        if (disableAll && disableAll[0] == '1') {
+        if (nm_v2_disk_cache_disabled()) {
             return;
         }
         const char *disablePso = getenv("NATIVE_METAL_DISABLE_PSO_DISK_CACHE");
@@ -6780,8 +6779,8 @@ static inline BOOL nm_v2_root_has_external_owner(NMV2IoSurfaceRoot *r, CFIndex e
     IOSurfaceRef ownerSurf = nm_v2_root_owner_surface(r);
     if (!ownerSurf) return NO;
     const CFIndex localRetains = nm_v2_root_local_owner_retains(r, ownerSurf);
-    return (CFGetRetainCount(ownerSurf) > (localRetains + extraStackRetains) ||
-            IOSurfaceGetUseCount(ownerSurf) > 0);
+    if (CFGetRetainCount(ownerSurf) > (localRetains + extraStackRetains)) return YES;
+    return !nm_v2_uc_prohibited(ownerSurf) && IOSurfaceGetUseCount(ownerSurf) > 0;
 }
 // A UBWC4 or XR10 companion publisher root holds the sole rendered pixel backing for an anchor
 // IOSurface whose own linear memory remains all-zeros (solid black). Never TTL-expire or
@@ -31938,7 +31937,16 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
         [self _useResidencySetNow:rs];
         return;
     }
-    nm_v2_residency_latch_gpu_written([rs _snapshotAllocations]);
+    NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
+    nm_v2_residency_latch_gpu_written(allocs);
+    for (id<MTLAllocation> a in allocs) {
+        if ([a isKindOfClass:[NMV2Texture class]]) {
+            NMV2Texture *t = (NMV2Texture *)a;
+            if (__builtin_expect(t->_hasIosurfaceBacking, 0)) {
+                [self _recordLinearAnchorUse:t];
+            }
+        }
+    }
     NMV2_LOCK(self) {
         if (!_residencySets) _residencySets = [[NSMutableArray alloc] init];
         if ([_residencySets indexOfObjectIdenticalTo:rs] == NSNotFound) [_residencySets addObject:rs];
@@ -57949,6 +57957,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             ext2.vs_pvtmem_size_per_item, ext2.vs_pvtmem_total_size,
             ext2.fs_pvtmem_size_per_item, ext2.fs_pvtmem_total_size,
         };
+        const uint8_t binvsStripFlag =
+            (nm_chip_is_gen8(psoChipId) &&
+             ([]() {
+                 const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
+                 return e != nullptr && e[0] == '1';
+             })()) ? 1u : 0u;
+        CC_SHA256_Update(&pctx, &binvsStripFlag, (CC_LONG)sizeof(binvsStripFlag));
         CC_SHA256_Update(&pctx, shaderMeta, (CC_LONG)sizeof(shaderMeta));
         CC_SHA256_Final(psoDiskKey.bytes, &pctx);
         nm::pso_cache::format_key_hex(psoDiskKey);
@@ -58475,8 +58490,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t cachedLegacyBinWritten = 0u;
 
     if (psoDiskHit && !sDisableSds && sdsWritten > 0u) {
+        const BOOL expectGen8BinSegment =
+            nm_chip_is_gen8(psoChipId) &&
+            ([]() {
+                const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
+                return e != nullptr && e[0] == '1';
+            })();
         if (cachedPsoRec.bin_mode == nm::pso_cache::BinMode::None) {
-            binFromCache = YES;
+            if (!expectGen8BinSegment) {
+                binFromCache = YES;
+            }
         } else if (cachedPsoRec.bin_mode == nm::pso_cache::BinMode::LegacyAppend) {
             const uint32_t padDwords = (sdsWritten + 3u) & ~3u;
             if (cachedPsoRec.bin_sds_word_count > 0u &&
@@ -58931,7 +58954,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (sdsWritten > 0u) {
         // The binning segment goes into the same buffer after the full one, at the next 4-dword boundary.
         // gen8 (nm-binvs-strip; UniXNU/NativeMetal PR #73 e82098e7 producer, method): only with the word on.
-        static const bool sBinvs = []() {
+        const bool sBinvs = []() {
             const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
             return e != nullptr && e[0] == '1';
         }();

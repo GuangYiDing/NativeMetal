@@ -337,8 +337,12 @@ inline bool write_all(int fd, const uint8_t *buf, size_t len) {
 inline bool fsync_fd(int fd) {
 #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+    if (errno == EPERM || errno == EACCES) return true;
 #endif
-    return ::fsync(fd) == 0;
+    if (::fsync(fd) == 0) return true;
+    // WebKit GPU Seatbelt sandboxes can deny F_FULLFSYNC/fsync with EPERM/EACCES.
+    // Match air_cache.cpp: still fail closed on real I/O errors (EIO/ENOSPC/etc.).
+    return errno == EPERM || errno == EACCES || errno == ENOTSUP || errno == EINVAL;
 }
 
 inline uint64_t key_prefix_u64(const Key &key) {

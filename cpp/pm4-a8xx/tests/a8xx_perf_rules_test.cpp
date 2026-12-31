@@ -4241,6 +4241,18 @@ void test_batch_times() {
         CHECK(inside > 0u && outside == 0u, "times: %u draws between the two, %u outside", inside, outside);
         CHECK(rest == plain, "times: the rest of the stream differs (%zu words, %zu)", rest.size(), plain.size());
     }
+    // Regression [OPEN-6]: an early header/bounds validation error must still disarm
+    // TLS batch_times_va so a stale VA never leaks into the next valid batch on this thread.
+    {
+        const std::vector<uint8_t> valid_batch = make_batch(passes[0], false);
+        std::vector<uint32_t> plain, after_err;
+        CHECK(emit(kA840, true, valid_batch, &plain) == NM_EMIT_OK, "times-err: plain stream");
+        const std::vector<uint8_t> bad_batch = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+        nm_pm4_a8xx_batch_times_arm(0x00000001deadbeefULL);
+        CHECK(emit(kA840, true, bad_batch, nullptr) != NM_EMIT_OK, "times-err: invalid batch must fail");
+        CHECK(emit(kA840, true, valid_batch, &after_err) == NM_EMIT_OK, "times-err: valid batch after error");
+        CHECK(after_err == plain, "times-err: stale times_va leaked past validation failure");
+    }
 }
 
 } // namespace

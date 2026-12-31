@@ -14448,6 +14448,9 @@ fn batch_commit_impl(
                         fb.telemetry.sysmem_pass_count
                     );
                 }
+                if !fb.batch_bytes.is_empty() {
+                    d.checkin_wire_buf(core::mem::take(&mut fb.batch_bytes));
+                }
                 d.checkin_prepared_vecs(rv);
                 return NM_V2_ERR_EMIT;
             }
@@ -15041,6 +15044,9 @@ fn batch_commit_impl(
             vsc_commit_pin.disarm_locked(&mut g);
             drop(borrowed_pm4);
             drop(g);
+            if !frozen.batch_bytes.is_empty() {
+                d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+            }
             elided_leases.clear();
             if let Ok(mut bp) = d.pools.lock() {
                 if bp.lease_set_pool.len() < MAX_POOLED_PLANS {
@@ -15422,6 +15428,8 @@ fn batch_commit_impl(
             g.last_frozen_batch_bytes.clear();
             g.last_frozen_batch_bytes.extend_from_slice(&frozen.batch_bytes);
             g.last_frozen_as_gen = as_gen;
+        }
+        if !frozen.batch_bytes.is_empty() {
             d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
         }
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
