@@ -960,9 +960,8 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
     return nil;
 }
 
-#if NM_V2_HAS_AIR_CACHE || NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
 // The word nm-disk-cache=0 on the boot line turns every NativeMetal disk shader cache off in every
-// process (the writable per-user / WindowServer air-v3 dir, the read-only system view, the bundle seed dir and seed
+// process (the writable per-user / WindowServer air-v3 dir, pso-v1 dir, the read-only system view, the bundle seed dir and seed
 // pack), as NATIVE_METAL_DISABLE_DISK_CACHE=1 does for one process. Read once from kern.bootargs (a named sysctl;
 // whole-word match, as nm_v2_bo_trim_enabled); a process that may not read it keeps the built-in answer (cache on).
 // The in-memory caches are not touched.
@@ -989,7 +988,12 @@ static bool nm_v2_disk_cache_disabled(void) {
     if (disableEnv && disableEnv[0] == '1') return true;
     return nm_v2_disk_cache_off_by_boot_word();
 }
-#endif  // the AIR caches and upstream's MSL library cache (nm_v2_msl_cache_dir) ask both helpers
+// the AIR, PSO, and MSL disk caches all ask nm_v2_disk_cache_disabled()
+
+static inline bool nm_v2_binvs_strip_enabled(void) {
+    const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
+    return e != nullptr && e[0] == '1';
+}
 
 #if NM_V2_HAS_AIR_CACHE
 static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
@@ -11027,7 +11031,7 @@ nmv2_ios_root_unlocked:
             [_ioSurfaceRootCond unlock];
             hasExtOwner = (ownerSurf != nullptr) &&
                 (CFGetRetainCount(ownerSurf) > (localOwnerRetains + stackOwnerRetains) ||
-                 IOSurfaceGetUseCount(ownerSurf) > 0);
+                 (!nm_v2_uc_prohibited(ownerSurf) && IOSurfaceGetUseCount(ownerSurf) > 0));
             surfaceNonVolatile = ((hasExtOwner || allowUnownedGrace) && checkSurf)
                 ? nm_v2_iosurface_is_non_volatile(checkSurf) : NO;
             if (checkSurf) CFRelease(checkSurf);
@@ -57687,10 +57691,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     (void)binVsOff;
 #if NM_V2_HAS_AIR_COMPILER
     {
-        static const bool sBinvsStrip = []() {
-            const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
-            return e != nullptr && e[0] == '1';
-        }();
+        const bool sBinvsStrip = nm_v2_binvs_strip_enabled();
         const uint32_t chip = st->_devInfo.chip_id;
         if (sBinvsStrip && (chip & 0xFF000000u) == 0x44000000u && vsHasAirSource && vsFn->_hasAirCompiled &&
             vsBytes > 0u) {
@@ -57958,11 +57959,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             ext2.fs_pvtmem_size_per_item, ext2.fs_pvtmem_total_size,
         };
         const uint8_t binvsStripFlag =
-            (nm_chip_is_gen8(psoChipId) &&
-             ([]() {
-                 const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
-                 return e != nullptr && e[0] == '1';
-             })()) ? 1u : 0u;
+            (nm_chip_is_gen8(psoChipId) && nm_v2_binvs_strip_enabled()) ? 1u : 0u;
         CC_SHA256_Update(&pctx, &binvsStripFlag, (CC_LONG)sizeof(binvsStripFlag));
         CC_SHA256_Update(&pctx, shaderMeta, (CC_LONG)sizeof(shaderMeta));
         CC_SHA256_Final(psoDiskKey.bytes, &pctx);
@@ -58122,10 +58119,26 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ext2.clip_dist_03_loc = link.clip_dist_03_loc;
         ext2.clip_dist_47_loc = link.clip_dist_47_loc;
         linkedFromAir = YES;
-        if (binVsFn) {
-            haveBinVsLink =
-                (nm_air_link_vs_fs(&binVsFn->_airCompiled.reflection, &emptyFsRefl, &binVsLink) == NM_AIR_OK);
-        }
+    }
+    // Always link the stripped binning VS when present (including on pso-v1 warm hits, which
+    // store BinMode::None for stripped-VS binning and rebuild the binning SDS from binVsFn).
+    if (binVsFn && linkedFromAir) {
+        NmAirReflection emptyBinFsRefl{};
+        emptyBinFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
+        emptyBinFsRefl.fs_face_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_sample_id_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_coord_zw_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_depth_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_stencilref_regid = NM_AIR_INVALID_REGID;
+        emptyBinFsRefl.fs_primid_loc = 255u;
+        emptyBinFsRefl.fs_viewid_loc = 255u;
+        for (int i = 0; i < 8; ++i) emptyBinFsRefl.fs_mrt_regid[i] = NM_AIR_INVALID_REGID;
+        for (int i = 0; i < 7; ++i) emptyBinFsRefl.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+        haveBinVsLink =
+            (nm_air_link_vs_fs(&binVsFn->_airCompiled.reflection, &emptyBinFsRefl, &binVsLink) == NM_AIR_OK);
     }
 #endif
     if (!linkedFromAir) {
@@ -58487,15 +58500,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint64_t coldBinVsPvtVa = 0ULL;
     uint8_t coldBinVsIr3Sha[32]{};
     BOOL binFromCache = NO;
+    BOOL rebuiltStrippedBinVs = NO;
     uint32_t cachedLegacyBinWritten = 0u;
 
     if (psoDiskHit && !sDisableSds && sdsWritten > 0u) {
         const BOOL expectGen8BinSegment =
-            nm_chip_is_gen8(psoChipId) &&
-            ([]() {
-                const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
-                return e != nullptr && e[0] == '1';
-            })();
+            nm_chip_is_gen8(psoChipId) && nm_v2_binvs_strip_enabled();
         if (cachedPsoRec.bin_mode == nm::pso_cache::BinMode::None) {
             if (!expectGen8BinSegment) {
                 binFromCache = YES;
@@ -58954,10 +58964,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (sdsWritten > 0u) {
         // The binning segment goes into the same buffer after the full one, at the next 4-dword boundary.
         // gen8 (nm-binvs-strip; UniXNU/NativeMetal PR #73 e82098e7 producer, method): only with the word on.
-        const bool sBinvs = []() {
-            const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
-            return e != nullptr && e[0] == '1';
-        }();
+        const bool sBinvs = nm_v2_binvs_strip_enabled();
         const BOOL wantBinSegment = nm_chip_is_gen8(nm_v2_state_chip_id(st)) ? sBinvs : (pso->_binningSdsSlab == nil);
         uint32_t binWritten = binFromCache ? cachedLegacyBinWritten : 0u;
         const uint32_t padDwords = (sdsWritten + 3u) & ~3u;
@@ -59024,6 +59031,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             } else {
                 if (usesStrippedVs) {
                     g_nm_v2_binvs_strip_used.fetch_add(1u, std::memory_order_relaxed);
+                    if (binWritten > 0u) {
+                        rebuiltStrippedBinVs = YES;
+                    }
                 }
                 if (!usesStrippedVs && binWritten > 0u && binWritten <= nm::pso_cache::kMaxSdsWords) {
                     coldBinMode = nm::pso_cache::BinMode::LegacyAppend;
@@ -59053,7 +59063,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // Persist newly linked + pre-baked PSO draw-state templates to the capability-based PSO disk cache
     // and emit rate-limited diagnostics matching `nmv2-air-cache`.
     if (havePsoDiskKey) {
-        if (psoDiskHit && (sDisableSds || sdsWritten == 0u || binFromCache)) {
+        const BOOL strippedBinHit =
+            rebuiltStrippedBinVs && cachedPsoRec.bin_mode == nm::pso_cache::BinMode::None;
+        if (psoDiskHit && (sDisableSds || sdsWritten == 0u || binFromCache || strippedBinHit)) {
             sPsoCacheHits.fetch_add(1u, std::memory_order_relaxed);
         } else {
             sPsoCacheMisses.fetch_add(1u, std::memory_order_relaxed);

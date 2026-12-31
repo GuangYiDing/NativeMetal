@@ -14324,6 +14324,9 @@ fn batch_commit_impl(
                         (fb, rv)
                     }
                     Err(e) => {
+                        unsafe {
+                            nm_pm4_a8xx_batch_times_arm(0);
+                        }
                         if let Ok(mut g) = d.inner.lock() {
                             direct_ring_pin.abort_locked(&mut g);
                             if let Some(ref leases) = saved_pinned_leases {

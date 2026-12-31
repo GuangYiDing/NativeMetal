@@ -7688,9 +7688,11 @@ static void test_command_queue_honours_max_command_buffer_count(id<MTLDevice> de
 // The kernel's GPU status polled outside a fence wait. A restart that worked moves `suspends`
 // only and command buffers go on; a restart that failed is reported once, with the address-space generation moved.
 // Runs last: it moves the device's generation.
-// Regression [OPEN-1]: IOSurfaces with kIOSurfaceProhibitUseCount must never trigger
-// IOSurfaceGetUseCount() inside nm_v2_root_has_external_owner() when evaluated by the
-// idle IOSurface LRU TTL/sweep path (which otherwise aborts the host process on macOS).
+extern "C" void nm_v2_test_sweep_expired_iosurface_roots(id devObj);
+
+// Regression [OPEN-1 / OPEN-R2-1]: IOSurfaces with kIOSurfaceProhibitUseCount must never trigger
+// IOSurfaceGetUseCount() inside either _releaseIoSurfaceRoot:forceSyncDestroy: (1->0 release)
+// or nm_v2_root_has_external_owner() (idle LRU TTL/sweep), which otherwise aborts the process.
 static void test_prohibit_use_count_iosurface_idle_lru_no_abort(id<MTLDevice> dev) {
     const NSUInteger w = 64, h = 64, bpr = w * 4;
     NSDictionary *props = @{
@@ -7702,38 +7704,42 @@ static void test_prohibit_use_count_iosurface_idle_lru_no_abort(id<MTLDevice> de
         (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
         @"IOSurfaceProhibitUseCount": @YES,
     };
-    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-    assert(surf != nullptr);
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:w
                                                                                  height:h
                                                                               mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
-    @autoreleasepool {
-        id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
-        assert(tex != nil);
-        tex = nil;
+
+    // Order A: drop external CFRef BEFORE releasing MTLTexture so _releaseIoSurfaceRoot:
+    // sees CFGetRetainCount(ownerSurf) == localOwnerRetains + stackOwnerRetains and reaches
+    // the use-count branch directly.
+    {
+        IOSurfaceRef surfA = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        assert(surfA != nullptr);
+        @autoreleasepool {
+            id<MTLTexture> texA = [dev newTextureWithDescriptor:td iosurface:surfA plane:0];
+            assert(texA != nil);
+            CFRelease(surfA);
+            surfA = nullptr;
+            texA = nil;
+        }
+        nm_v2_test_sweep_expired_iosurface_roots(dev);
     }
-    // Drop our external CFRef so the idle LRU root holds the sole local retain;
-    // then import another surface to force idle-LRU TTL inspection on the prohibited root.
-    CFRelease(surf);
-    surf = nullptr;
-    NSDictionary *props2 = @{
-        (id)kIOSurfaceWidth: @(w),
-        (id)kIOSurfaceHeight: @(h),
-        (id)kIOSurfaceBytesPerElement: @(4),
-        (id)kIOSurfaceBytesPerRow: @(bpr),
-        (id)kIOSurfaceAllocSize: @(bpr * h),
-        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
-    };
-    IOSurfaceRef surf2 = IOSurfaceCreate((__bridge CFDictionaryRef)props2);
-    assert(surf2 != nullptr);
-    @autoreleasepool {
-        id<MTLTexture> tex2 = [dev newTextureWithDescriptor:td iosurface:surf2 plane:0];
-        assert(tex2 != nil);
-        tex2 = nil;
+
+    // Order B: release MTLTexture BEFORE dropping external CFRef so the root enters
+    // _idleIoSurfaceLru with an external owner, then drop CFRef and force idle-LRU sweep.
+    {
+        IOSurfaceRef surfB = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        assert(surfB != nullptr);
+        @autoreleasepool {
+            id<MTLTexture> texB = [dev newTextureWithDescriptor:td iosurface:surfB plane:0];
+            assert(texB != nil);
+            texB = nil;
+        }
+        CFRelease(surfB);
+        surfB = nullptr;
+        nm_v2_test_sweep_expired_iosurface_roots(dev);
     }
-    CFRelease(surf2);
     printf("PASS: test_prohibit_use_count_iosurface_idle_lru_no_abort\n");
 }
 
