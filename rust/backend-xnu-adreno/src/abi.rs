@@ -84,6 +84,12 @@ pub mod params_flags {
     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
+    /// Methods 19/21 return `kIOReturnAborted` (`0xe000_02eb` / `-536_870_165`) strictly on a
+    /// pre-submission scanout-protection / system-sleep display-cancel rejection (zero new GPU fence issued).
+    pub const SCANOUT_CANCEL_RETURN: u32 = 512;
+    /// IOSurfaceLock waits until the GPU has finished what a manifest of any client wrote into the surface (OPD2515's kernel). The
+    /// front end then does not wait for its own writes (nm_surface_sync.h). A bit of its own, far from upstream's.
+    pub const SURFACE_LOCK_WAITS: u32 = 1 << 24;
     /// Kernel ring epilogue performs the UCHE `CACHE_CLEAN` and the CCU invalidates at every
     /// submit end (the full form, `submit_ex`; the plain form has no such
     /// epilogue), so the PM4 emitter may trim its final-segment close to the dirty CCU/blit
@@ -96,13 +102,13 @@ pub mod params_flags {
     /// stays outside upstream UniXNU/NativeMetal bits 0..12 (`0x1fff`), avoiding collision with `DPU_UBWC_MODE`.
     /// A kernel without the word never sets it, so NM never sends the mark to a kernel that would refuse it.
     pub const NM_ABI_FLAG_WS_MARK: u32 = 1 << 26;
-    /// IOSurfaceLock waits until the GPU has finished what a manifest of any client wrote into the surface (OPD2515's kernel). The
-    /// front end then does not wait for its own writes (nm_surface_sync.h). A bit of its own, far from upstream's.
-    pub const SURFACE_LOCK_WAITS: u32 = 1 << 24;
     /// 2-bit DPU UBWC 4.0 direct-scanout mode (0=unset/off, 1=apps, 2=all) advertised via
     /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
     pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
     pub const DPU_UBWC_MODE_MASK: u32 = 3;
+    /// `SET_METADATA` accepts explicit UBWC companion validity state tags (`"UBWP"` 36 B,
+    /// `"UBWR"` 12 B, `"UBWI"` 12 B, `"UBWQ"` 28 B) on the anchor handle (bit 12; bits 10..11 stay `DPU_UBWC_MODE`).
+    pub const UBWC_COMPANION_STATE: u32 = 4096;
 }
 
 pub mod manifest_flags {

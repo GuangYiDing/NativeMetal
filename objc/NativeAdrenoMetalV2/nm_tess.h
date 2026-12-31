@@ -31,6 +31,7 @@ namespace nm_tess {
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
 #pragma clang diagnostic ignored "-Wunused-function"
 #pragma clang diagnostic ignored "-Wunused-but-set-variable"
+#pragma clang diagnostic ignored "-Wshift-count-negative"
 #endif
 #include "../../cpp/pm4-a740/third_party/tessellator/tessellator.cpp"
 #ifdef __clang__
