@@ -22,7 +22,7 @@ extern "C" {
 /* Per-batch version of NATIVE_METAL_PREFER_GMEM_1X. Keep the caller's
  * single-sample GMEM preference, subject to normal eligibility and costs. */
 #define NM_PM4_EMIT_FLAG_PREFER_GMEM_1X (1u << 2)
-/* The kernel advertises (AGXAbiParams.flags NM_ABI_FLAG_KERNEL_FULL_EPILOGUE, 512) that its
+/* The kernel advertises (AGXAbiParams.flags NM_ABI_FLAG_KERNEL_FULL_EPILOGUE, 1 << 25) that its
  * ring epilogue performs the UCHE CACHE_CLEAN + CCU invalidate at every submit end, so the
  * final-segment close may drop its own UCHE CACHE_CLEAN/WFI and keep only the dirty
  * CCU/blit cleans + drains (FAST_SUBMIT_END, adapted from 8a563a8 (A7xx) to A840). Clear on

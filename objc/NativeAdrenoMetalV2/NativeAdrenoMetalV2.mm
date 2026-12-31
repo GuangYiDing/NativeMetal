@@ -2520,13 +2520,11 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     // Log only: WindowServer's own submissions carry bit 30 of the Submit record's reserved word
     // (NATIVE_ADRENO_SUBMIT_WS_MARK) through the existing submit ABI, so the kernel can log the GPU clock at each one
     // (kernel word icegpu_wsmark, the [WSF] line every 10 s). There is no clock floor in this step: the mark changes
-    // nothing the GPU does. The Rust backend sends the bit only to a kernel that advertises params flag 1024
+    // nothing the GPU does. The Rust backend sends the bit only to a kernel that advertises params flag 1 << 26
     // (NM_ABI_FLAG_WS_MARK), so an older kernel never sees it and an older NM sends none to a newer kernel.
     // Method: onepluspad-2pro-macos turnip 0013 (DWV_SUBMITQUEUE_DEADLINE on the compositor's queue, MIT); only the mark
     // is taken here, the host-side floor is not. Built in (1); off: boot word nm-wsmark=0 or NATIVE_METAL_DISABLE_WS_MARK=1.
-    // The kernel's contract gives Query flag 1024 to the display hold, which NM_ABI_FLAG_WS_MARK also uses, so the
-    // compositor mark (log only) stays off while nm-displayhold=1 is on. Only on gen8: flag 1024 of the gen7 kernels says
-    // how the display reads compressed pictures.
+    // Keep the compositor mark off while nm-displayhold=1 is on.
     if (nm_chip_is_gen8(chipId) && prog && strcmp(prog, "WindowServer") == 0 && !nm_v2_dh_on() &&
         nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WS_MARK", "nm-wsmark=0")) {
         (void)nm_v2_device_set_ws_mark(_dev, 1u);

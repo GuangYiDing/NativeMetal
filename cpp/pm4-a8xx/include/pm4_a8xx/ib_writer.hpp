@@ -39,7 +39,7 @@ struct IbLimits {
     uint64_t border_table_va = 0ULL;
     uint32_t border_table_bytes = 0u;
     /* FAST_SUBMIT_END (adapted from 8a563a8 (A7xx) to A840): the kernel advertised
-     * NM_ABI_FLAG_KERNEL_FULL_EPILOGUE (AGXAbiParams.flags bit 512, mirrored to the emitter
+     * NM_ABI_FLAG_KERNEL_FULL_EPILOGUE (AGXAbiParams.flags bit 25, 1 << 25, mirrored to the emitter
      * as NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE), i.e. its ring epilogue performs the UCHE
      * CACHE_CLEAN + CCU invalidate at every submit end. Only then may the final-segment
      * close drop its UCHE CACHE_CLEAN/WFI (the dirty CCU/blit cleans stay: the kernel's

@@ -35,7 +35,7 @@ typedef struct NmV2DeviceInfo {
     uint64_t max_bo_bytes;
     uint64_t address_space_generation;
     /* Append-only: kernel AGXAbiParams.flags (backend-xnu-adreno abi.rs params_flags).
-     * Bit 512 (NM_ABI_FLAG_KERNEL_FULL_EPILOGUE) = the kernel ring epilogue performs the
+     * Bit 25 (1 << 25, NM_ABI_FLAG_KERNEL_FULL_EPILOGUE) = the kernel ring epilogue performs the
      * UCHE CACHE_CLEAN + CCU invalidate at every submit end (FAST_SUBMIT_END trim). */
     uint32_t abi_flags;
     uint32_t reserved_abi_flags;
@@ -157,7 +157,7 @@ uint32_t nm_v2_batch_import_roots(NmV2Device *, const NmV2CommandBatch *, uint64
 int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
 int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
 /* Mark this device's submissions as the compositor's (Submit reserved bit 30); sent only to a
- * kernel that advertises NM_ABI_FLAG_WS_MARK (params flag 1024), otherwise accepted and ignored. on = 0 clears. */
+ * kernel that advertises NM_ABI_FLAG_WS_MARK (params flag 1 << 26), otherwise accepted and ignored. on = 0 clears. */
 int32_t nm_v2_device_set_ws_mark(NmV2Device *dev, uint32_t on);
 /* Display hold: one call of the kernel's method 22 (op 0 take, 1 end, 2 abandon, 3 note sync). OK: *out_value is the
  * reply (a take's ticket, an end's bound fence). Refused: NM_V2_ERR_BACKEND with *out_status = the kernel's IOReturn

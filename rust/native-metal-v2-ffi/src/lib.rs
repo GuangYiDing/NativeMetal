@@ -107,7 +107,7 @@ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
 /// FAST_SUBMIT_END (adapted from 8a563a8 (A7xx) to A840): set when the kernel advertised
-/// `NM_ABI_FLAG_KERNEL_FULL_EPILOGUE` (AGXAbiParams.flags bit 512); the PM4 emitter then
+/// `NM_ABI_FLAG_KERNEL_FULL_EPILOGUE` (AGXAbiParams.flags bit 25, `1 << 25`); the PM4 emitter then
 /// trims the final-segment close (`NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE` in pm4_a740_cabi.h).
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE: u32 = 1 << 3;
@@ -648,7 +648,7 @@ pub struct NmV2DeviceInfo {
     pub max_bo_bytes: u64,
     pub address_space_generation: u64,
     /// Append-only: kernel `AGXAbiParams.flags` (backend-xnu-adreno `abi.rs` `params_flags`).
-    /// Bit 512 (`NM_ABI_FLAG_KERNEL_FULL_EPILOGUE`) = the kernel ring epilogue performs the
+    /// Bit 25 (`1 << 25`, `NM_ABI_FLAG_KERNEL_FULL_EPILOGUE`) = the kernel ring epilogue performs the
     /// UCHE CACHE_CLEAN + CCU invalidate at every submit end (FAST_SUBMIT_END trim).
     pub abi_flags: u32,
     pub reserved_abi_flags: u32,
@@ -12709,7 +12709,7 @@ fn batch_commit_impl(
             #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
             let (border_va, border_bytes) = (0u64, 0u32);
             // FAST_SUBMIT_END (adapted from 8a563a8 (A7xx) to A840): mirror the kernel's
-            // NM_ABI_FLAG_KERNEL_FULL_EPILOGUE advertisement (AGXAbiParams.flags bit 512)
+            // NM_ABI_FLAG_KERNEL_FULL_EPILOGUE advertisement (AGXAbiParams.flags bit 25, `1 << 25`)
             // into the emit config; clear on any kernel that does not advertise it.
             let kernel_full_epilogue = native_metal_schema::is_gen8_adreno_chip(d.chip_id)
                 && (g.backend.params().flags

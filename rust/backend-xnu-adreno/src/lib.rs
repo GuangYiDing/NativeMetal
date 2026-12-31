@@ -913,9 +913,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.ws_mark = on;
     }
 
-    /// True when marked submissions are sent: asked for, and the kernel advertises the bit. An older kernel never
-    /// sets bit 1024, so it never sees a `reserved` word it would reject. Only the A8XX kernel has the mark: on
-    /// Adreno 7xx bit 1024 belongs to `DPU_UBWC_MODE`.
+    /// True when marked submissions are sent: asked for, and the kernel advertises bit 26 (`NM_ABI_FLAG_WS_MARK`).
+    /// An older kernel never sets bit 26, so it never sees a `reserved` word it would reject.
     pub fn ws_mark_active(&self) -> bool {
         self.ws_mark
             && native_metal_schema::is_gen8_adreno_chip(self.dev_info.chip_id)
@@ -1055,10 +1054,6 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
-        // The A8XX kernel uses these bits for something else (`NM_ABI_FLAG_WS_MARK`) and scans out linear only.
-        if native_metal_schema::is_gen8_adreno_chip(self.dev_info.chip_id) {
-            return Ok(0);
-        }
         let mode = (p.flags >> params_flags::DPU_UBWC_MODE_SHIFT) & params_flags::DPU_UBWC_MODE_MASK;
         Ok(if mode <= 2 { mode } else { 0 })
     }
@@ -6880,7 +6875,16 @@ mod tests {
         assert_eq!(bf.transport().manifest_submit_calls, 1);
         assert_eq!(bf.transport().last_submit_reserved, NATIVE_ADRENO_SUBMIT_WS_MARK);
 
-        // 5. On an Adreno 7xx kernel the same bit is the DPU's UBWC mode, not the mark.
+        // 5. Private high-bit ABI flags must stay disjoint from upstream bits 0..12 (0x1fff) and from each other.
+        const UPSTREAM_PARAMS_MASK: u32 = 0x1fff;
+        assert_eq!(params_flags::SURFACE_LOCK_WAITS & UPSTREAM_PARAMS_MASK, 0);
+        assert_eq!(params_flags::NM_ABI_FLAG_KERNEL_FULL_EPILOGUE & UPSTREAM_PARAMS_MASK, 0);
+        assert_eq!(params_flags::NM_ABI_FLAG_WS_MARK & UPSTREAM_PARAMS_MASK, 0);
+        assert_eq!(params_flags::SURFACE_LOCK_WAITS & params_flags::NM_ABI_FLAG_KERNEL_FULL_EPILOGUE, 0);
+        assert_eq!(params_flags::SURFACE_LOCK_WAITS & params_flags::NM_ABI_FLAG_WS_MARK, 0);
+        assert_eq!(params_flags::NM_ABI_FLAG_KERNEL_FULL_EPILOGUE & params_flags::NM_ABI_FLAG_WS_MARK, 0);
+
+        // 6. On an Adreno 7xx kernel, DPU_UBWC_MODE (bits 10..11) does not activate ws_mark.
         let mut tr7 = MockXnuTransport::default();
         tr7.params_flags |= 1 << params_flags::DPU_UBWC_MODE_SHIFT;
         let mut b7 = XnuAdrenoBackend::new(tr7, 1).unwrap();
