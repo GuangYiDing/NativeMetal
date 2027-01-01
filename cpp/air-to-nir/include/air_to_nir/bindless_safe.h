@@ -15,6 +15,14 @@ inline bool bindless_safe_on() {
     }();
     return on;
 }
+// Gen8: whether shaders check the number of a texture or sampler that they read from memory. NM_AIR_HEAP_CHECKS=0: no.
+inline bool heap_checks_on() {
+    static const bool on = []() {
+        const char *e = std::getenv("NM_AIR_HEAP_CHECKS");
+        return bindless_safe_on() || !(e && e[0] == '0');
+    }();
+    return on;
+}
 } // namespace nm_air
 
 #endif
