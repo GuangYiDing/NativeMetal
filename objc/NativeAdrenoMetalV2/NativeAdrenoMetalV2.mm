@@ -43906,7 +43906,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             memcpy(slotPtr(tdSlot), sn.desc, sizeof(sn.desc));
             csMarkWritten(tdSlot);
             // The levels a shader writes one by one: a slot per level of any texture on gen8, one table on gen7.
-            (void)nm_v2_pack_texture_levels(_pipeline->_levelTextures, t, tex, poolBase);
+            if (const uint32_t first = nm_v2_pack_texture_levels(_pipeline->_levelTextures, t, tex, poolBase))
+                for (uint32_t n = 0; n < kNMV2LevelSlots; ++n) csMarkWritten(first + n);
             if (_pipeline->_mipWriteSlotCount > 0u && _pipeline->_mipWriteTexIndex == t) {
                 const uint32_t mips = tex->_hwDescMips ? tex->_hwDescMips
                                     : (uint32_t)(tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1u);
