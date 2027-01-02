@@ -491,6 +491,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK(getBool("depth24Stencil8PixelFormatSupported") == d24s8);
     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
+    NMV2_CAP_CHECK(getBool("supportsSeparateDepthStencil"));
     const char *const supported[] = {
         "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
         "supportsCMPIndirectCommandBuffers", "supportsArgumentBuffers", "supportsArgumentBuffersTier2",
@@ -850,6 +851,40 @@ static void test_fragmentless_pipeline_with_color_attachment(id<MTLDevice> dev) 
     assert(mrt->mrt_count == 1u);
     assert(mrt->mrts[0].color_write_mask == 0u && mrt->mrts[0].blend_enable == 0u);
     printf("PASS: fragment-less pipeline with colour attachment created, colour writes off\n");
+}
+
+// Depth and stencil in two textures, of every pair of formats: Depth32Float is taken, Depth16Unorm ends in an error for the pipeline
+// and for the pass.
+static void test_separate_depth_and_stencil(id<MTLDevice> dev) {
+    for (MTLPixelFormat depth : {MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm}) {
+        const BOOL wanted = depth == MTLPixelFormatDepth32Float;
+        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = make_synthetic_ir3_function(dev, @"test_two_planes_vs", MTLFunctionTypeVertex);
+        d.depthAttachmentPixelFormat = depth;
+        d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+        NSError *err = nil;
+        id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+        assert((p != nil) == wanted && (err == nil) == wanted);
+        d.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
+        assert([dev newRenderPipelineStateWithDescriptor:d error:nil] != nil);
+
+        const auto target = [&](MTLPixelFormat format) {
+            MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:64 height:64 mipmapped:NO];
+            t.usage = MTLTextureUsageRenderTarget;
+            t.storageMode = MTLStorageModePrivate;
+            return [dev newTextureWithDescriptor:t];
+        };
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture = target(depth);
+        pass.stencilAttachment.texture = target(MTLPixelFormatStencil8);
+        pass.depthAttachment.loadAction = pass.stencilAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        assert((enc != nil) == wanted && (cb.error == nil) == wanted);
+        [enc endEncoding];
+    }
+    printf("PASS: depth and stencil in two textures, Depth16Unorm refused\n");
 }
 
 // Client-storage linear textures WindowServer creates on macOS 27 (offset, size, bytesPerRow,
@@ -10827,6 +10862,7 @@ int main() {
         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+        NMV2_RUN_TEST(test_separate_depth_and_stencil, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
         NMV2_RUN_TEST(test_device_capability_answers, dev);

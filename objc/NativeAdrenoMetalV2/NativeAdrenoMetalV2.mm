@@ -36241,6 +36241,15 @@ static inline bool nm_v2_format_has_depth(uint16_t fmt) {
 static inline bool nm_v2_format_has_stencil(uint16_t fmt) {
     return fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || fmt == NM_FMT_DEPTH24_STENCIL8;
 }
+// Depth16Unorm together with a stencil texture: yzddmr6/onepluspad-2pro-macos (3536b8cd5) reports that an Adreno 830 hangs in the
+// first draw with the two. Nobody has tried it on an Adreno 829; NATIVE_METAL_DEPTH16_STENCIL=1 lets them through to find out.
+static BOOL nm_v2_depth16_stencil_refused(void) {
+    static const BOOL refused = []() {
+        const char *e = getenv("NATIVE_METAL_DEPTH16_STENCIL");
+        return !(e && e[0] == '1');
+    }();
+    return refused;
+}
 
 // The blitter resolves only sample 0, and only of depth without stencil (as Mesa: VK_RESOLVE_MODE_SAMPLE_ZERO_BIT). The other
 // resolves of depth and stencil are draws into the resolve texture after the pass. Their shaders are compiled at the first use.
@@ -38406,6 +38415,13 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                         _error = nm_make_error(
                             NM_V2_ERR_UNSUPPORTED,
                             @"Depth24Stencil8 requires the combined stencil attachment (X24_Stencil8)");
+                    }
+                    return nil;
+                }
+                if (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH16_UNORM && nm_v2_depth16_stencil_refused()) {
+                    nm_v2_diag_logf("renderCommandEncoder -> nil (Depth16Unorm with a stencil attachment)");
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Depth16Unorm with a stencil attachment is not supported");
                     }
                     return nil;
                 }
@@ -49842,6 +49858,8 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 - (BOOL)supportsLinearTexture2DArray { return YES; }
 - (BOOL)supports2DLinearTexArraySPI { return YES; }
 - (BOOL)supportsTextureSwizzle { return YES; }
+// Depth and stencil in two textures. Without this answer Metal's own checks refuse the pipelines for such a pass.
+- (BOOL)supportsSeparateDepthStencil { return YES; }
 
 - (BOOL)supportsSRGBwrites { return nm_v2_srgb_writes_on(); }
 - (BOOL)supportsBGR10A2 { return YES; }
@@ -57008,6 +57026,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     if (!descriptor) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pipeline descriptor is nil");
+        return nil;
+    }
+    if (descriptor.depthAttachmentPixelFormat == MTLPixelFormatDepth16Unorm &&
+        descriptor.stencilAttachmentPixelFormat != MTLPixelFormatInvalid && nm_v2_depth16_stencil_refused()) {
+        nm_v2_diag_logf("newRenderPipelineState -> nil (Depth16Unorm with a stencil attachment, vs=%s)",
+                        descriptor.vertexFunction.name.UTF8String ?: "");
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Depth16Unorm with a stencil attachment is not supported");
         return nil;
     }
     const NMV2ArchiveUse archives(descriptor.binaryArchives, MTLPipelineOptionNone);
