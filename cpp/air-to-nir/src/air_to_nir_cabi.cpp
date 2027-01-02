@@ -575,6 +575,7 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
         if (env_off("NM_AIR_FINITE_VARYINGS")) tag += "-infvary";
+        if (env_off("NM_AIR_SPILL_SCHED_RETRY")) tag += "-nospillsched";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
         if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
         if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";

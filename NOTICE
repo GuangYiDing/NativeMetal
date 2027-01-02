@@ -27,7 +27,7 @@ published under MIT; its notice, at the end of this file, has to stay with them.
      code follows them, a comment names the file.
    Copyright (c) the Mesa contributors.
 
-4. yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos): patches/0011 to 0016, under
+4. yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos): patches/0011 to 0016 and 0019, under
    their author's name (MIT, as Mesa), and methods of the front end (shader cache of sandboxed programs, marks on the
    compositor's submissions, presents of failed command buffers, YCbCr formats, looked-up surfaces); BSD-2-Clause-Patent
    or MIT, as the file says.

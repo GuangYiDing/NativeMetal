@@ -292,6 +292,13 @@
       "patch": "patches/0018-ir3-repeat-group-with-a-shared-first-register.patch",
       "kind": "nm-native",
       "merge_request": null
+    },
+    {
+      "patch": "patches/0019-ir3-save-registers-before-syncs-option.patch",
+      "kind": "third-party-port",
+      "merge_request": null,
+      "source": "https://github.com/yzddmr6/onepluspad-2pro-macos",
+      "source_commit": "511603ddb0e2a3a4190d440da3252e2b86592434"
     }
   ]
 }

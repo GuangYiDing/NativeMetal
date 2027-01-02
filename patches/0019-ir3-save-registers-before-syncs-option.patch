@@ -1,0 +1,179 @@
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:00:00 +0800
+Subject: [PATCH] ir3: Do not fill the registers before the first fetch, as an option
+
+The first fetch of a shader waits for the load of its texture's and sampler's
+handles. The scheduler defers it and takes what is ready instead, which in a
+blur of 243 samples are the coordinates of all of them. They do not fit into
+the registers, and most of them go through memory.
+
+Defer only while the block's live values fill less than three quarters of the
+registers. What waits then is one sync, which is cheaper than any spill.
+
+Also move the index of the first outstanding producer when a producer waits
+itself. The hardware has waited for all before it by then, but everything that
+used one of those was still taken for a reason to wait, and deferred.
+
+Carried from https://github.com/yzddmr6/onepluspad-2pro-macos, commit 511603ddb,
+userland/metal/mesa/0022-ir3-Do-not-fill-the-registers-before-the-first-fetch.patch (MIT, as Mesa).
+
+Changed here: it is ir3_shader_options::sched_save_registers and off. For every
+shader, as in the original, two convolutions of Metal Performance Shaders that
+need no memory now (k9x9RGBA2X5Yh and k9x9RGBA2X6Yh) spill with it and nearly
+double in size.
+---
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2327,7 +2327,7 @@ bool ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so);
+ 
+ /* scheduling: */
+ bool ir3_sched_add_deps(struct ir3 *ir);
+-int ir3_sched(struct ir3 *ir);
++int ir3_sched(struct ir3 *ir, struct ir3_shader_variant *v);
+ 
+ struct ir3_context;
+ bool ir3_postsched(struct ir3 *ir, struct ir3_shader_variant *v);
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -6319,7 +6319,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+    /* At this point, all the dead code should be long gone: */
+    assert(!IR3_PASS(ir, ir3_dce, so));
+ 
+-   ret = ir3_sched(ir);
++   ret = ir3_sched(ir, so);
+    if (ret) {
+       DBG("SCHED failed!");
+       goto out;
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -11,7 +11,12 @@
+ 
+ #include "ir3.h"
+ #include "ir3_compiler.h"
++#include "ir3_ra.h"
++#include "ir3_shader.h"
+ 
++/* ir3_ra.h has its own */
++#undef d
++#undef di
+ #if MESA_DEBUG
+ #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
+ #else
+@@ -91,6 +96,13 @@ struct ir3_sched_ctx {
+    int remaining_kills;
+    int remaining_tex;
+ 
++   /* ir3_shader_options::sched_save_registers, the registers that the block's
++    * scheduled instructions keep live, and how many may be before saving
++    * registers comes before saving syncs.
++    */
++   bool save_registers;
++   int live, live_limit;
++
+    unsigned visit_gen;
+ 
+    bool error;
+@@ -320,11 +332,16 @@ split_addr(struct ir3_sched_ctx *ctx, struct ir3_instruction **addr,
+    return new_addr;
+ }
+ 
++static int live_effect(struct ir3_instruction *instr);
++
+ static void
+ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
+    assert(ctx->block == instr->block);
+ 
++   if (ctx->save_registers)
++      ctx->live += live_effect(instr);
++
+    /* remove from depth list:
+     */
+    list_delinit(&instr->node);
+@@ -442,7 +459,11 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ 
+    unsigned cycles = cycle_count(instr);
+ 
++   /* A producer that waits for the ones before it is the only one outstanding. */
+    if (is_ss_producer(instr)) {
++      if (ctx->save_registers &&
++          sched_check_src_cond(instr, is_outstanding_ss, ctx))
++         ctx->first_outstanding_ss_index = ctx->ss_index;
+       ctx->ss_delay = soft_ss_delay(instr);
+       n->ss_index = ctx->ss_index++;
+    } else if (!is_meta(instr) &&
+@@ -459,6 +480,9 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+        * If we can, we'd like to try to schedule another texture fetch
+        * before scheduling something that would sync.
+        */
++      if (ctx->save_registers &&
++          sched_check_src_cond(instr, is_outstanding_sy, ctx))
++         ctx->first_outstanding_sy_index = ctx->sy_index;
+       ctx->sy_delay = soft_sy_delay(instr, ctx->block->shader);
+       assert(ctx->remaining_tex > 0);
+       ctx->remaining_tex--;
+@@ -990,9 +1014,15 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
+    if (chosen)
+       return chosen->instr;
+ 
+-   chosen = choose_instr_dec(ctx, notes, true);
+-   if (chosen)
+-      return chosen->instr;
++   /* What is scheduled in place of a deferred instruction can be anything, such
++    * as the coordinates of every texture fetch to come. Spilling them costs far
++    * more than the sync.
++    */
++   if (!ctx->save_registers || ctx->live < ctx->live_limit) {
++      chosen = choose_instr_dec(ctx, notes, true);
++      if (chosen)
++         return chosen->instr;
++   }
+ 
+    chosen = choose_instr_dec(ctx, notes, false);
+    if (chosen)
+@@ -1253,6 +1283,7 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+    /* addr writes are per-block: */
+    ctx->addr0 = NULL;
+    ctx->addr1 = NULL;
++   ctx->live = 0;
+    ctx->sy_delay = 0;
+    ctx->ss_delay = 0;
+    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
+@@ -1351,12 +1382,17 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+ }
+ 
+ int
+-ir3_sched(struct ir3 *ir)
++ir3_sched(struct ir3 *ir, struct ir3_shader_variant *v)
+ {
+    struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
+ 
+    ctx->ir = ir;
+    ctx->compiler = ir->compiler;
++   ctx->save_registers = v->shader_options.sched_save_registers;
++   if (ctx->save_registers) {
++      /* .full counts half registers */
++      ctx->live_limit = ir3_ra_get_reg_file_limits(v).full / 2 * 3 / 4;
++   }
+ 
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -620,6 +620,12 @@ struct ir3_shader_options {
+     * anywhere (e.g., as the target of alias.rt).
+     */
+    bool fragdata_dynamic_remap;
++
++   /* Let the scheduler wait for a fetch rather than fill the registers with
++    * what is ready before it. Some shaders spill without it, others with it,
++    * so this is for a second try with one that spills.
++    */
++   bool sched_save_registers;
+ };
+ 
+ struct ir3_shader_output {
