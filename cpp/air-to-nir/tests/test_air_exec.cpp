@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Runs what the front end makes of single AIR operations on the CPU (kernel_run.hpp) and compares it with values from elsewhere:
 // 128-bit integers and long double of the host. With an argument only the tests whose name contains it run.
+#include "air_to_nir/air_cache_cabi.h"
 #include "kernel_run.hpp"
 
 #include <cmath>
@@ -650,7 +651,26 @@ void test_fast_fma() {
     });
 }
 
+// Whole numbers have whole powers: MLX expects the gradient of x**2 to the last bit.
+void test_whole_powers() {
+    guarded("whole powers", [] {
+        std::vector<float> x(kFloats, 1.0f), y(kFloats, 1.0f);
+        uint32_t n = 0;
+        for (int e = -3; e <= 8; ++e) for (int b = -200; b <= 200; ++b) if (b && std::fabs(std::pow(static_cast<double>(b), e)) <= 0x1p24) x[n] = static_cast<float>(b), y[n++] = static_cast<float>(e);
+        for (const char *name : {"pow", "powr"}) {
+            const std::vector<float> r = run_float(name, 2, {x, y});
+            Check ok(std::string("whole powers of ") + name);
+            for (uint32_t i = 0; i < n; ++i) {
+                if (name[3] == 'r' && x[i] < 0) continue;
+                const float want = static_cast<float>(powl(x[i], y[i]));
+                ok(y[i] < 0 || r[i] == want, show(x[i]) + ", " + show(y[i]) + " gave " + show(r[i]) + ", expected " + show(want));
+            }
+        }
+    });
+}
+
 void test_precise_math() {
+    test_whole_powers();
     const std::vector<MathFn> all = math_functions();
     for (size_t n = 0; n < all.size(); ++n) guarded(all[n].name, [&] {
         const MathFn &f = all[n];
@@ -832,7 +852,8 @@ constexpr Shape kShapes[] = {{NM_AIR_CHIP_ADRENO_829, 64, 32}, {NM_AIR_CHIP_ADRE
 std::string show(const Shape &s) { return "wave " + std::to_string(s.wave) + ", threadgroup " + std::to_string(s.workgroup); }
 
 // Every SIMD-group multiplies its own 8 x 8 matrices: R = (A * B + C) * k + D, D with the group's number on its diagonal.
-template <class T> void test_matrix(const Shape &shape, Type elem) {
+// Without C it is simdgroup_multiply(A, B), which Metal's compiler writes as an accumulation onto the constant zero.
+template <class T> void test_matrix(const Shape &shape, Type elem, bool with_c) {
     guarded("simdgroup_matrix", [&] {
         const Type m = elem.of(64), at{Scalar::Int, 64, 2};
         const bool brain = elem.s == Scalar::BF16;
@@ -863,7 +884,7 @@ template <class T> void test_matrix(const Shape &shape, Type elem) {
             const uint32_t stride = pair_of(q.constant(I64, 1), q.constant(I64, 8));
             const uint32_t origin = pair_of(q.constant(I64, 0), q.bin(2, I64, q.cast(1, I64, v[4]), q.constant(I64, 8))); // 8 rows per group
             const auto load = [&](uint32_t n) { return q.call(fn + "load." + mat + mem, q.type(m), {q.gep(p, q.buffer(n), q.constant(I64, 0), 1), size, stride, origin}, {I64, at, at, at}, 0); };
-            const uint32_t sum = q.call(fn + "multiply_accumulate." + mat + "." + mat + "." + mat + "." + mat, m, {load(0), load(1), load(2)}, {m, m, m});
+            const uint32_t sum = q.call(fn + "multiply_accumulate." + mat + "." + mat + "." + mat + "." + mat, m, {load(0), load(1), with_c ? load(2) : q.constant(m, 0)}, {m, m, m});
             const uint32_t factor = q.constant(p, brain ? 0x4040 : elem.bits == 16 ? 0x4200 : 0x40400000); // 3
             const uint32_t splat = q.op(InstKind::ShuffleVector, 0, m, {q.op(InstKind::InsertElement, 0, m, {q.constant(m, 0), factor, q.constant(I32, 0)}), q.constant(m, 0), q.constant(I32.of(64), 0)});
             const uint32_t diagonal = q.call(fn + "init_diag." + mat + "." + lane, m, {q.cast(5, p, v[4])}, {p});
@@ -873,11 +894,11 @@ template <class T> void test_matrix(const Shape &shape, Type elem) {
             return Kernel::Values{q.constant(I32, 0)};
         }, &after);
         const std::vector<T> got = from_bytes<T>(after[3]);
-        Check ok("simdgroup_matrix of " + std::string(brain ? "bfloat" : elem.bits == 16 ? "half" : "float") + ", " + show(shape));
+        Check ok("simdgroup_matrix of " + std::string(brain ? "bfloat" : elem.bits == 16 ? "half" : "float") + (with_c ? "" : ", product alone") + ", " + show(shape));
         const auto rounded = [&](float x) { return brain ? nearest_bfloat(x) : x; }; // The numbers are too small for half to round them
         for (uint32_t i = 0; i < floats; ++i) {
             const uint32_t n = i / 64 * 64, row = i % 64 / 8, col = i % 8;
-            float want = c[i];
+            float want = with_c ? c[i] : 0.0f;
             for (uint32_t j = 0; j < 8; ++j) want += a[n + row * 8 + j] * b[n + j * 8 + col];
             want = rounded(rounded(rounded(want) * 3) + (row == col ? static_cast<float>(i / 64) : 0.0f));
             float r = 0;
@@ -1035,7 +1056,14 @@ void test_group_values(const Shape &shape, const std::string &op, Type t, bool i
                     int64_t from = what == "shuffle" || what == "broadcast" ? n : what == "shuffle_xor" ? me ^ n : what == "shuffle_down" ? me + n : what == "shuffle_up" ? me - n
                                  : what == "shuffle_rotate_down" ? (me + n) % size : what == "shuffle_rotate_up" ? (me + size - n) % size : -1;
                     if (first) { from = size; at.each([&](uint32_t l) { from = std::min<int64_t>(from, l); }); }
-                    if (!at.has(from)) continue; // Undefined
+                    if (!at.has(from)) {
+                        // Metal leaves it open beyond the last thread. MLX's argmin and argmax rely on some thread's value there, not on what a register holds
+                        const uint64_t got = element(r, one, size_t(i) * t.bytes() / one.bytes() + c);
+                        bool somebodys = (from >= 0 && from < size) || !at.has((from + size) % size);
+                        at.each([&](uint32_t l) { somebodys |= got == value(x, l); });
+                        ok(somebodys, "thread " + std::to_string(i) + " gave " + hex(got) + ", which nobody has");
+                        continue;
+                    }
                     want = value(x, from);
                 }
                 const uint64_t got = element(r, one, size_t(i) * t.bytes() / one.bytes() + c);
@@ -1113,8 +1141,9 @@ void test_group_places(const Shape &shape) {
 
 // A grid that is not whole threadgroups: those at its far edges have fewer threads. The expected values follow the definitions of the
 // Metal Shading Language Specification, "Attributes for Kernel Function Input Arguments".
-void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group) {
-    const std::string name = "grid of " + std::to_string(grid[0]) + " x " + std::to_string(grid[1]) + " x " + std::to_string(grid[2]);
+// With `matrix` the kernel also multiplies two simdgroup matrices; the answers are the same.
+void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group, bool matrix) {
+    const std::string name = "grid of " + std::to_string(grid[0]) + " x " + std::to_string(grid[1]) + " x " + std::to_string(grid[2]) + (matrix ? ", with a matrix" : "");
     guarded(name, [&] {
         struct Thread { std::array<uint32_t, 3> at, in, group, size; uint32_t index, threads; };
         const uint32_t count = grid[0] * grid[1] * grid[2], full = group[0] * group[1] * group[2];
@@ -1155,10 +1184,21 @@ void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group
         std::vector<Type> out;
         for (const auto &p : one) { k.builtins.push_back(p.first); out.push_back(I32); }
         for (const auto &p : three) { k.builtins3.push_back(p.first); out.push_back(I32x3); }
+        // The same asked for in a function, not as an argument: its place in `one`
+        const std::vector<std::pair<std::string, size_t>> getters = {{"thread_index_in_simdgroup", 1}, {"simdgroup_index_in_threadgroup", 2}, {"simdgroups_per_threadgroup", 3}, {"dispatch_simdgroups_per_threadgroup", 4},
+                                                                     {"thread_index_in_quadgroup", 5}, {"quadgroup_index_in_threadgroup", 6}, {"quadgroups_per_threadgroup", 7}};
+        for (size_t n = 0; n < getters.size(); ++n) out.push_back(I32);
         out.push_back(I32); // The sum of a SIMD-group's threads' numbers: the group is the threads that thread_index_in_simdgroup says
         const std::vector<Bytes> r = k.run({}, {}, out, count, [&](Kernel &q, const Kernel::Values &v) {
             Kernel::Values all = v;
-            all.push_back(q.call("air.simd_sum.u.i32", I32, {v[0]}, {I32}));
+            for (const auto &g : getters) all.push_back(q.call("air.get_" + g.first + ".i32", I32, {}, {}));
+            uint32_t index = v[0];
+            if (matrix) {
+                const Type m = F32.of(64);
+                const uint32_t one = q.constant(m, 0), product = q.call("air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32", m, {one, one, one}, {m, m, m});
+                index = q.bin(0, I32, index, q.cast(3, I32, q.op(InstKind::ExtractElement, 0, F32, {product, q.constant(I32, 0)}))); // + 0
+            }
+            all.push_back(q.call("air.simd_sum.u.i32", I32, {index}, {I32}));
             return all;
         });
         Check ok(name);
@@ -1169,6 +1209,7 @@ void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group
                 uint32_t want = 0;
                 if (n < one.size()) want = one[n].second(all[i], c);
                 else if (n < one.size() + three.size()) want = three[n - one.size()].second(all[i], c);
+                else if (n < one.size() + three.size() + getters.size()) want = one[getters[n - one.size() - three.size()].second].second(all[i], c);
                 else for (uint32_t l = all[i].index / 32 * 32; l < std::min(all[i].index / 32 * 32 + 32, all[i].threads); ++l) want += l;
                 ok(got[i * stride + c] == want, "value " + std::to_string(n) + " of thread " + std::to_string(i) + " is " + std::to_string(got[i * stride + c]) + ", expected " + std::to_string(want));
             }
@@ -1176,12 +1217,43 @@ void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group
     });
 }
 
+// Threads far from the start of a long row, where the numbers of threadgroups and threads need more than 16 and more than 23 bits.
+void test_long_grid(uint32_t first, uint32_t group) {
+    const uint32_t count = (first + 4) * group;
+    const std::string name = "threadgroups of " + std::to_string(group) + " from " + std::to_string(first);
+    guarded(name, [&] {
+        std::vector<uint32_t> x(count);
+        for (uint32_t i = first * group; i < count; ++i) x[i] = i * 2654435761u;
+        Kernel k;
+        k.workgroup = group;
+        k.first_workgroup = first;
+        k.builtins3 = {AirArgKind::ThreadgroupPosInGrid};
+        const std::vector<Bytes> r = k.run({I32}, {to_bytes(x)}, {I32, I32, I32}, count, [&](Kernel &q, const Kernel::Values &v) {
+            const uint32_t small = q.bin(10, I32, v[0], q.constant(I32, 0xffff)), at = q.op(InstKind::ExtractElement, 0, I32, {v[1], q.constant(I32, 0)});
+            return Kernel::Values{q.bin(2, I32, at, v[0]), q.bin(2, I32, at, small), q.bin(2, I32, q.thread(), small)};
+        });
+        const std::vector<uint32_t> a = from_bytes<uint32_t>(r[0]), b = from_bytes<uint32_t>(r[1]), c = from_bytes<uint32_t>(r[2]);
+        Check ok(name);
+        for (uint32_t i = first * group; i < count; ++i) {
+            const uint32_t g = i / group, want[] = {g * x[i], g * (x[i] & 0xffff), i * (x[i] & 0xffff)}, got[] = {a[i], b[i], c[i]};
+            for (uint32_t n = 0; n < 3; ++n)
+                ok(got[n] == want[n], "product " + std::to_string(n) + " of thread " + std::to_string(i) + " is " + std::to_string(got[n]) + ", expected " + std::to_string(want[n]));
+        }
+    });
+}
+
+void test_long_grids() {
+    for (uint32_t first : {0u, 65533u, 131071u, 262143u}) for (uint32_t group : {1u, 64u}) test_long_grid(first, group);
+}
+
 void test_grids() {
-    test_grid_edges({17, 5, 3}, {8, 4, 2}); // As the driver's test compute.builtins_nonuniform_3d
-    test_grid_edges({16, 8, 2}, {8, 4, 2});
-    test_grid_edges({100, 1, 1}, {64, 1, 1});
-    test_grid_edges({37, 11, 1}, {32, 8, 1});
-    test_grid_edges({3, 5, 7}, {16, 16, 4});
+    for (const bool matrix : {false, true}) {
+        test_grid_edges({17, 5, 3}, {8, 4, 2}, matrix); // As the driver's test compute.builtins_nonuniform_3d
+        test_grid_edges({16, 8, 2}, {8, 4, 2}, matrix);
+        test_grid_edges({100, 1, 1}, {64, 1, 1}, matrix);
+        test_grid_edges({37, 11, 1}, {32, 8, 1}, matrix);
+        test_grid_edges({3, 5, 7}, {16, 16, 4}, matrix);
+    }
 }
 
 // What the driver gives a kernel of OpenCL: the address of three words of global offset and the number of dimensions, in entry 31 of the
@@ -1572,6 +1644,246 @@ void test_overlapping_moves() {
         Check ok("memmove of " + std::to_string(bytes) + " bytes by " + std::to_string(shift) + (in_buffer ? " in a buffer" : " in a variable"));
         const std::vector<uint32_t> got = from_bytes<uint32_t>(after[0]);
         for (uint32_t i = 0; i < words; ++i) ok(got[i] == want[i], "word " + std::to_string(i) + " is " + std::to_string(got[i]) + ", expected " + std::to_string(want[i]));
+    });
+}
+
+// An index into a vector is only an address: OpenGL's shaders name every float of a uniform block as an element of the vector that the
+// block begins with, and MLX counts through all lanes of an array of vectors.
+void test_lanes_as_addresses() {
+    constexpr uint32_t n = 16;
+    std::vector<uint32_t> words(n), at(n);
+    std::vector<float> floats(n);
+    for (uint32_t i = 0; i < n; ++i) words[i] = 100 + i, floats[i] = 1.5f + static_cast<float>(i), at[i] = i * 5 % n;
+    guarded("past the end of a vector in a buffer", [&] {
+        Kernel k;
+        const std::vector<Bytes> r = k.run({I32, I32}, {to_bytes(words), to_bytes(at)}, {I32, I32, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const auto lane = [&](uint32_t vector, uint32_t i) { return q.load(I32, q.element(q.type(I32.of(4)), q.buffer(0), {vector, i}, q.type(I32), 1), 4); };
+            const uint32_t zero = q.constant(I64, 0);
+            return Kernel::Values{lane(zero, q.constant(I64, 9)), lane(zero, q.cast(1, I64, v[1])), lane(q.constant(I64, 1), q.constant(I64, 6))};
+        });
+        Check ok("past the end of a vector in a buffer");
+        const std::vector<uint32_t> nine = from_bytes<uint32_t>(r[0]), own = from_bytes<uint32_t>(r[1]), second = from_bytes<uint32_t>(r[2]);
+        for (uint32_t i = 0; i < n; ++i) ok(nine[i] == 109 && own[i] == 100 + at[i] && second[i] == 110, std::to_string(nine[i]) + ", " + std::to_string(own[i]) + ", " + std::to_string(second[i]));
+    });
+    // [2 x <2 x float>] has 4 floats. Every one gets 1 more, counted through with one index; the last with a constant one.
+    for (const char *where : {"a variable", "threadgroup memory"}) guarded(where, [&] {
+        const bool shared = where[0] == 't';
+        const Type pair = F32.of(2);
+        Kernel k;
+        k.workgroup = 1;
+        const std::vector<Bytes> r = k.run({pair, pair}, {to_bytes(floats), to_bytes(std::vector<float>(floats.rbegin(), floats.rend()))}, {pair, pair, F32}, n / 2, [&](Kernel &q, const Kernel::Values &v) {
+            const uint32_t space = shared ? 3 : 0, tiles = q.array_of(q.type(pair), 2), zero = q.constant(I32, 0), one = q.constant(I32, 1);
+            const uint32_t x = shared ? q.global("tiles", tiles, 3, nullptr) : q.local_of(tiles);
+            const uint32_t low = q.element(tiles, x, {zero, zero}, q.type(pair), space), high = q.element(tiles, x, {zero, one}, q.type(pair), space);
+            q.store(low, v[0], 8);
+            q.store(high, v[1], 8);
+            const uint32_t each = q.block(), done = q.block();
+            q.branch(each);
+            q.at(each);
+            const uint32_t i = q.phi(I32, {{zero, 0}, {zero, each}});
+            const uint32_t lane = q.element(tiles, x, {zero, zero, i}, q.type(F32), space);
+            q.store(lane, q.bin(0, F32, q.load(F32, lane, 4), q.constant(F32, std::bit_cast<uint32_t>(1.0f))), 4);
+            const uint32_t next = q.bin(0, I32, i, one);
+            q.set_phi(i, 1, next);
+            q.branch(q.op(InstKind::Cmp, 36, I1, {next, q.constant(I32, 4)}), each, done); // ult
+            q.at(done);
+            return Kernel::Values{q.load(pair, low, 8), q.load(pair, high, 8), q.load(F32, q.element(tiles, x, {zero, zero, q.constant(I32, 3)}, q.type(F32), space), 4)};
+        });
+        Check ok(std::string("lanes of an array of vectors in ") + where);
+        const std::vector<float> low = from_bytes<float>(r[0]), high = from_bytes<float>(r[1]), last = from_bytes<float>(r[2]);
+        for (uint32_t i = 0; i < n; ++i) ok(low[i] == floats[i] + 1 && high[i] == floats[n - 1 - i] + 1 && last[i / 2] == floats[n - 1 - (i | 1)] + 1, "lane " + std::to_string(i) + ": " + show(low[i]) + ", " + show(high[i]) + ", " + show(last[i / 2]));
+    });
+    // Words read out of vectors of three halves, which are eight bytes each.
+    for (const char *where : {"a variable", "threadgroup memory"}) guarded(where, [&] {
+        const bool shared = where[0] == 't';
+        const Type three = F16.of(3);
+        std::vector<uint16_t> halves(4 * n);
+        for (uint32_t i = 0; i < halves.size(); ++i) halves[i] = static_cast<uint16_t>(0x3c00 + 37 * i);
+        Kernel k;
+        k.workgroup = 1;
+        const std::vector<Bytes> r = k.run({three, I32}, {to_bytes(halves), to_bytes(at)}, {I32, I16, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const uint32_t space = shared ? 3 : 0, held = q.array_of(q.type(three), 2), zero = q.constant(I32, 0), one = q.constant(I32, 1);
+            const uint32_t x = shared ? q.global("halves", held, 3, nullptr) : q.local_of(held);
+            const uint32_t second = q.element(held, x, {zero, one}, q.type(three), space);
+            q.store(q.element(held, x, {zero, zero}, q.type(three), space), v[0], 8);
+            q.store(second, v[0], 8);
+            const uint32_t either = q.element(held, x, {zero, q.bin(10, I32, v[1], one)}, q.type(three), space);
+            return Kernel::Values{q.load(I32, second, 8), q.load(I16, q.gep(I16, second, q.constant(I32, 4), space), 4), q.load(I32, either, 8)};
+        });
+        Check ok(std::string("words of three halves in ") + where);
+        const std::vector<uint32_t> first = from_bytes<uint32_t>(r[0]), either = from_bytes<uint32_t>(r[2]);
+        const std::vector<uint16_t> third = from_bytes<uint16_t>(r[1]);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t want = halves[4 * i] | uint32_t(halves[4 * i + 1]) << 16;
+            ok(first[i] == want && either[i] == want && third[i] == halves[4 * i + 2], hex(first[i]) + ", " + hex(third[i]) + ", " + hex(either[i]) + ", expected " + hex(want));
+        }
+    });
+}
+
+// Constant tables that hold the addresses of others:
+//   struct Shape { uint count; constant uint *points; constant Shape *next; };
+//   constant uint line[] = {5, 6}, square[] = {11, 12, 13, 14};
+//   constant Shape shapes[] = {{2, line, shapes + 1}, {3, square + 1, nullptr}, {0, nullptr, nullptr}};
+void test_addresses_in_tables() {
+    constexpr uint32_t n = 12;
+    std::vector<uint32_t> which(n), point(n);
+    for (uint32_t i = 0; i < n; ++i) which[i] = i % 3, point[i] = i / 3 % 2;
+    struct Tables { uint32_t shape, shapes, all; };
+    const auto tables = [](Kernel &q) {
+        const uint32_t to_word = q.pointer_to(q.type(I32), 2), to_any = q.pointer_to(q.type(I8), 2);
+        Tables t{};
+        t.shape = q.structure_type({q.type(I32), to_word, to_any});
+        t.shapes = q.array_of(t.shape, 3);
+        const auto words = [&](const std::vector<uint32_t> &v) {
+            return [&q, v](ModBuilder &m) {
+                Kernel::Values e;
+                for (uint32_t x : v) e.push_back(q.constant(I32, x));
+                return m.add_const_agg(q.array_of(q.type(I32), static_cast<uint32_t>(v.size())), e);
+            };
+        };
+        const uint32_t line = q.global("line", q.array_of(q.type(I32), 2), 2, words({5, 6})), square = q.global("square", q.array_of(q.type(I32), 4), 2, words({11, 12, 13, 14}));
+        AirConstant *to_itself = nullptr; // The table has no number yet while its first value is made
+        t.all = q.global("shapes", t.shapes, 2, [&](ModBuilder &m) {
+            const uint32_t zero = q.constant(I32, 0), one = q.constant(I32, 1);
+            const uint32_t next = m.add_const_gep(to_any, t.shapes, {line, zero, one});
+            const size_t at = m.mod.constants.size() - 1;
+            const uint32_t first = m.add_const_agg(t.shape, {q.constant(I32, 2), m.add_const_gep(to_word, q.array_of(q.type(I32), 2), {line, zero, zero}), next});
+            const uint32_t second = m.add_const_agg(t.shape, {q.constant(I32, 3), m.add_const_gep(to_word, q.array_of(q.type(I32), 4), {square, zero, one}), q.null(to_any)});
+            const uint32_t all = m.add_const_agg(t.shapes, {first, second, q.null(t.shape)});
+            to_itself = &m.mod.constants[at];
+            return all;
+        });
+        if (to_itself) to_itself->elems[0] = t.all;
+        return t;
+    };
+    guarded("addresses in constant tables", [&] {
+        Kernel k;
+        const std::vector<Bytes> r = k.run({I32, I32}, {to_bytes(which), to_bytes(point)}, {I32, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const Tables t = tables(q);
+            const uint32_t zero = q.constant(I32, 0), one = q.constant(I32, 1), to_word = q.pointer_to(q.type(I32), 2);
+            // shapes[1].points[1], all known, and shapes[which].count ? shapes[which].points[point] : 0
+            const uint32_t fixed = q.load_pointer(to_word, q.element(t.shapes, t.all, {zero, one, one}, to_word, 2));
+            const uint32_t known = q.load(I32, q.element(q.type(I32), fixed, {one}, q.type(I32), 2), 4);
+            const uint32_t own = q.element(t.shapes, t.all, {zero, v[0]}, t.shape, 2);
+            const uint32_t count = q.load(I32, q.element(t.shape, own, {zero, zero}, q.type(I32), 2), 4);
+            const uint32_t read = q.block(), done = q.block();
+            q.branch(q.op(InstKind::Cmp, 33, I1, {count, zero}), read, done); // ne
+            q.at(read);
+            const uint32_t points = q.load_pointer(to_word, q.element(t.shape, own, {zero, one}, to_word, 2));
+            const uint32_t p = q.load(I32, q.element(q.type(I32), points, {v[1]}, q.type(I32), 2), 4);
+            q.branch(done);
+            q.at(done);
+            return Kernel::Values{known, q.phi(I32, {{zero, 0}, {p, read}})};
+        });
+        // for (s = shapes[which].next; s; s = s->next) sum += s->count; and the words of the shape as a whole
+        Kernel k2;
+        const std::vector<Bytes> r2 = k2.run({I32, I32}, {to_bytes(which), to_bytes(point)}, {I32, I32, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const Tables t = tables(q);
+            const uint32_t zero = q.constant(I32, 0), one = q.constant(I32, 1), to_word = q.pointer_to(q.type(I32), 2), to_any = q.pointer_to(q.type(I8), 2);
+            const auto next_of = [&](uint32_t s) { return q.load_pointer(to_any, q.element(t.shape, s, {zero, q.constant(I32, 2)}, to_any, 2)); };
+            const uint32_t start = q.element(t.shapes, t.all, {zero, v[0]}, t.shape, 2);
+            const uint32_t whole = q.load_pointer(t.shape, start), count = q.extract_at(whole, {0}, I32);
+            const uint32_t has_points = q.op(InstKind::Cmp, 33, I1, {q.extract_as(whole, {1}, to_word), q.null(to_word)});
+            const uint32_t first = next_of(start), head = q.block(), each = q.block(), done = q.block();
+            q.branch(head);
+            q.at(head);
+            const uint32_t s = q.phi(to_any, {{first, 0}, {first, each}}), sum = q.phi(I32, {{zero, 0}, {zero, each}});
+            q.branch(q.op(InstKind::Cmp, 32, I1, {s, q.null(to_any)}), done, each);
+            q.at(each);
+            const uint32_t more = q.bin(0, I32, sum, q.load(I32, s, 8));
+            q.set_phi(s, 1, next_of(s));
+            q.set_phi(sum, 1, more);
+            q.branch(head);
+            q.at(done);
+            return Kernel::Values{sum, count, q.op(InstKind::Select, 0, I32, {has_points, one, zero})};
+        });
+        Check ok_list("a list through constant tables");
+        const std::vector<uint32_t> sum = from_bytes<uint32_t>(r2[0]), count = from_bytes<uint32_t>(r2[1]), has = from_bytes<uint32_t>(r2[2]);
+        for (uint32_t i = 0; i < n; ++i) ok_list(sum[i] == (which[i] ? 0u : 3u) && count[i] == (which[i] == 2 ? 0 : which[i] + 2) && has[i] == (which[i] < 2), std::to_string(sum[i]) + ", " + std::to_string(count[i]) + ", " + std::to_string(has[i]));
+        Check ok("addresses in constant tables");
+        const std::vector<uint32_t> known = from_bytes<uint32_t>(r[0]), got = from_bytes<uint32_t>(r[1]);
+        const uint32_t want[3][2] = {{5, 6}, {12, 13}, {0, 0}};
+        for (uint32_t i = 0; i < n; ++i) ok(known[i] == 13 && got[i] == want[which[i]][point[i]], "shape " + std::to_string(which[i]) + ", point " + std::to_string(point[i]) + " gave " + std::to_string(known[i]) + ", " + std::to_string(got[i]));
+    });
+}
+
+// The interpolation of an Adreno makes a NaN of an infinity; Metal's gives the largest number of its sign.
+void test_infinite_outputs() {
+    const std::vector<float> x = {1.5f, INFINITY, -INFINITY, 0.0f, -0.0f, 0x1.fffffep127f, -0x1.fffffep127f, 0x1p-126f, -7.25f, NAN};
+    const uint32_t n = static_cast<uint32_t>(x.size());
+    for (bool fast : {false, true}) guarded("infinite outputs", [&] {
+        Kernel k;
+        k.vertex = true;
+        k.fast_math = fast;
+        const std::vector<Bytes> r = k.run({}, {}, {F32.of(4), F32.of(2), F16, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            uint32_t value = q.constant(F32, 0), half = q.constant(F16, 0);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t is = q.op(InstKind::Cmp, 32, I1, {v[0], q.constant(I32, i)});
+                value = q.op(InstKind::Select, 0, F32, {is, q.constant(F32, bits_of(x[i])), value});
+                half = q.op(InstKind::Select, 0, F16, {is, q.constant(F16, to_half(x[i])), half});
+            }
+            return Kernel::Values{q.splat(value, F32.of(4)), q.splat(value, F32.of(2)), half, q.cast(11, I32, value)};
+        });
+        Check ok(std::string("infinite outputs") + (fast ? " of fast math" : ""));
+        const std::vector<float> position = from_bytes<float>(r[0]), user = from_bytes<float>(r[1]), half = from_bytes<float>(r[2]);
+        const std::vector<uint32_t> number = from_bytes<uint32_t>(r[3]);
+        const float most = std::numeric_limits<float>::max();
+        for (uint32_t i = 0; i < n; ++i) {
+            const float want = std::isnan(x[i]) ? most : std::clamp(x[i], -most, most), want_half = std::isnan(x[i]) ? most : std::clamp(from_half(to_half(x[i])), -most, most);
+            ok(same(position[4 * i], x[i]) || (fast && position[4 * i] == x[i]), "position " + show(position[4 * i]) + ", expected " + show(x[i]));
+            ok(user[4 * i] == want && user[4 * i + 1] == want, show(user[4 * i]) + ", expected " + show(want));
+            ok(half[4 * i] == want_half, "half " + show(half[4 * i]) + ", expected " + show(want_half));
+            ok(number[4 * i] == bits_of(x[i]), "integer " + hex(number[4 * i]) + ", expected " + hex(bits_of(x[i])));
+        }
+    });
+}
+
+// A target of BGR10_XR or BGRA10_XR that is stored as half-float: the colour is kept to what a 10-bit code can hold, code 0 to 1023 as
+// (code - 384) / 510 and alpha from 0 to 1. The other targets of the same function get the colour as it is.
+void test_wide_colours() {
+    const std::vector<float> x = {0.5f, -1.0f, 1.5f, 3.0f, -0.7f, 1.2f, 100.0f, -20.0f, 0.0f, 1.0f, INFINITY, -INFINITY, NAN};
+    for (bool fast : {false, true}) guarded("wide colours", [&] {
+        Check ok(std::string("wide colours") + (fast ? " of fast math" : ""));
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (fast && !std::isfinite(x[i])) continue; // Promised not to be there
+            const float rgba[4] = {x[i], x[(i + 1) % 10], x[(i + 3) % 10], x[i]};
+            Kernel k;
+            k.fragment = true;
+            k.fast_math = fast;
+            k.xr10_colors = 0b0101;
+            const std::vector<Bytes> r = k.run({}, {}, {F32.of(4), F32.of(4), F16.of(4), F32.of(3)}, 1, [&](Kernel &q, const Kernel::Values &) {
+                uint32_t full = q.constant(F32.of(4), 0), half = q.constant(F16.of(4), 0), three = q.constant(F32.of(3), 0);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    full = q.op(InstKind::InsertElement, 0, F32.of(4), {full, q.constant(F32, bits_of(rgba[c])), q.constant(I32, c)});
+                    half = q.op(InstKind::InsertElement, 0, F16.of(4), {half, q.constant(F16, to_half(rgba[c])), q.constant(I32, c)});
+                    if (c < 3) three = q.op(InstKind::InsertElement, 0, F32.of(3), {three, q.constant(F32, bits_of(rgba[c])), q.constant(I32, c)});
+                }
+                return Kernel::Values{full, full, half, three};
+            });
+            const std::vector<float> limited = from_bytes<float>(r[0]), as_it_is = from_bytes<float>(r[1]), other = from_bytes<float>(r[3]);
+            const std::vector<uint32_t> halves = from_bytes<uint32_t>(r[2]);
+            for (uint32_t c = 0; c < 4; ++c) {
+                const float low = c == 3 ? 0.0f : -384.0f / 510.0f, high = c == 3 ? 1.0f : 639.0f / 510.0f;
+                const float want = std::isnan(rgba[c]) ? low : std::clamp(rgba[c], low, high), half = from_half(static_cast<uint16_t>(halves[c]));
+                ok(limited[c] == want, "lane " + std::to_string(c) + ": " + show(limited[c]) + ", expected " + show(want));
+                ok(half == from_half(to_half(want)), "half, lane " + std::to_string(c) + ": " + show(half) + ", expected " + show(want));
+                ok(same(as_it_is[c], rgba[c]), "another format, lane " + std::to_string(c) + ": " + show(as_it_is[c]) + ", expected " + show(rgba[c]));
+                ok(c == 3 || same(other[c], rgba[c]), "three lanes of another format");
+            }
+        }
+        // Programs of such a pipeline and of another one must not share an entry of the store.
+        const uint8_t program[4] = {'B', 'C', 0xC0, 0xDE};
+        NmAirCompileRequest a{};
+        a.bitcode_bytes = program;
+        a.bitcode_size = sizeof(program);
+        a.function_name = "f";
+        NmAirCompileRequest b = a, c = a;
+        b.flags = 1u << NM_AIR_FLAG_XR10_COLOR_SHIFT;
+        c.flags = 0x80u << NM_AIR_FLAG_XR10_COLOR_SHIFT;
+        NmAirCacheKey ka{}, kb{}, kc{};
+        const bool keys = nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_829, &a, &ka) == NM_AIR_OK &&
+                          nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_829, &b, &kb) == NM_AIR_OK && nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_829, &c, &kc) == NM_AIR_OK;
+        ok(keys && std::string(ka.hex) != kb.hex && std::string(kb.hex) != kc.hex && std::string(ka.hex) != kc.hex, "the key of the store has the targets");
     });
 }
 
@@ -2027,9 +2339,11 @@ void test_simd_groups() {
 
 void test_simd_matrices() {
     for (const Shape &s : kShapes) {
-        test_matrix<float>(s, F32);
-        test_matrix<uint16_t>(s, F16);
-        test_matrix<uint16_t>(s, BF16);
+        for (const bool with_c : {true, false}) {
+            test_matrix<float>(s, F32, with_c);
+            test_matrix<uint16_t>(s, F16, with_c);
+            test_matrix<uint16_t>(s, BF16, with_c);
+        }
     }
 }
 
@@ -2039,7 +2353,7 @@ int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char *, void (*)()> tests[] = {{"integers", test_integers}, {"Metal's integer functions", test_metal_integers},
                                                               {"exact floating point", test_exact_floats}, {"precise math", test_precise_math}, {"fast math", test_fast_math}, {"fast fma", test_fast_fma}, {"half math", test_half_math}, {"bfloat", test_bfloat},
-                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
+                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"lanes as addresses", test_lanes_as_addresses}, {"addresses in tables", test_addresses_in_tables}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}, {"wide colours", test_wide_colours}};
     for (const auto &[name, test] : tests) {
         if (std::string(name).find(only) == std::string::npos) continue;
         const int before = failures, first = checks;

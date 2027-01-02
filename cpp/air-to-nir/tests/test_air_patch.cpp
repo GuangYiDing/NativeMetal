@@ -45,7 +45,7 @@ struct ir3_compiler *compiler_829() {
     opts.bindless_fb_read_slot = -1;
     opts.storage_16bit = info.props.storage_16bit;
     opts.uche_trap_base = 0x0001fffffffff000ull;
-    made.reset(ir3_compiler_create(nullptr, &id, &info, &opts));
+    made.reset(new_ir3_compiler(&id, &info, &opts));
     return made.get();
 }
 

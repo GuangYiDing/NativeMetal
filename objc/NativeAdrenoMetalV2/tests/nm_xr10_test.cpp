@@ -33,6 +33,13 @@ int main() {
     check(nm_xr10_encode(-1.0f, true) == 384u && nm_xr10_encode(2.0f, true) == 894u, "alpha codes are 384..894");
     check(nm_xr10_encode(NAN, false) == 0u && nm_xr10_encode(NAN, true) == 384u, "not a number");
 
+    for (const bool alpha : {false, true})
+        for (const double v : {-20.0, -1.0, -0.7, 0.0, 0.5, 1.0, 1.2, 1.5, 100.0, (double)NAN, (double)INFINITY, -(double)INFINITY}) {
+            const uint32_t c = nm_xr10_encode((float)v, alpha);
+            check(nm_xr10_encode((float)nm_xr10_limit(v, alpha), alpha) == c, "a limited colour has the same code");
+            check(std::fabs(nm_xr10_limit(v, alpha) - nm_xr10_decode(c, alpha)) < 0.51 / 510.0, "and is what that code stands for");
+        }
+
     // Every code survives the way through half-float, and the order of the values is kept.
     for (uint32_t c = 0; c < 1024u; ++c) {
         const _Float16 v = (_Float16)nm_xr10_decode(c, false);
@@ -98,6 +105,27 @@ int main() {
               "close-packed");
     }
     check(!nm_xr10_region(80u, true, 1, 1, 1, out(&back), 0, 0, out(p)), "another format");
+
+    // The numbers for the kernels that convert on the GPU (their arithmetic: cpp/air-to-nir/tests/test_xr10_copy.cpp).
+    NmXr10CopyParams q{};
+    uint64_t bytes = 0;
+    check(nm_xr10_copy_params(kNmMtlBGR10Xr, 37, 19, 1, 0, 0, 0, 37 * 19 * 4, &q, &bytes) && q.words == 1 && q.row == 37 &&
+              q.image == 37 * 19 && q.half_row == 40 && q.half_image == 40 * 19 && bytes == 40 * 19 * 8,
+          "close-packed BGR10_XR");
+    check(nm_xr10_copy_params(kNmMtlBGRA10Xr, 8, 4, 3, 256, 80, 400, 256 + 2 * 400 + 3 * 80 + 64, &q, &bytes) && q.words == 2 &&
+              q.row == 20 && q.image == 100 && q.half_row == 8 && q.half_image == 32 && bytes == 3 * 32 * 8,
+          "BGRA10_XR with gaps, the last row ends with the buffer");
+    check(!nm_xr10_copy_params(kNmMtlBGRA10Xr, 8, 4, 3, 256, 80, 400, 256 + 2 * 400 + 3 * 80 + 63, &q, &bytes), "one byte too few");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, 4, 1, 1, 17, 0, 0, 16, &q, &bytes), "an offset behind the end");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, 4, 2, 1, 2, 16, 0, 64, &q, &bytes), "an offset inside a word");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, 4, 2, 1, 0, 18, 0, 64, &q, &bytes), "a row that ends inside a word");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, 4, 2, 1, 0, 12, 0, 64, &q, &bytes), "a row shorter than its pixels");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, 4, 2, 2, 0, 16, 28, 64, &q, &bytes), "an image shorter than its rows");
+    check(nm_xr10_copy_params(kNmMtlBGR10Xr, 4, 2, 1, 0, 16, 28, 32, &q, &bytes) && q.image == 8, "of one image its size does not matter");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, 0, 2, 1, 0, 16, 0, 64, &q, &bytes), "nothing to copy");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, UINT64_MAX / 2, 2, 1, 0, 0, 0, 64, &q, &bytes), "a width that overflows");
+    check(!nm_xr10_copy_params(kNmMtlBGR10Xr, 4, 2, 2, 0, 16, UINT64_MAX - 3, UINT64_MAX, &q, &bytes), "an image that overflows");
+    check(!nm_xr10_copy_params(80u, 4, 2, 1, 0, 16, 0, 64, &q, &bytes), "another format for the kernels");
 
     // Which formats are meant, and what a view may be.
     for (uint64_t f = 0; f < 700; ++f)

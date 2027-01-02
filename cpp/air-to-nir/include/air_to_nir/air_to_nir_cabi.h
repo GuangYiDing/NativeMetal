@@ -83,6 +83,10 @@ enum NmAirCompileFlags {
     /* Kernels that send rays through a primitive acceleration structure (native_metal/accel_layout.h); refused without. The
      * argument is a binding NM_AIR_BIND_BUFFER_DEVICE: the buffer that holds the structure, at its first byte. */
     NM_AIR_FLAG_RAY_TRACING      = 1u << 18,
+    /* FS: bit n of bits 19 to 26 says that color attachment n is a BGR10_XR or BGRA10_XR one stored as half-float. The colour is
+     * limited to what the 10-bit codes of these formats can hold: -384/510 to 639/510, alpha 0 to 1. */
+    NM_AIR_FLAG_XR10_COLOR_SHIFT = 19,
+    NM_AIR_FLAG_XR10_COLOR_MASK  = 0xFFu << NM_AIR_FLAG_XR10_COLOR_SHIFT,
 };
 #define NM_AIR_BARYCENTRIC_ORDERS 6u
 

@@ -11954,6 +11954,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *w128_retry_nir =
         eligible_occ_clone ? nir_shader_clone(nullptr, nir) : nullptr;
+    static const bool s_sched_retry = []() {
+        const char *e = std::getenv("NM_AIR_SPILL_SCHED_RETRY");
+        return !e || !e[0] || e[0] != '0';
+    }();
+    nir_shader *sched_retry_nir = s_sched_retry ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *safe_delay_nir =
         (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
             ? nir_shader_clone(nullptr, nir)
@@ -11970,6 +11975,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
+        if (sched_retry_nir) ralloc_free(sched_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
@@ -11992,6 +11998,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (pre_global_ir3_nir) ralloc_free(pre_global_ir3_nir);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (w128_retry_nir) ralloc_free(w128_retry_nir);
+        if (sched_retry_nir) ralloc_free(sched_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno IR3 binary";
@@ -12007,7 +12014,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     const uint32_t retry_max_insns = s_retry_max_insns >= 0 ? static_cast<uint32_t>(s_retry_max_insns) : tuned ? 0u : 12000u;
     if (retry_max_insns != 0u && v->info.sizedwords / 2u > retry_max_insns) {
         for (nir_shader **retry : {&pre_lsr_unroll_nir, &pre_licm_nir, &pre_f2f32_phi_nir, &pre_hoist_nir,
-                                   &pre_global_ir3_nir, &spill_retry_nir, &w128_retry_nir}) {
+                                   &pre_global_ir3_nir, &spill_retry_nir, &w128_retry_nir, &sched_retry_nir}) {
             if (*retry) ralloc_free(*retry);
             *retry = nullptr;
         }
@@ -13036,6 +13043,31 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ralloc_free(pre_licm_nir);
         pre_licm_nir = nullptr;
     }
+
+    // Still in private memory. In a blur of many samples that is because the scheduler works out the coordinates of all of them before the
+    // first one. Once more with one that waits for samples when three quarters of the registers are taken (patches/0019). It makes other
+    // programs worse, so the result has to be better in every way.
+    if (sched_retry_nir && v->pvtmem_size > 0u) {
+        nir_shader *again_safe = safe_delay_nir ? nir_shader_clone(nullptr, sched_retry_nir) : nullptr;
+        struct ir3_shader_options save_opts = final_sh_opts;
+        save_opts.sched_save_registers = true;
+        struct ir3_shader *s2 = ir3_shader_from_nir(compiler, sched_retry_nir, &save_opts);
+        sched_retry_nir = nullptr;
+        struct ir3_shader_variant *v2 = s2 ? ir3_shader_get_variant(s2, &key, want_binning, opts.capture_disasm, nullptr, nullptr) : nullptr;
+        if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 && v2->info.sizedwords <= v->info.sizedwords &&
+            v2->info.stp_count + v2->info.ldp_count < v->info.stp_count + v->info.ldp_count && v2->pvtmem_size <= v->pvtmem_size &&
+            v2->info.double_threadsize == v->info.double_threadsize && nm_waves(v2) >= nm_waves(v)) {
+            ir3_shader_destroy(shader);
+            shader = s2;
+            v = v2;
+            final_sh_opts = save_opts;
+            std::swap(safe_delay_nir, again_safe);
+        } else if (s2) {
+            ir3_shader_destroy(s2);
+        }
+        if (again_safe) ralloc_free(again_safe);
+    }
+    if (sched_retry_nir) ralloc_free(sched_retry_nir);
 
     if (safe_delay_nir) {
         if ((v->info.max_half_reg >= 0 || nir_uses_fp16) &&

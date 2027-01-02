@@ -39,7 +39,7 @@ inline struct ir3_compiler *test_compiler(uint32_t chip) {
     opts.storage_16bit = info.props.storage_16bit;
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
-    c.reset(ir3_compiler_create(nullptr, &id, &info, &opts));
+    c.reset(new_ir3_compiler(&id, &info, &opts));
     return c.get();
 }
 
@@ -87,6 +87,7 @@ public:
     bool fast_math = false;           // The module is compiled with fast math
     bool hardware = false;            // NirExec::hardware
     uint32_t workgroup = 64;
+    uint32_t first_workgroup = 0;     // Of a row of threads; out has nothing from those before it
     std::array<uint32_t, 3> grid{};         // Threads to dispatch, instead of a row of count threads; thread i is the one at i in x, y, z order
     std::array<uint32_t, 3> grid_group{};   // and their threadgroups' size
     uint32_t wave = 64;               // Lanes of the hardware's wave: 64 or, not on every chip, 128
@@ -105,6 +106,7 @@ public:
     std::vector<IntersectionFunctionTarget> functions; // LoweringOptions::intersection_functions
     std::map<uint32_t, Bytes> memory_after; // What the last run has made of memory
     bool ray_tracing = false;         // LoweringOptions::ray_tracing
+    uint32_t xr10_colors = 0;         // LoweringOptions::xr10_color_mask
     uint64_t rays_tested = 0, leaves_again = 0; // NirExec's, of the last run
     struct TextureArg { Texture texture; uint32_t access = 1; bool shader_write = true; }; // access: 0 sample, 1 read, 2 write, 3 read_write; shader_write: MTLTextureUsageShaderWrite
     std::vector<TextureArg> textures; // [[texture(n)]]; run() writes to them
@@ -200,6 +202,14 @@ public:
         e.indices = fields;
         return emit(e);
     }
+    uint32_t extract_as(uint32_t from, const Values &fields, uint32_t type_id) {
+        AirInst e{};
+        e.kind = InstKind::ExtractValue;
+        e.type_id = type_id;
+        e.operands = {from};
+        e.indices = fields;
+        return emit(e);
+    }
     uint32_t op(InstKind kind, uint32_t opcode, Type ret, const Values &args, uint32_t flags = 0) {
         AirInst i{};
         i.kind = kind;
@@ -267,6 +277,40 @@ public:
         g.aux_type_id = type(I8);
         g.operands = {ptr, byte_offset};
         return emit(g);
+    }
+    // The address that LLVM's getelementptr with these indices gives; `source` is the type that the first one counts.
+    uint32_t element(uint32_t source, uint32_t ptr, const Values &indices, uint32_t pointee, uint32_t address_space) {
+        AirInst g{};
+        g.kind = InstKind::Gep;
+        g.type_id = pointer_to(pointee, address_space);
+        g.aux_type_id = source;
+        g.operands = {ptr};
+        g.operands.insert(g.operands.end(), indices.begin(), indices.end());
+        return emit(g);
+    }
+    uint32_t array_of(uint32_t type_id, uint32_t n) {
+        const auto key = std::make_pair(type_id, n);
+        auto it = arrays_.find(key);
+        return it != arrays_.end() ? it->second : arrays_[key] = mb_->t_arr(type_id, n);
+    }
+    uint32_t pointer_to(uint32_t type_id, uint32_t address_space) {
+        const auto key = std::make_pair(type_id, address_space);
+        auto it = pointers_to_.find(key);
+        return it != pointers_to_.end() ? it->second : pointers_to_[key] = mb_->t_ptr(type_id, address_space);
+    }
+    uint32_t local_of(uint32_t type_id) {
+        AirInst a{};
+        a.kind = InstKind::Alloca;
+        a.type_id = pointer_to(type_id, 0);
+        a.aux_type_id = type_id;
+        return emit(a);
+    }
+    // A variable of the module; `make` is called once and gives its first value.
+    uint32_t global(const std::string &name, uint32_t type_id, uint32_t address_space, const std::function<uint32_t(ModBuilder &)> &make) {
+        auto it = globals_.find(name);
+        if (it != globals_.end()) return it->second;
+        const uint32_t first = make ? make(*mb_) + 1 : 0;
+        return globals_[name] = mb_->add_global(name, type_id, address_space, first);
     }
     uint32_t load(Type t, uint32_t ptr, uint32_t align = 0) {
         AirInst l{};
@@ -343,6 +387,7 @@ public:
         exec.hardware = hardware;
         exec.subgroup_size = wave;
         exec.workgroup_size = {workgroup, 1, 1};
+        exec.first_workgroup = {first_workgroup, 0, 0};
         exec.num_workgroups = {(count + workgroup - 1) / workgroup, 1, 1};
         uint32_t threads = exec.num_workgroups[0] * workgroup;
         if (grid[0]) {
@@ -369,12 +414,15 @@ public:
         opts.stage_in = stage_in_from;
         opts.global_addr_buffer_mask = global_buffers;
         opts.ray_tracing = ray_tracing;
+        opts.xr10_color_mask = xr10_colors;
         opts.fs_desc_set_1 = fragment; // As the driver
         opts.intersection_functions = functions;
         exec.set_of_buffers = fragment;
         opts.capture_disasm = std::getenv("NM_AIR_TEST_ASM") != nullptr;
         opts.inspect_nir = [&](const nir_shader *n) {
             nir.reset(nir_shader_clone(nullptr, n));
+            const nir_opt_uub_options narrow{.opt_imul = true}; // The step of ir3 that depends on how large numbers can be
+            nir_opt_uub(nir.get(), &narrow);
             nir_index_ssa_defs(nir_shader_get_entrypoint(nir.get()));
         };
         compiled = compile_air_entry_to_ir3(test_compiler(chip), chip, mb_->mod, entry_, opts);
@@ -476,6 +524,8 @@ private:
     std::map<std::string, uint32_t> callees_;
     std::map<std::pair<Type, Type>, uint32_t> pairs_;
     std::map<Values, uint32_t> structs_;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> arrays_, pointers_to_;
+    std::map<std::string, uint32_t> globals_;
     std::map<uint32_t, uint32_t> nulls_;
     Values params_;
     AirEntryPointMeta entry_;
@@ -504,6 +554,9 @@ private:
         callees_.clear();
         pairs_.clear();
         structs_.clear();
+        arrays_.clear();
+        pointers_to_.clear();
+        globals_.clear();
         nulls_.clear();
         void_ = mb_->t_void();
     }

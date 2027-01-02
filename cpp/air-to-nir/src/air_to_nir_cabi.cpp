@@ -228,20 +228,20 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (is_a840 && nm_air_a840_imm_preamble_enabled()) {
         opts.imm_consts_via_preamble = true;
     }
-    ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+    ctx->ir3 = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    ctx->ir3_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+    ctx->ir3_safe = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3_safe) {
         ir3_compiler_destroy(ctx->ir3);
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
     if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble) {
-        ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        ctx->ir3_gfx = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        ctx->ir3_gfx_safe = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_gfx, &opts);
         if (!ctx->ir3_gfx || !ctx->ir3_gfx_safe) {
             if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
             if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
@@ -254,8 +254,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // Off with NATIVE_METAL_DISABLE_AIR_WAVE=1; without this pair such a kernel uses the normal compiler.
     const char *wave_off = std::getenv("NATIVE_METAL_DISABLE_AIR_WAVE");
     if (!(wave_off && wave_off[0] == '1') && ctx->dev_info.props.has_scalar_alu) {
-        ctx->ir3_nosalu = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
-        ctx->ir3_nosalu_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
+        ctx->ir3_nosalu = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_nosalu, &opts);
+        ctx->ir3_nosalu_safe = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_nosalu, &opts);
         if (!ctx->ir3_nosalu || !ctx->ir3_nosalu_safe) {
             if (ctx->ir3_nosalu_safe) ir3_compiler_destroy(ctx->ir3_nosalu_safe);
             if (ctx->ir3_nosalu) ir3_compiler_destroy(ctx->ir3_nosalu);
@@ -574,6 +574,8 @@ const char *nm_air_compiler_revision(void) {
         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
+        if (env_off("NM_AIR_FINITE_VARYINGS")) tag += "-infvary";
+        if (env_off("NM_AIR_SPILL_SCHED_RETRY")) tag += "-nospillsched";
         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
         if (env_on("NM_AIR_RO_GLOBAL_PER_SLOT")) tag += "-rogl";
         if (env_on("NM_AIR_RO_SSBO_ISAM")) tag += "-roisam";
@@ -914,6 +916,28 @@ void parse_tex_info_from_name(const std::string &tn,
     out_is_ms = (dim == 6u) ? 1u : 0u;
 }
 
+// Metal's own texture types, with or without template arguments, and arrays of them. A program's struct may have such a word in its
+// name as well: `texture2d_wrapper` in the argument buffers of VFX is a struct with a texture inside.
+bool is_metal_texture_name(const std::string &s) {
+    static const char *const kNames[] = {
+        "texture1d", "texture1d_array", "texture2d", "texture2d_array", "texture2d_ms", "texture2d_ms_array", "texture3d", "texturecube",
+        "texturecube_array", "texture_buffer", "depth2d", "depth2d_array", "depth2d_ms", "depth2d_ms_array", "depthcube", "depthcube_array",
+    };
+    const size_t open = s.find('<');
+    std::string base = s.substr(0, open);
+    while (!base.empty() && base.back() == ' ') base.pop_back();
+    if (open != std::string::npos && (base == "array" || base == "array_ref" || base == "array_ref_t")) {
+        size_t in = open + 1u;
+        while (in < s.size() && s[in] == ' ') ++in;
+        for (const char *q : {"const ", "metal::"})
+            if (s.compare(in, std::strlen(q), q) == 0) in += std::strlen(q);
+        return is_metal_texture_name(s.substr(in));
+    }
+    for (const char *n : kNames)
+        if (base == n) return true;
+    return false;
+}
+
 uint32_t parse_mtl_data_type_name(const std::string &raw) {
     std::string s = raw;
     auto trim = [](std::string &str) {
@@ -942,7 +966,7 @@ uint32_t parse_mtl_data_type_name(const std::string &raw) {
     }
     trim(s);
     if (s.empty()) return kMtlDataNone;
-    if (s.find("texture") != std::string::npos || s.find("depth") != std::string::npos) return kMtlDataTexture;
+    if (is_metal_texture_name(s)) return kMtlDataTexture;
     if (s == "sampler") return kMtlDataSampler;
     if (s.find("visible_function_table") != std::string::npos) return kMtlDataVft;
 
@@ -2130,6 +2154,7 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
     lopts.barycentric_order = (req->flags & NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK) >> NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT;
     lopts.indirect_commands = (req->flags & NM_AIR_FLAG_INDIRECT_COMMANDS) != 0;
     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
+    lopts.xr10_color_mask = (req->flags & NM_AIR_FLAG_XR10_COLOR_MASK) >> NM_AIR_FLAG_XR10_COLOR_SHIFT;
     lopts.stage_in = req->stage_in;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u

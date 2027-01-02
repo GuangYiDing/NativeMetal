@@ -68,6 +68,7 @@ struct LoweringOptions {
     uint32_t barycentric_order = 0; // NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK
     bool indirect_commands = false; // NM_AIR_FLAG_INDIRECT_COMMANDS
     bool ray_tracing = false; // NM_AIR_FLAG_RAY_TRACING
+    uint32_t xr10_color_mask = 0; // NM_AIR_FLAG_XR10_COLOR_MASK
     const NmAirStageIn *stage_in = nullptr; // NmAirCompileRequest.stage_in
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};

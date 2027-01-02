@@ -7,8 +7,9 @@
 // blends the wrong numbers. So a picture the driver allocates for a program is kept as half-float: the colour itself, and
 // filtering, blending and resolving are right without any step in a shader. A window (CAMetalLayer) that asks for wide
 // colour gets half-float too, so no picture with codes goes to WindowServer, which would read it on the wrong scale. Only what
-// a program hands over or reads back with the processor is converted here. The two sRGB kinds (553, 555) are not handled:
-// half-float would hold linear values where the window's colour space describes coded ones.
+// a program hands over or reads back with the processor is converted here, and by the kernels of nm_xr10_copy.ll what it copies
+// from or to a buffer or a picture with codes. Pictures of the two sRGB kinds (553, 555) are made elsewhere in the driver; a window
+// that asks for one gets half-float with the linear twin of its colour space.
 //
 // The rule and the two rounding steps of nm_xr10_encode: FlintyLemming/snapdragon-hackintosh-x1, the pixel conversion of its
 // Photos module (MIT), written fresh. Pure functions, shared by the front end and its host test.
@@ -24,9 +25,12 @@
 static constexpr uint64_t kNmMtlRGBA16Float = 115u;
 static constexpr uint64_t kNmMtlBGRA10Xr = 552u;
 static constexpr uint64_t kNmMtlBGR10Xr = 554u;
+static constexpr uint64_t kNmMtlBGRA10XrSrgb = 553u, kNmMtlBGR10XrSrgb = 555u;
 
 static inline bool nm_xr10_is(uint64_t mtl) { return mtl == kNmMtlBGRA10Xr || mtl == kNmMtlBGR10Xr; }
 static inline bool nm_xr10_alpha(uint64_t mtl) { return mtl == kNmMtlBGRA10Xr; }
+static inline bool nm_xr10_srgb(uint64_t mtl) { return mtl == kNmMtlBGRA10XrSrgb || mtl == kNmMtlBGR10XrSrgb; }
+static inline bool nm_xr10_srgb_alpha(uint64_t mtl) { return mtl == kNmMtlBGRA10XrSrgb; }
 static inline size_t nm_xr10_bytes(uint64_t mtl) { return nm_xr10_alpha(mtl) ? 8u : 4u; }
 
 // A view of format `view` on a picture of format `parent` (both MTLPixelFormat).
@@ -58,6 +62,13 @@ static inline uint32_t nm_xr10_encode(float v, bool alpha) {
     const float offset = v + 384.0f / 510.0f;  // two single-precision steps: they decide where a value halfway between two
     const float scaled = offset * 510.0f;      // codes goes
     return (uint32_t)(scaled + 0.5f);
+}
+
+// What a code can hold of a colour that the GPU stores as half-float. A drawn colour is limited in the fragment function
+// (NM_AIR_FLAG_XR10_COLOR_MASK), the colour that clears a target here.
+static inline double nm_xr10_limit(double v, bool alpha) {
+    const double low = alpha ? 0.0 : -384.0 / 510.0, high = alpha ? 1.0 : 639.0 / 510.0;
+    return !(v > low) ? low : v > high ? high : v;  // not a number: the lowest, as in nm_xr10_encode
 }
 
 // One pixel between a program's bytes and half-float R, G, B, A. No alignment is assumed.
@@ -104,6 +115,30 @@ static inline bool nm_xr10_region(uint64_t mtl, bool to_half, size_t w, size_t h
                 else nm_xr10_pixel_from_half(mtl, q, p);
             }
         }
+    return true;
+}
+
+// A copy between a buffer with a program's codes and a picture that is stored as half-float: a kernel of nm_xr10_copy.ll
+// converts between that buffer and one with half-float pixels, which is what the picture is copied from or to.
+struct NmXr10CopyParams {
+    uint32_t words;                  // of a pixel's codes
+    uint32_t row, image;             // from one to the next, in words of 32 bits
+    uint32_t half_row, half_image;   // the same between the half-float pixels, in pixels
+};
+// The numbers for w x h x d pixels from `offset` on in a buffer of `length` bytes. `row` and `image` may be 0, then they are close
+// together; `half_bytes` is what the other buffer needs. False: the region is not inside the buffer, or it is not at whole words.
+static inline bool nm_xr10_copy_params(uint64_t mtl, uint64_t w, uint64_t h, uint64_t d, uint64_t offset, uint64_t row, uint64_t image,
+                                       uint64_t length, NmXr10CopyParams *p, uint64_t *half_bytes) {
+    if (!nm_xr10_is(mtl) || w == 0 || h == 0 || d == 0 || w > 1u << 14 || h > 1u << 14 || d > 1u << 14) return false;
+    const uint64_t n = nm_xr10_bytes(mtl);
+    if (row == 0) row = w * n;
+    if (image == 0 || d == 1u) image = row * h;  // one image: the distance to the next means nothing
+    if (row < w * n || row > UINT32_MAX || image < row * h || image / 4u > UINT32_MAX || ((offset | row | image) & 3u) != 0) return false;
+    const uint64_t last = (d - 1u) * image + (h - 1u) * row + w * n;
+    if (offset > length || last > length - offset || last / 4u > UINT32_MAX) return false;
+    const uint64_t half_row = (w + 7u) & ~7ull;  // 64 bytes, what the copy engine wants
+    *p = {(uint32_t)(n / 4u), (uint32_t)(row / 4u), (uint32_t)(image / 4u), (uint32_t)half_row, (uint32_t)(half_row * h)};
+    *half_bytes = half_row * h * d * 8u;
     return true;
 }
 

@@ -198,6 +198,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "nm_xr10.h"
 #include "nm_ycbcr.h"
 #include "nm_ycbcr_2p_metallib.h"
+#include "nm_xr10_copy_metallib.h"
 
 // M3b: bindless descriptors are packed for the chip GetDeviceInfo reports (one GPU per process; set by
 // NMV2DeviceState init). Gen8 (A830 / A840) gets the A8XX_TEX_MEMOBJ / A8XX_TEX_SAMP layouts, every other
@@ -5648,6 +5649,8 @@ struct NMV2YCbCrCscPipeline {
     NMV2Lock _lastRtQueueLock;      // Leaf lock ONLY for _lastRtRenderQueue (never nested!)
     std::atomic<uintptr_t> _lastRtRenderQueuePtr;
     __weak id _lastRtRenderQueue;   // WindowServer RT queue for FIFO drain when callerCb == nil
+    id<MTLComputePipelineState> _xr10Pipeline[2]; // nm_xr10_copy.ll: from half-float and to half-float
+    BOOL _xr10Tried[2];
     // Tier 2 Argument Buffer global bindless heaps:
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
     //   SP_BINDLESS_BASE[3] =  4,096 x 64B sampler descriptors (256 KiB)
@@ -17527,7 +17530,9 @@ static bool nm_v2_ycbcr_in_place_on(void) {
     return on;
 }
 // The two-plane texture gives Y', Cb, Cr; the format has Cr in red, Y' in green and Cb in blue (Turnip: fdl6_format_swiz).
+// On gen7 the descriptor's packer does this (format_default_swizzle in pm4-a740).
 static void nm_v2_ycbcr_code_order(uint8_t swizzle[4]) {
+    if (!nm_chip_is_gen8(nm_v2_desc_chip())) return;
     static const uint8_t kCodes[4] = {NM_A740_SWIZ_BLUE, NM_A740_SWIZ_RED, NM_A740_SWIZ_GREEN, NM_A740_SWIZ_ONE};
     for (int c = 0; c < 4; ++c) swizzle[c] = nm_v2_compose_tex_swizzle(swizzle[c], kCodes);
 }
@@ -20012,7 +20017,12 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         return nil;
     }
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), fmt)) {
+    const uint32_t chipId = nm_v2_device_chip_id(_device);
+    // nm-xr10-apps: the buffer holds the 10-bit codes of a wide-colour texture. Shaders would read and draw them as a plain
+    // 10-10-10-2 format, code / 1023, and cannot do better: they do not know when they are compiled what texture will be bound. So there
+    // is none, as there never was one of BGRA10_XR; only Apple's own GPUs have these formats. A copy into a texture of its own works.
+    const BOOL onlyCodes = nm_xr10_is((uint64_t)desc.pixelFormat) && nm_v2_xr10_half_on(chipId);
+    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(chipId, fmt) || onlyCodes) {
         nm_v2_oslog_err("buf.newLinearTex -> nil (unmapped_fmt mtlFmt=%lu type=%lu %lux%lu off=%lu bpr=%lu bpi=%lu len=%lu)",
                         (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
                         (unsigned long)desc.width, (unsigned long)desc.height,
@@ -26514,7 +26524,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const BOOL isFrag = (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1);
         req.flags = nm_v2_air_compile_flags(chipId, fn->_device, isFrag, rasterSampleCount) | patchFlag |
                     (extraAirFlags & (NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_TIER2_ARGBUF |
-                                      NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK));
+                                      NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK | NM_AIR_FLAG_XR10_COLOR_MASK));
         if (nm_v2_texture_levels_on()) req.flags |= NM_AIR_FLAG_TEXTURE_LEVELS;
         if (fn->_functionType == MTLFunctionTypeKernel && nm_v2_icb_on()) req.flags |= NM_AIR_FLAG_INDIRECT_COMMANDS;
         if (nm_v2_rt_on()) req.flags |= NM_AIR_FLAG_RAY_TRACING;
@@ -28737,6 +28747,12 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     (void)[_argBuffer contents];
 }
 
+// For an object of another driver and an offset behind its buffer: the null handle. What the slot held before would pass for a bound object.
+- (void)_writeNullForInvalid:(const char *)what kind:(uint32_t)kind atIndex:(NSUInteger)index {
+    nm_v2_oslog_err("argument encoder: %s atIndex=%lu (null handle written)", what, (unsigned long)index);
+    [self _writeHandle:0ULL expectedKind:kind atIndex:index];
+}
+
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     static const bool sLogArgBufStats = []() {
         const char *e = getenv("NM_LOG_ARGBUF_STATS");
@@ -28757,9 +28773,15 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufBuffer atIndex:index];
         return;
     }
-    if (![(id)buffer isKindOfClass:[NMV2Buffer class]]) return;
+    if (![(id)buffer isKindOfClass:[NMV2Buffer class]]) {
+        [self _writeNullForInvalid:"buffer of another driver" kind:kNMV2ArgBufBuffer atIndex:index];
+        return;
+    }
     NMV2Buffer *nb = (NMV2Buffer *)buffer;
-    if (offset > nb->_length) return;
+    if (offset > nb->_length) {
+        [self _writeNullForInvalid:"offset behind the buffer" kind:kNMV2ArgBufBuffer atIndex:index];
+        return;
+    }
     [self _writeHandle:(nb->_res.gpu_va + (uint64_t)offset) expectedKind:kNMV2ArgBufBuffer atIndex:index];
 }
 
@@ -28778,7 +28800,10 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufTexture atIndex:index];
         return;
     }
-    if (![(id)texture isKindOfClass:[NMV2Texture class]]) return;
+    if (![(id)texture isKindOfClass:[NMV2Texture class]]) {
+        [self _writeNullForInvalid:"texture of another driver" kind:kNMV2ArgBufTexture atIndex:index];
+        return;
+    }
     NMV2Texture *nt = (NMV2Texture *)texture;
     if (__builtin_expect(nt->_ycbcrSourceTex != nil, 0)) {
         nm_v2_refresh_ycbcr_rgb_texture(nt, nil);
@@ -28818,7 +28843,10 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufSampler atIndex:index];
         return;
     }
-    if (![(id)sampler isKindOfClass:[NMV2SamplerState class]]) return;
+    if (![(id)sampler isKindOfClass:[NMV2SamplerState class]]) {
+        [self _writeNullForInvalid:"sampler of another driver" kind:kNMV2ArgBufSampler atIndex:index];
+        return;
+    }
     const uint64_t rid = [(NMV2SamplerState *)sampler gpuResourceID]._impl;
     [self _writeHandle:rid expectedKind:kNMV2ArgBufSampler atIndex:index];
 }
@@ -36239,6 +36267,15 @@ static inline bool nm_v2_format_has_depth(uint16_t fmt) {
 static inline bool nm_v2_format_has_stencil(uint16_t fmt) {
     return fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || fmt == NM_FMT_DEPTH24_STENCIL8;
 }
+// Depth16Unorm together with a stencil texture: yzddmr6/onepluspad-2pro-macos (3536b8cd5) reports that an Adreno 830 hangs in the
+// first draw with the two. Nobody has tried it on an Adreno 829; NATIVE_METAL_DEPTH16_STENCIL=1 lets them through to find out.
+static BOOL nm_v2_depth16_stencil_refused(void) {
+    static const BOOL refused = []() {
+        const char *e = getenv("NATIVE_METAL_DEPTH16_STENCIL");
+        return !(e && e[0] == '1');
+    }();
+    return refused;
+}
 
 // The blitter resolves only sample 0, and only of depth without stencil (as Mesa: VK_RESOLVE_MODE_SAMPLE_ZERO_BIT). The other
 // resolves of depth and stencil are draws into the resolve texture after the pass. Their shaders are compiled at the first use.
@@ -37894,8 +37931,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         dst.load_action = nm_v2_map_load_action(cLoadAction);
         dst.store_action = cStore;
         if (cLoadAction == MTLLoadActionClear) {
-            const MTLClearColor cc = att.clearColor;
+            MTLClearColor cc = att.clearColor;
             const uint16_t cFmt = tex->_nmPixelFormat;
+            if (__builtin_expect(nm_v2_xr10_stored_half(tex) && !tex->_xr10FP16, 0)) {
+                cc = MTLClearColorMake(nm_xr10_limit(cc.red, false), nm_xr10_limit(cc.green, false), nm_xr10_limit(cc.blue, false),
+                                       nm_xr10_limit(cc.alpha, true));
+            }
             dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
             dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
             dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
@@ -38404,6 +38445,13 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                         _error = nm_make_error(
                             NM_V2_ERR_UNSUPPORTED,
                             @"Depth24Stencil8 requires the combined stencil attachment (X24_Stencil8)");
+                    }
+                    return nil;
+                }
+                if (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH16_UNORM && nm_v2_depth16_stencil_refused()) {
+                    nm_v2_diag_logf("renderCommandEncoder -> nil (Depth16Unorm with a stencil attachment)");
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Depth16Unorm with a stencil attachment is not supported");
                     }
                     return nil;
                 }
@@ -39449,6 +39497,80 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     _cmdBuf->_hasGpuCommands = YES;
     _cmdBuf->_curBatchHasGpuBufferWrite = YES;
 }
+// nm-xr10-apps: copies between a wide-colour picture, which holds half-float, and memory with its 10-bit codes. A kernel converts
+// (nm_xr10_copy.ll) in an encoder of the driver's on the same command buffer; the copy itself goes from or to a buffer between them.
+static id<MTLComputePipelineState> nm_v2_xr10_copy_pipeline(NMV2DeviceState *st, id<MTLDevice> device, BOOL toHalf) {
+    const int which = toHalf ? 1 : 0;
+    NMV2_LOCK(st) {
+        if (st->_xr10Tried[which]) return st->_xr10Pipeline[which];
+    }
+    NSError *error = nil;
+    dispatch_data_t data = dispatch_data_create(kNmV2Xr10CopyMetallib, sizeof(kNmV2Xr10CopyMetallib), nullptr,
+                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> library = data ? [device newLibraryWithData:data error:&error] : nil;
+    id<MTLFunction> function = [library newFunctionWithName:(toHalf ? @"nm_xr10_to_half" : @"nm_xr10_from_half")];
+    id<MTLComputePipelineState> pipeline = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!pipeline) {
+        nm_v2_oslog_err("wide colour: no pipeline for copies %s half-float: %s", toHalf ? "to" : "from",
+                        error.localizedDescription.UTF8String ?: "unknown");
+    }
+    NMV2_LOCK(st) {
+        if (!st->_xr10Tried[which]) {
+            st->_xr10Pipeline[which] = pipeline;
+            st->_xr10Tried[which] = YES;
+        }
+        return st->_xr10Pipeline[which];
+    }
+    return nil;
+}
+// The numbers for the kernel, and the buffer between: room for `size` half-float pixels. nil: the command buffer has an error.
+- (id<MTLBuffer>)_xr10StageFor:(NMV2Texture *)picture
+                          size:(MTLSize)size
+                         codes:(NMV2Buffer *)codes
+                        offset:(NSUInteger)offset
+                   bytesPerRow:(NSUInteger)bytesPerRow
+                 bytesPerImage:(NSUInteger)bytesPerImage
+                        params:(NmXr10CopyParams *)params {
+    uint64_t bytes = 0;
+    const BOOL fits = nm_xr10_copy_params((uint64_t)picture->_desc.pixelFormat, size.width, size.height, size.depth, offset,
+                                          bytesPerRow, bytesPerImage, codes->_length, params, &bytes);
+    id<MTLDevice> device = _cmdBuf->_device;
+    id<MTLBuffer> stage = fits ? [device newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModePrivate] : nil;
+    if (!stage) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = fits ? nm_make_error(NM_V2_ERR_BACKEND, @"copy of a wide-colour texture: no memory for the conversion")
+                                       : nm_make_error(NM_V2_ERR_INVALID_ARG, @"copy of a wide-colour texture: buffer region invalid");
+            }
+        }
+    }
+    return stage;
+}
+- (void)_xr10Convert:(MTLSize)size
+              toHalf:(BOOL)toHalf
+               codes:(NMV2Buffer *)codes
+              offset:(NSUInteger)offset
+               stage:(id<MTLBuffer>)stage
+              params:(const NmXr10CopyParams &)params {
+    id<MTLDevice> device = _cmdBuf->_device;
+    NMV2DeviceState *st = nm_v2_state(device);
+    id<MTLComputePipelineState> pipeline = st ? nm_v2_xr10_copy_pipeline(st, device, toHalf) : nil;
+    id<MTLComputeCommandEncoder> encoder = pipeline ? [_cmdBuf computeCommandEncoder] : nil;
+    if (!encoder) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copy of a wide-colour texture: no pipeline for the conversion");
+            }
+        }
+        return;
+    }
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:codes offset:offset atIndex:0];
+    [encoder setBuffer:stage offset:0 atIndex:1];
+    [encoder setBytes:&params length:sizeof(params) atIndex:2];
+    [encoder dispatchThreads:size threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+}
 // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
 // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
 // copyFromBuffer:toTexture: upload path; linear levels must have the 64B pitch the blit engine needs.
@@ -39664,6 +39786,35 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
+    // nm-xr10-apps: one of the two holds half-float, the other one codes (a surface that was made elsewhere) or something with pixels
+    // as large as codes. The blit engine would convert by its own scale, code / 1023, so the codes go through a buffer.
+    if (__builtin_expect(s->_nmPixelFormat != d->_nmPixelFormat && (nm_v2_xr10_stored_half(s) || nm_v2_xr10_stored_half(d)), 0)) {
+        NMV2Texture *wide = nm_v2_xr10_stored_half(s) ? s : d, *other = (wide == s) ? d : s;
+        const uint16_t otherFmt = other->_nmPixelFormat ? other->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)other->_desc.pixelFormat);
+        const NSUInteger pixel = nm_xr10_bytes((uint64_t)wide->_desc.pixelFormat);
+        const BOOL inside = sourceSize.width <= s->_desc.width && sourceSize.height <= s->_desc.height &&
+                            sourceSize.depth <= (s->_desc.depth ? s->_desc.depth : 1u);
+        id<MTLDevice> device = _cmdBuf->_device;
+        id<MTLBuffer> codes = nil;
+        const NSUInteger row = inside ? (sourceSize.width * pixel + 63u) & ~(NSUInteger)63u : 0u, image = row * sourceSize.height;
+        if (inside && nm_v2_block_width(otherFmt) == 1u && nm_v2_block_size_bytes(otherFmt) == pixel) {
+            codes = [device newBufferWithLength:image * sourceSize.depth options:MTLResourceStorageModePrivate];
+        }
+        if (!codes) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toTexture: between a wide-colour (XR10) texture and one with other pixels");
+            }
+            return;
+        }
+        [self copyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+                     toBuffer:codes destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:image options:MTLBlitOptionNone];
+        if (_cmdBuf->_error != nil) return;
+        [self copyFromBuffer:codes sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:sourceSize
+                   toTexture:d destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin
+                     options:MTLBlitOptionNone];
+        return;
+    }
     // v298: Redirect non-zero level/slice copies on Multi-Mip UBWC 4.0 textures through a
     // 1-level/1-slice explicit UBWC view so both direct A2D and staged A2D paths get exact flag_va/pixel_va.
     if ((s->_layout == NM_LAYOUT_UBWC_4 && s->_hasUbwcMipLayout && (sourceLevel > 0 || sourceSlice > 0)) ||
@@ -39824,15 +39975,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture on mismatched MSAA or depth/stencil texture is unsupported");
-            }
-            return;
-        }
-        // nm-xr10-apps: between half-float and the 10-bit codes of an imported surface the blit engine would convert, but by
-        // its own scale, code / 1023.
-        if (__builtin_expect(s->_nmPixelFormat != d->_nmPixelFormat && (nm_v2_xr10_stored_half(s) || nm_v2_xr10_stored_half(d)), 0)) {
-            NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                                @"copyFromTexture:toTexture: a wide-colour (XR10) texture is stored as half-float");
             }
             return;
         }
@@ -40530,11 +40672,18 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
-    if (__builtin_expect(nm_v2_xr10_stored_half(d) && !_bytesAsStored, 0)) {
-        NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"copyFromBuffer:toTexture: a wide-colour (XR10) texture is stored as half-float");
-        }
+    if (__builtin_expect(nm_v2_xr10_stored_half(d) && !_bytesAsStored && options == MTLBlitOptionNone, 0)) {
+        NmXr10CopyParams params;
+        id<MTLBuffer> stage = [self _xr10StageFor:d size:sourceSize codes:s offset:sourceOffset bytesPerRow:sourceBytesPerRow
+                                    bytesPerImage:sourceBytesPerImage params:&params];
+        if (!stage) return;
+        [self _xr10Convert:sourceSize toHalf:YES codes:s offset:sourceOffset stage:stage params:params];
+        if (_cmdBuf->_error != nil) return;
+        _bytesAsStored = YES;
+        [self copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:params.half_row * 8u sourceBytesPerImage:params.half_image * 8u
+                  sourceSize:sourceSize toTexture:d destinationSlice:destinationSlice destinationLevel:destinationLevel
+           destinationOrigin:destinationOrigin options:MTLBlitOptionNone];
+        _bytesAsStored = NO;
         return;
     }
     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
@@ -41422,11 +41571,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         return;
     }
-    if (__builtin_expect(nm_v2_xr10_stored_half(s) && !_bytesAsStored, 0)) {
-        NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"copyFromTexture:toBuffer: a wide-colour (XR10) texture is stored as half-float");
-        }
+    if (__builtin_expect(nm_v2_xr10_stored_half(s) && !_bytesAsStored && options == MTLBlitOptionNone, 0)) {
+        NmXr10CopyParams params;
+        id<MTLBuffer> stage = [self _xr10StageFor:s size:sourceSize codes:d offset:destinationOffset bytesPerRow:destinationBytesPerRow
+                                    bytesPerImage:destinationBytesPerImage params:&params];
+        if (!stage) return;
+        _bytesAsStored = YES;
+        [self copyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+                     toBuffer:stage destinationOffset:0 destinationBytesPerRow:params.half_row * 8u
+     destinationBytesPerImage:params.half_image * 8u options:MTLBlitOptionNone];
+        _bytesAsStored = NO;
+        if (_cmdBuf->_error != nil) return;
+        [self _xr10Convert:sourceSize toHalf:NO codes:d offset:destinationOffset stage:stage params:params];
         return;
     }
     const uint16_t fmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
@@ -43906,7 +44062,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             memcpy(slotPtr(tdSlot), sn.desc, sizeof(sn.desc));
             csMarkWritten(tdSlot);
             // The levels a shader writes one by one: a slot per level of any texture on gen8, one table on gen7.
-            (void)nm_v2_pack_texture_levels(_pipeline->_levelTextures, t, tex, poolBase);
+            if (const uint32_t first = nm_v2_pack_texture_levels(_pipeline->_levelTextures, t, tex, poolBase))
+                for (uint32_t n = 0; n < kNMV2LevelSlots; ++n) csMarkWritten(first + n);
             if (_pipeline->_mipWriteSlotCount > 0u && _pipeline->_mipWriteTexIndex == t) {
                 const uint32_t mips = tex->_hwDescMips ? tex->_hwDescMips
                                     : (uint32_t)(tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1u);
@@ -49839,6 +49996,8 @@ static uint32_t nm_v2_argbuf_tier(id device) {
 - (BOOL)supportsLinearTexture2DArray { return YES; }
 - (BOOL)supports2DLinearTexArraySPI { return YES; }
 - (BOOL)supportsTextureSwizzle { return YES; }
+// Depth and stencil in two textures. Without this answer Metal's own checks refuse the pipelines for such a pass.
+- (BOOL)supportsSeparateDepthStencil { return YES; }
 
 - (BOOL)supportsSRGBwrites { return nm_v2_srgb_writes_on(); }
 - (BOOL)supportsBGR10A2 { return YES; }
@@ -52824,7 +52983,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             // Preserve macOS 500..505 cached RGBA16F/RGBA8 wrapper (nm_v2_wrap_ycbcr_rgb_texture)
             // which drains WindowServer's _rtSubmitExecutor before CSC and caches by surfId;
             // keep upstream Turnip CSC for MTLPixelFormatInvalid (iOS 27 camera/CoreVideo).
-            if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+            if (bindBiPlanarYCbCr && !codesInPlace && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
                 const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
                 const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
                 const uint64_t logicalBytes = logicalBpr * alignedLogH;
@@ -53464,7 +53623,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
 
 #if NM_V2_HAS_AIR_COMPILER
-    if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+    if (bindBiPlanarYCbCr && !codesInPlace && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
         const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
         const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
         const uint64_t logicalBytes = logicalBpr * alignedLogH;
@@ -57007,6 +57166,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pipeline descriptor is nil");
         return nil;
     }
+    if (descriptor.depthAttachmentPixelFormat == MTLPixelFormatDepth16Unorm &&
+        descriptor.stencilAttachmentPixelFormat != MTLPixelFormatInvalid && nm_v2_depth16_stencil_refused()) {
+        nm_v2_diag_logf("newRenderPipelineState -> nil (Depth16Unorm with a stencil attachment, vs=%s)",
+                        descriptor.vertexFunction.name.UTF8String ?: "");
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Depth16Unorm with a stencil attachment is not supported");
+        return nil;
+    }
     const NMV2ArchiveUse archives(descriptor.binaryArchives, MTLPipelineOptionNone);
     if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]]) {
         nm_v2_diag_logf("newRenderPipelineState -> nil (foreign vs class=%s)",
@@ -57093,6 +57259,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
     }
     uint32_t fsCompileSamples = 1u;
+    // nm-xr10-apps: half-float does not end where the 10-bit codes of a wide-colour target do, so the fragment function limits its
+    // colours. The flag is part of the shader cache key: only the pipelines with such a target get another program.
+    uint32_t fsXr10Flags = 0u;
+    if (nm_v2_xr10_half_on(nm_v2_state_chip_id(st))) {
+        for (uint32_t i = 0; i < 8u; ++i) {
+            if (nm_xr10_is((uint64_t)descriptor.colorAttachments[i].pixelFormat)) fsXr10Flags |= 1u << (NM_AIR_FLAG_XR10_COLOR_SHIFT + i);
+        }
+    }
     // v321: For depth/stencil-only pipelines (fragmentFunction == nil), substitute the position-only
     // BinningVS variant directly as the primary VS when it strictly shrinks instructions with zero
     // spill, eliminating all dead non-position varying math and unused VFD attribute fetches in
@@ -57157,11 +57331,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
-        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone || fsXr10Flags != 0u) && fsHasAirSource) {
             fsCompileSamples = pipelineSamples;
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
+                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded, fsXr10Flags)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -57210,7 +57384,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, safeFs, nil, descriptor.fragmentLinkedFunctions, NO, YES, nullptr,
                                                error, fsCompileSamples, nullptr, fsPreloaded,
-                                               NM_AIR_FLAG_SAFE_CONSTLEN)) {
+                                               NM_AIR_FLAG_SAFE_CONSTLEN | fsXr10Flags)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs safe-constlen compile failed fs=%s err=%s)",
                                 fsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -59957,19 +60131,52 @@ static const void *nm_v2_extended_srgb(void) {
     }();
     return space;
 }
-static void (*gNMV2LayerSetPixelFormat)(id, SEL, NSUInteger) = nullptr;
-static void nm_v2_layer_set_pixel_format(id layer, SEL sel, NSUInteger asked) {
-    if (__builtin_expect(!nm_xr10_is((uint64_t)asked), 1)) {
-        gNMV2LayerSetPixelFormat(layer, sel, asked);
-        return;
-    }
-    gNMV2LayerSetPixelFormat(layer, sel, (NSUInteger)kNmMtlRGBA16Float);
+//
+// A picture of an _sRGB kind holds codes that the chip makes of linear light. Ours is half-float as well and keeps the linear light, and
+// so do the pipelines for these formats. The layer therefore gets the linear twin of the colour space that the codes would have. The
+// program may set its space before the format or after it; the one it gave is kept with the layer and comes back with another format.
+static const char kNMV2LayerCodedSpace = 0;   // while the layer shows an _sRGB kind: the program's colour space, NSNull for none
+static void (*gNMV2LayerSetPixelFormat)(void *, SEL, NSUInteger) = nullptr;
+static void (*gNMV2LayerSetColorspace)(void *, SEL, const void *) = nullptr;
+static void nm_v2_layer_give_space(id layer, const void *space, BOOL own) {
+    ((void (*)(id, SEL, const void *, BOOL))objc_msgSend)(layer, sel_registerName("setColorspace:nonDefault:"), space, own);
+}
+static const void *nm_v2_layer_space(id layer) {
+    return ((const void *(*)(id, SEL))objc_msgSend)(layer, sel_registerName("colorspace"));
+}
+static bool nm_v2_layer_is_linear(void *self) {
+    return objc_getAssociatedObject((__bridge id)self, &kNMV2LayerCodedSpace) != nil;
+}
+__attribute__((noinline)) static void nm_v2_layer_set_linear_space(void *self, SEL, const void *coded) {
+    static const auto create = (const void *(*)(const void *))dlsym(RTLD_DEFAULT, "CGColorSpaceCreateExtendedLinearized");
+    id const layer = (__bridge id)self;
+    // The program gives back what it has read from the layer, which is the twin: nothing changes.
+    if (coded && nm_v2_layer_is_linear(self) && coded == nm_v2_layer_space(layer)) return;
+    const void *const from = coded ? coded : nm_v2_extended_srgb();
+    const void *const linear = create && from ? create(from) : nullptr;
+    objc_setAssociatedObject(layer, &kNMV2LayerCodedSpace, coded ? (__bridge id)coded : (id)[NSNull null], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // One without a twin is linear itself. None at all: a default, which the next change of the format replaces.
+    nm_v2_layer_give_space(layer, linear ? linear : coded, coded != nullptr);
+    if (linear) CFRelease(linear);
+}
+__attribute__((noinline)) static void nm_v2_layer_leave_linear_space(void *self) {
+    id const layer = (__bridge id)self;
+    id const coded = objc_getAssociatedObject(layer, &kNMV2LayerCodedSpace);
+    if (coded != (id)[NSNull null]) nm_v2_layer_give_space(layer, (__bridge const void *)coded, YES);
+    objc_setAssociatedObject(layer, &kNMV2LayerCodedSpace, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+__attribute__((noinline)) static void nm_v2_layer_set_wide(void *self, SEL sel, NSUInteger asked) {
+    id const layer = (__bridge id)self;
+    gNMV2LayerSetPixelFormat(self, sel, (NSUInteger)kNmMtlRGBA16Float);
     const BOOL ownSpace = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("nonDefaultColorspace"));
-    const void *const space = ownSpace ? nullptr : nm_v2_extended_srgb();
-    if (space)
-        ((void (*)(id, SEL, const void *, BOOL))objc_msgSend)(layer, sel_registerName("setColorspace:nonDefault:"), space, NO);
+    if (nm_xr10_srgb((uint64_t)asked)) {
+        if (!ownSpace) nm_v2_layer_set_linear_space(self, sel, nullptr);
+        else if (!nm_v2_layer_is_linear(self)) nm_v2_layer_set_linear_space(self, sel, nm_v2_layer_space(layer));
+    } else if (const void *const space = ownSpace ? nullptr : nm_v2_extended_srgb()) {
+        nm_v2_layer_give_space(layer, space, NO);
+    }
     // A picture without alpha covers what is behind it; half-float has an alpha the program does not know of.
-    if (!nm_xr10_alpha((uint64_t)asked))
+    if (!nm_xr10_alpha((uint64_t)asked) && !nm_xr10_srgb_alpha((uint64_t)asked))
         ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setOpaque:"), YES);
     static std::atomic<bool> sFirst{false};
     if (!sFirst.exchange(true, std::memory_order_relaxed)) {
@@ -59978,6 +60185,17 @@ static void nm_v2_layer_set_pixel_format(id layer, SEL sel, NSUInteger asked) {
                (unsigned long)asked, ownSpace ? 1u : 0u);
     }
 }
+// Every other format goes on to QuartzCore by a jump. It raises an exception for one it does not know, which a program may catch; this file
+// is built without exceptions, so none gets through a frame of ours, and the program would end.
+static void nm_v2_layer_set_pixel_format(void *self, SEL sel, NSUInteger asked) {
+    if (!nm_xr10_srgb((uint64_t)asked) && nm_v2_layer_is_linear(self)) nm_v2_layer_leave_linear_space(self);
+    if (nm_xr10_is((uint64_t)asked) || nm_xr10_srgb((uint64_t)asked)) [[clang::musttail]] return nm_v2_layer_set_wide(self, sel, asked);
+    [[clang::musttail]] return gNMV2LayerSetPixelFormat(self, sel, asked);
+}
+static void nm_v2_layer_set_colorspace(void *self, SEL sel, const void *space) {
+    if (nm_v2_layer_is_linear(self)) [[clang::musttail]] return nm_v2_layer_set_linear_space(self, sel, space);
+    [[clang::musttail]] return gNMV2LayerSetColorspace(self, sel, space);
+}
 static BOOL nm_v2_install_layer_formats(Class layer) {
     if (!layer) return NO;   // a program without windows
     static std::atomic<bool> sDone{false};
@@ -59985,6 +60203,8 @@ static BOOL nm_v2_install_layer_formats(Class layer) {
         {"setPixelFormat:", "v24@0:8Q16"},
         {"nonDefaultColorspace", "B16@0:8"},
         {"setColorspace:nonDefault:", "v28@0:8^{CGColorSpace=}16B24"},
+        {"setColorspace:", "v24@0:8^{CGColorSpace=}16"},
+        {"colorspace", "^{CGColorSpace=}16@0:8"},
     };
     for (const auto &used : kUsed) {
         Method method = class_getInstanceMethod(layer, sel_registerName(used.name));
@@ -59995,8 +60215,11 @@ static BOOL nm_v2_install_layer_formats(Class layer) {
     }
     if (sDone.exchange(true)) return YES;
     Method m = class_getInstanceMethod(layer, sel_registerName(kUsed[0].name));
-    gNMV2LayerSetPixelFormat = (void (*)(id, SEL, NSUInteger))method_getImplementation(m);
+    gNMV2LayerSetPixelFormat = (void (*)(void *, SEL, NSUInteger))method_getImplementation(m);
     method_setImplementation(m, (IMP)nm_v2_layer_set_pixel_format);
+    Method space = class_getInstanceMethod(layer, sel_registerName(kUsed[3].name));
+    gNMV2LayerSetColorspace = (void (*)(void *, SEL, const void *))method_getImplementation(space);
+    method_setImplementation(space, (IMP)nm_v2_layer_set_colorspace);
     return YES;
 }
 

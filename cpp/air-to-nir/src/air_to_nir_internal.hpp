@@ -54,6 +54,14 @@ inline bool gen8_passes_on() {
 #ifdef NM_AIR_HAS_MESA
 inline bool tuned_passes_on(const struct ir3_compiler *compiler) { return compiler->gen < 8 || gen8_passes_on(); }
 
+// Every compiler of this library comes from here. Mesa says that a dispatch has at most 65535 threadgroups in each direction, which is
+// Vulkan's limit, and multiplies their numbers as 16 bits. Metal and the GPU have no such limit; 0 is "unknown".
+inline struct ir3_compiler *new_ir3_compiler(const struct fd_dev_id *id, const struct fd_dev_info *info, const struct ir3_compiler_options *opts) {
+    struct ir3_compiler *c = ir3_compiler_create(nullptr, id, info, opts);
+    if (c) for (unsigned &n : c->nir_options.max_workgroup_count) n = 0;
+    return c;
+}
+
 struct NirBuildOutput {
     NmAirStatus status = NM_AIR_OK;
     std::string error_detail;

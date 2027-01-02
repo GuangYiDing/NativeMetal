@@ -1173,7 +1173,7 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3, uint32_t chip) 
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
         const uint32_t ti8 = mb.t_int(8);
-        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti32 = mb.t_int(32), ti64 = mb.t_int(64);
         const uint32_t telem = (elem_bits == 8u) ? ti8 : mb.t_int(elem_bits);
         const uint32_t tval = (vec_n > 1u) ? mb.t_vec(telem, vec_n) : telem;
         const uint32_t tp_src = mb.t_ptr(use_byte_gep ? ti8 : tval, 1);
@@ -1183,10 +1183,13 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3, uint32_t chip) 
         const uint32_t fidx = mb.add_func(name, tf, false);
 
         mb.begin_func_body(fidx, 1);
-        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        const auto args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst wide{}; wide.kind = InstKind::Cast; wide.opcode = 1; // ZExt, as Metal's compiler does with an unsigned index
+        wide.type_id = ti64; wide.operands = {args[2]};
+        const uint32_t index = mb.emit(fidx, 0, wide);
         AirInst gep_s{}; gep_s.kind = InstKind::Gep; gep_s.type_id = tp_src;
         gep_s.aux_type_id = use_byte_gep ? ti8 : tval;
-        gep_s.operands = {args[0], args[2]};
+        gep_s.operands = {args[0], index};
         uint32_t ps = mb.emit(fidx, 0, gep_s);
         if (use_byte_gep && tp_src != tp_val) {
             AirInst bc{}; bc.kind = InstKind::Cast; bc.opcode = 11; // BitCast
@@ -1199,7 +1202,7 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3, uint32_t chip) 
 
         AirInst gep_d{}; gep_d.kind = InstKind::Gep; gep_d.type_id = tp_dst;
         gep_d.aux_type_id = use_byte_gep ? ti8 : tval;
-        gep_d.operands = {args[1], args[2]};
+        gep_d.operands = {args[1], index};
         uint32_t pd = mb.emit(fidx, 0, gep_d);
         if (use_byte_gep && tp_dst != tp_val) {
             AirInst bc{}; bc.kind = InstKind::Cast; bc.opcode = 11; // BitCast
@@ -3310,6 +3313,79 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3, u
     }
 
     std::printf("[PASS] resource arrays + texture provenance: array<texture2d,3> memcpy+byval+i64 + mixed LocalAlloca + tex-first ArgBuf Phi + alloca memcpy\n");
+    return true;
+}
+
+// A blur in one direction with more samples than the registers hold coordinates. Without patches/0019 to Mesa the scheduler works out all
+// coordinates before the first sample, and most of them go through memory.
+bool test_blur_with_many_samples(struct ir3_compiler *ir3, uint32_t chip) {
+    bool in_registers = true;
+    for (int samples : {25, 97, 129, 243}) {
+        ModBuilder mb;
+        const uint32_t tf32 = mb.t_float(), tf2 = mb.t_vec(tf32, 2), tf4 = mb.t_vec(tf32, 4), ti32 = mb.t_int(32);
+        const uint32_t tp_tex = mb.t_ptr(mb.t_opaque("struct._texture_2d_t"), 1), tp_smp = mb.t_ptr(mb.t_opaque("struct._sampler_t"), 2);
+        const uint32_t tp_step = mb.t_ptr(tf2, 2);
+        const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", mb.t_fn(tf4, {tp_tex, tp_smp, tf2}), true);
+        const uint32_t fidx = mb.add_func("blur", mb.t_fn(tf4, {tp_tex, tp_smp, tf2, tp_step}), false);
+        const uint32_t c3 = mb.add_const_int(ti32, 3), zero = mb.add_const_float(tf32, 0.0f), zero4 = mb.add_const_null(tf4);
+        std::vector<uint32_t> place, weight;
+        for (int i = -(samples / 2); i <= samples / 2; ++i) {
+            const uint32_t x = mb.add_const_float(tf32, static_cast<float>(i));
+            place.push_back(mb.add_const_agg(tf2, {x, x}));
+            weight.push_back(mb.add_const_float(tf32, 1.0f / static_cast<float>(3 + i * i)));
+        }
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        const auto emit = [&](InstKind kind, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands) {
+            AirInst i{};
+            i.kind = kind;
+            i.opcode = opcode;
+            i.type_id = type;
+            i.operands = std::move(operands);
+            if (kind == InstKind::BinOp) i.flags = 0xFEu; // LLVM's "fast"
+            if (kind == InstKind::Call) i.callee_val_id = mb.mod.functions[fn_sam].value_id;
+            return mb.emit(fidx, 0, i, kind != InstKind::Ret);
+        };
+        const uint32_t step = emit(InstKind::Load, 0, tf2, {args[3]});
+        uint32_t sum = zero;
+        for (size_t i = 0; i < place.size(); ++i) {
+            const uint32_t at = emit(InstKind::BinOp, 0, tf2, {args[2], emit(InstKind::BinOp, 2, tf2, {step, place[i]})});
+            const uint32_t alpha = emit(InstKind::ExtractElement, 0, tf32, {emit(InstKind::Call, 0, tf4, {args[0], args[1], at}), c3});
+            sum = emit(InstKind::BinOp, 0, tf32, {sum, emit(InstKind::BinOp, 2, tf32, {alpha, weight[i]})});
+        }
+        emit(InstKind::Ret, 0, tf4, {emit(InstKind::InsertElement, 0, tf4, {zero4, sum, c3})});
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "blur";
+        AirArgMeta tex{}; tex.arg_index = 0; tex.kind = AirArgKind::Texture; tex.has_location_index = true; tex.tex_dim = 2;
+        AirArgMeta smp{}; smp.arg_index = 1; smp.kind = AirArgKind::Sampler; smp.has_location_index = true;
+        AirArgMeta uv{}; uv.arg_index = 2; uv.kind = AirArgKind::FragmentInput; uv.stage_io_tag = "user(uv)";
+        AirArgMeta by{}; by.arg_index = 3; by.kind = AirArgKind::Buffer; by.has_location_index = true; by.address_space = 2; by.access = NM_AIR_ACCESS_READ; by.buffer_size = 8;
+        ep.inputs = {tex, smp, uv, by};
+        AirOutputMeta color{}; color.kind = AirOutputKind::RenderTarget;
+        ep.outputs = {color};
+        LoweringOptions opts;
+        opts.capture_disasm = true;
+        const LoweringResult res = compile_air_entry_to_ir3(ir3, chip, mb.mod, ep, opts);
+        if (std::getenv("NM_AIR_TEST_ASM")) std::fputs(res.disasm_text.c_str(), stderr);
+        const auto count = [&](const char *word) {
+            size_t n = 0;
+            for (size_t at = 0; (at = res.disasm_text.find(word, at)) != std::string::npos; ++at) ++n;
+            return n;
+        };
+        const size_t memory = count("stp.") + count("ldp.");
+        const size_t size = res.disasm_text.rfind(" instr, "), from = size == std::string::npos ? 0 : res.disasm_text.rfind(' ', size - 1) + 1;
+        std::printf("blur of %d samples on %08x: %s instructions, %u registers, %zu accesses to private memory\n", samples, chip,
+                    res.disasm_text.substr(from, size - from).c_str(), res.reflection.full_reg_footprint, memory);
+        if (res.status != NM_AIR_OK || memory) {
+            std::fprintf(stderr, "[FAIL] blur of %d samples on %08x: st=%d err=%s, %zu accesses to private memory\n", samples, chip, res.status, res.error_detail.c_str(), memory);
+            in_registers = false;
+        }
+    }
+    if (!in_registers) return false;
+    std::printf("[PASS] a blur with many samples keeps its coordinates in registers\n");
     return true;
 }
 
@@ -8367,7 +8443,7 @@ static bool test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(struct 
             const uint32_t c0_1 = mb.add_const_int(ti1, 0);
             const uint32_t c0_32 = mb.add_const_int(ti32, 0);
             const uint32_t c1_16 = mb.add_const_int(ti16, 1);
-            const uint32_t c_one_h = mb.add_const_half_bits(tf16, 0x3C00u);
+            const uint32_t c_one_h = mb.add_const_float_bits(tf16, 0x3C00u);
             const uint32_t c_z2_32 = mb.add_const_null(tv2i32);
             const uint32_t c_z2_16 = mb.add_const_null(tv2u16);
             const uint32_t c_one2_16 = mb.add_const_agg(tv2u16, {c1_16, c1_16});
@@ -8951,7 +9027,7 @@ int main() {
         opts.storage_16bit = info->props.storage_16bit;
         opts.storage_8bit = false;
         opts.uche_trap_base = 0x0001fffffffff000ull;
-        return ir3_compiler_create(nullptr, &dev_id, info, &opts);
+        return new_ir3_compiler(&dev_id, info, &opts);
     };
     // The two generations have their own passes (tuned_passes_on): tests of code that differs ask both.
     struct ir3_compiler *ir3 = compiler_for(NM_AIR_CHIP_ADRENO_740), *ir3_829 = compiler_for(NM_AIR_CHIP_ADRENO_829);
@@ -9299,6 +9375,8 @@ int main() {
     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
     if (!test_v129_simd_and_quad_shuffle_and_fill(ir3)) ++failures;
     if (!test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(ir3)) ++failures;
+    if (!test_blur_with_many_samples(ir3, NM_AIR_CHIP_ADRENO_740)) ++failures;
+    if (!test_blur_with_many_samples(ir3_829, NM_AIR_CHIP_ADRENO_829)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

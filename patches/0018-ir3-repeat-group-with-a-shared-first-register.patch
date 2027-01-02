@@ -1,0 +1,30 @@
+From: Songyt1110 <179809774+Songyt1110@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:30:00 +0100
+Subject: [PATCH] ir3: Do not merge a repeat group whose first register is shared
+
+aggressive_coalesce_rpt() looks at the registers of the other instructions of a
+repeat group, but not at the first one's. After the allocation of the shared
+registers and after spilling that one can be a shared register, which has no
+name in the new liveness. Its old name was looked up all the same, behind the
+end of the bitsets if there were more values before (AddressSanitizer: read of
+4 bytes 0 bytes after the region, ir3_def_live_after(), from ir3_spill()). The
+coalescing of splits and collects already asks for IR3_REG_SSA.
+---
+diff --git a/src/freedreno/ir3/ir3_merge_regs.c b/src/freedreno/ir3/ir3_merge_regs.c
+--- a/src/freedreno/ir3/ir3_merge_regs.c
++++ b/src/freedreno/ir3/ir3_merge_regs.c
+@@ -408,6 +408,14 @@ aggressive_coalesce_rpt(struct ir3_liveness *live,
+       return;
+ 
+    struct ir3_register *def = instr->dsts[0];
++
++   /* The shared registers are allocated by now. If the first instruction got
++    * one and the others did not, its name is of an older liveness and lies
++    * anywhere in this one, also behind its end.
++    */
++   if (!(def->flags & IR3_REG_SSA))
++      return;
++
+    unsigned def_offset = 0;
+    unsigned src_offsets[instr->srcs_count];
+    memset(src_offsets, 0, sizeof(unsigned) * instr->srcs_count);

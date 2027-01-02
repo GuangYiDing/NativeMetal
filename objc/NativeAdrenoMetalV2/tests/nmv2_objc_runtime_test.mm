@@ -491,6 +491,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     NMV2_CAP_CHECK(getBool("depth24Stencil8PixelFormatSupported") == d24s8);
     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
+    NMV2_CAP_CHECK(getBool("supportsSeparateDepthStencil"));
     const char *const supported[] = {
         "supportsTessellation", "supportsIndirectTessellation", "supportsGFXIndirectCommandBuffers",
         "supportsCMPIndirectCommandBuffers", "supportsArgumentBuffers", "supportsArgumentBuffersTier2",
@@ -850,6 +851,40 @@ static void test_fragmentless_pipeline_with_color_attachment(id<MTLDevice> dev) 
     assert(mrt->mrt_count == 1u);
     assert(mrt->mrts[0].color_write_mask == 0u && mrt->mrts[0].blend_enable == 0u);
     printf("PASS: fragment-less pipeline with colour attachment created, colour writes off\n");
+}
+
+// Depth and stencil in two textures, of every pair of formats: Depth32Float is taken, Depth16Unorm ends in an error for the pipeline
+// and for the pass.
+static void test_separate_depth_and_stencil(id<MTLDevice> dev) {
+    for (MTLPixelFormat depth : {MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm}) {
+        const BOOL wanted = depth == MTLPixelFormatDepth32Float;
+        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = make_synthetic_ir3_function(dev, @"test_two_planes_vs", MTLFunctionTypeVertex);
+        d.depthAttachmentPixelFormat = depth;
+        d.stencilAttachmentPixelFormat = MTLPixelFormatStencil8;
+        NSError *err = nil;
+        id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+        assert((p != nil) == wanted && (err == nil) == wanted);
+        d.stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
+        assert([dev newRenderPipelineStateWithDescriptor:d error:nil] != nil);
+
+        const auto target = [&](MTLPixelFormat format) {
+            MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:64 height:64 mipmapped:NO];
+            t.usage = MTLTextureUsageRenderTarget;
+            t.storageMode = MTLStorageModePrivate;
+            return [dev newTextureWithDescriptor:t];
+        };
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture = target(depth);
+        pass.stencilAttachment.texture = target(MTLPixelFormatStencil8);
+        pass.depthAttachment.loadAction = pass.stencilAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        assert((enc != nil) == wanted && (cb.error == nil) == wanted);
+        [enc endEncoding];
+    }
+    printf("PASS: depth and stencil in two textures, Depth16Unorm refused\n");
 }
 
 // Client-storage linear textures WindowServer creates on macOS 27 (offset, size, bytesPerRow,
@@ -5480,7 +5515,7 @@ static uint16_t nmv2_last_buffer_texture_copy(id<MTLTexture> t, NmBufferTextureC
 }
 
 // Stands for a CAMetalLayer, with the colour space rule of its -setPixelFormat: (macOS 27.3): a layer whose program has set none
-// gets the default one of the format, a linear one for half-float.
+// gets the default one of the format, a linear one for half-float. It raises for a wide format, as QuartzCore does on this device.
 static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only their addresses are used
 @interface NMV2TestLayer : NSObject {
 @public
@@ -5488,14 +5523,18 @@ static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only thei
     BOOL _opaque;
     BOOL _ownSpace;
     const void *_space;
+    id _spaceKept;   // as the layer does with a real one
 }
 - (void)setPixelFormat:(NSUInteger)format;
 - (void)setOpaque:(BOOL)opaque;
 - (BOOL)nonDefaultColorspace;
 - (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own;
+- (void)setColorspace:(CGColorSpaceRef)space;
+- (CGColorSpaceRef)colorspace;
 @end
 @implementation NMV2TestLayer
 - (void)setPixelFormat:(NSUInteger)format {
+    if (format >= 550 && format <= 555) [NSException raise:@"CAMetalLayerInvalid" format:@"unsupported extended range format"];
     if (!_space || !_ownSpace) {
         _space = format == (NSUInteger)MTLPixelFormatRGBA16Float ? &gTestLinearSpace : &gTestCodedSpace;
         _ownSpace = NO;
@@ -5505,9 +5544,13 @@ static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only thei
 - (void)setOpaque:(BOOL)opaque { _opaque = opaque; }
 - (BOOL)nonDefaultColorspace { return _ownSpace; }
 - (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own {
+    const void *const given = space;
+    _spaceKept = given == nullptr || given == &gTestLinearSpace || given == &gTestCodedSpace || given == &gTestProgramSpace ? nil : (__bridge id)space;
     _space = space;
     _ownSpace = own;
 }
+- (void)setColorspace:(CGColorSpaceRef)space { [self setColorspace:space nonDefault:YES]; }
+- (CGColorSpaceRef)colorspace { return (CGColorSpaceRef)_space; }
 @end
 
 // Wide colour (BGR10_XR, BGRA10_XR) in a program (nm-xr10-apps, gen8): half-float inside, 10-bit codes for the processor, a
@@ -5519,6 +5562,11 @@ static void test_xr10_apps(id<MTLDevice> dev) {
         printf("PASS: test_xr10_apps (gen8 with nm-xr10-apps only, nothing to check here)\n");
         return;
     }
+#if defined(NM_V2_NO_AIR_COMPILER)
+    const bool converts = false;  // nobody compiles the kernels of nm_xr10_copy.ll
+#else
+    const bool converts = true;
+#endif
     id<MTLCommandQueue> q = [dev newCommandQueue];
     // Whatever way the driver makes such a picture, it is stored as the half-float picture of the same description would be.
     struct Shape { MTLTextureType type; NSUInteger w, h, d, layers, levels, samples; };
@@ -5613,8 +5661,10 @@ static void test_xr10_apps(id<MTLDevice> dev) {
         NSError *err = nil;
         assert([dev newRenderPipelineStateWithDescriptor:pd error:&err] != nil);
 
-        // The bytes of such a texture are not the ones a buffer copy would have to give.
+        // The bytes of such a texture are not the ones a buffer copy has to give: a kernel converts, and without it there is an error.
         id<MTLBuffer> buf = [dev newBufferWithLength:w * h * n options:MTLResourceStorageModeShared];
+        td.pixelFormat = f;   // laid over a buffer it would be read on the scale of a plain 10-bit format
+        assert([buf newTextureWithDescriptor:td offset:0 bytesPerRow:w * n] == nil);
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -5623,7 +5673,7 @@ static void test_xr10_apps(id<MTLDevice> dev) {
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
+        assert((cb.error == nil) == converts);
 
         // As a render target a Shared picture is compressed, so what the processor writes and reads goes through a staged copy of
         // the driver's own. That one hands over half-float and must not be refused. Nothing executes here: the copy has to be in
@@ -5648,8 +5698,9 @@ static void test_xr10_apps(id<MTLDevice> dev) {
             assert(cp.copy_width == rw && cp.copy_height == rh && cp.buf_bytes_per_row == rw * 8u);
         }
 
-        // The program's own copies between a buffer and it stay refused, both ways. A whole picture goes to another one of the
-        // driver's own, but not to or from an imported surface, which has the 10-bit codes (there is none for BGRA10_XR).
+        // The program's own copies between a buffer and it are converted, both ways. A whole picture goes to another one of the
+        // driver's own as it is, and by the same kernels to or from an imported surface, which has the 10-bit codes (there is none
+        // for BGRA10_XR).
         id<MTLTexture> codes = nil;
         if (!wide) {
             IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef) @{
@@ -5686,7 +5737,7 @@ static void test_xr10_apps(id<MTLDevice> dev) {
             // Upstream xr10Shadow also backs imported 'w30r' IOSurfaces as FP16, so
             // texture-to-texture copies match when both sides store RGBA16_FLOAT.
             const bool expectOk =
-                (way == 0) || (way >= 3 && codes != nil && stored(codes)[0] == NM_FMT_RGBA16_FLOAT);
+                (way == 0 || converts) || (way >= 3 && codes != nil && stored(codes)[0] == NM_FMT_RGBA16_FLOAT);
             assert((c.error == nil) == expectOk);
         }
     }
@@ -5712,6 +5763,45 @@ static void test_xr10_apps(id<MTLDevice> dev) {
     [layer setColorspace:(CGColorSpaceRef)&gTestProgramSpace nonDefault:YES];
     [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
     assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_space == &gTestProgramSpace && layer->_ownSpace);
+    // The sRGB kinds: half-float holds the linear light the codes are made of, so the colour space is the linear one.
+    const auto named = [](const char *name) -> CGColorSpaceRef {
+        const auto create = (CGColorSpaceRef (*)(CFStringRef))dlsym(RTLD_DEFAULT, "CGColorSpaceCreateWithName");
+        const auto text = (const CFStringRef *)dlsym(RTLD_DEFAULT, name);
+        assert(create && text);
+        return create(*text);
+    };
+    const CGColorSpaceRef p3 = named("kCGColorSpaceDisplayP3"), linearP3 = named("kCGColorSpaceExtendedLinearDisplayP3");
+    const CGColorSpaceRef linearSrgb = named("kCGColorSpaceExtendedLinearSRGB");
+    layer = [[NMV2TestLayer alloc] init];
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA10_XR_sRGB];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && !layer->_opaque && CFEqual(layer->_space, linearSrgb) && !layer->_ownSpace);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR_sRGB];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_opaque && CFEqual(layer->_space, linearSrgb) && !layer->_ownSpace);
+    // A space the program sets, after the format or before it: its linear twin. Another format gets the program's own back.
+    [layer setColorspace:p3];
+    assert(layer->_ownSpace && CFEqual(layer->_space, linearP3));
+    // The same format again, or the space read from the layer and given back, changes nothing.
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR_sRGB];
+    [layer setColorspace:layer.colorspace];
+    assert(layer->_ownSpace && CFEqual(layer->_space, linearP3));
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
+    assert(layer->_format == (NSUInteger)MTLPixelFormatBGRA8Unorm && layer->_ownSpace && layer->_space == p3);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA10_XR_sRGB];
+    assert(layer->_ownSpace && CFEqual(layer->_space, linearP3));
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
+    assert(layer->_ownSpace && layer->_space == p3);
+    // With any other format the program's space goes on as it is.
+    [layer setColorspace:linearP3];
+    assert(layer->_space == linearP3);
+    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
+    // What QuartzCore refuses it still refuses, and the program can catch that.
+    BOOL raised = NO;
+    @try {
+        [layer setPixelFormat:550];
+    } @catch (NSException *) {
+        raised = YES;
+    }
+    assert(raised && layer->_format == (NSUInteger)MTLPixelFormatBGRA8Unorm);
     printf("PASS: test_xr10_apps\n");
 }
 
@@ -6050,6 +6140,16 @@ static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
     memcpy(cvals, base + 32, 16);
     assert(cvals[0] == 0x11223344u && cvals[3] == 0xDDEEFF00u);
     assert([enc constantDataAtIndex:99] == nullptr);
+    // An offset behind the buffer and an object that is not this driver's leave the null handle, not the one that stood there.
+    [enc setBuffer:dataBuf offset:257 atIndex:0];
+    [enc setTexture:(id<MTLTexture>)dataBuf atIndex:1];
+    [enc setSamplerState:(id<MTLSamplerState>)dataBuf atIndex:2];
+    uint64_t handles[3] = {1, 1, 1};
+    memcpy(handles, base, sizeof(handles));
+    assert(handles[0] == 0 && handles[1] == 0 && handles[2] == 0);
+    [enc setBuffer:dataBuf offset:256 atIndex:0]; // The end is allowed
+    memcpy(handles, base, 8);
+    assert(handles[0] == dataBuf.gpuAddress + 256);
     printf("PASS: Tier-2 MTLArgumentEncoder layout and handle/constant encoding green\n");
 }
 
@@ -10827,6 +10927,7 @@ int main() {
         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+        NMV2_RUN_TEST(test_separate_depth_and_stencil, dev);
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
         NMV2_RUN_TEST(test_device_capability_answers, dev);
