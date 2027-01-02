@@ -33,6 +33,13 @@ int main() {
     check(nm_xr10_encode(-1.0f, true) == 384u && nm_xr10_encode(2.0f, true) == 894u, "alpha codes are 384..894");
     check(nm_xr10_encode(NAN, false) == 0u && nm_xr10_encode(NAN, true) == 384u, "not a number");
 
+    for (const bool alpha : {false, true})
+        for (const double v : {-20.0, -1.0, -0.7, 0.0, 0.5, 1.0, 1.2, 1.5, 100.0, (double)NAN, (double)INFINITY, -(double)INFINITY}) {
+            const uint32_t c = nm_xr10_encode((float)v, alpha);
+            check(nm_xr10_encode((float)nm_xr10_limit(v, alpha), alpha) == c, "a limited colour has the same code");
+            check(std::fabs(nm_xr10_limit(v, alpha) - nm_xr10_decode(c, alpha)) < 0.51 / 510.0, "and is what that code stands for");
+        }
+
     // Every code survives the way through half-float, and the order of the values is kept.
     for (uint32_t c = 0; c < 1024u; ++c) {
         const _Float16 v = (_Float16)nm_xr10_decode(c, false);

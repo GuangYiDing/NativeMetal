@@ -2154,6 +2154,7 @@ static NmAirStatus compile_request(NmAirCompiler *compiler,
     lopts.barycentric_order = (req->flags & NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK) >> NM_AIR_FLAG_BARYCENTRIC_ORDER_SHIFT;
     lopts.indirect_commands = (req->flags & NM_AIR_FLAG_INDIRECT_COMMANDS) != 0;
     lopts.ray_tracing = (req->flags & NM_AIR_FLAG_RAY_TRACING) != 0;
+    lopts.xr10_color_mask = (req->flags & NM_AIR_FLAG_XR10_COLOR_MASK) >> NM_AIR_FLAG_XR10_COLOR_SHIFT;
     lopts.stage_in = req->stage_in;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u

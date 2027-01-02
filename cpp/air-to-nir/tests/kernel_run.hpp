@@ -106,6 +106,7 @@ public:
     std::vector<IntersectionFunctionTarget> functions; // LoweringOptions::intersection_functions
     std::map<uint32_t, Bytes> memory_after; // What the last run has made of memory
     bool ray_tracing = false;         // LoweringOptions::ray_tracing
+    uint32_t xr10_colors = 0;         // LoweringOptions::xr10_color_mask
     uint64_t rays_tested = 0, leaves_again = 0; // NirExec's, of the last run
     struct TextureArg { Texture texture; uint32_t access = 1; bool shader_write = true; }; // access: 0 sample, 1 read, 2 write, 3 read_write; shader_write: MTLTextureUsageShaderWrite
     std::vector<TextureArg> textures; // [[texture(n)]]; run() writes to them
@@ -413,6 +414,7 @@ public:
         opts.stage_in = stage_in_from;
         opts.global_addr_buffer_mask = global_buffers;
         opts.ray_tracing = ray_tracing;
+        opts.xr10_color_mask = xr10_colors;
         opts.fs_desc_set_1 = fragment; // As the driver
         opts.intersection_functions = functions;
         exec.set_of_buffers = fragment;

@@ -10817,6 +10817,21 @@ private:
         return v;
     }
 
+    // What the codes of BGR10_XR and BGRA10_XR can hold, for an attachment of these formats that is stored as half-float. A NaN becomes
+    // the lowest value, as where the front end converts one (nm_xr10_encode).
+    nir_def *within_xr10_codes(nir_def *v) {
+        const unsigned saved = b_.fp_math_ctrl;
+        b_.fp_math_ctrl = nir_fp_no_fast_math;
+        nir_def *lane[4];
+        for (unsigned c = 0; c < v->num_components; ++c) {
+            nir_def *low = nir_imm_floatN_t(&b_, c == 3 ? 0.0 : -384.0 / 510.0, v->bit_size), *high = nir_imm_floatN_t(&b_, c == 3 ? 1.0 : 639.0 / 510.0, v->bit_size);
+            lane[c] = nir_fmin(&b_, nir_fmax(&b_, nir_channel(&b_, v, c), low), high);
+        }
+        v = nir_vec(&b_, lane, v->num_components);
+        b_.fp_math_ctrl = saved;
+        return v;
+    }
+
     bool emit_stage_outputs(const AirVal &ret_val) {
         return emit_stage_outputs_list(entry_.outputs, ret_val);
     }
@@ -10984,6 +10999,7 @@ private:
                     idx.base = static_cast<int>(next_fout++);
                     idx.io_semantics.location = FRAG_RESULT_DATA0 + om.rt_index;
                     idx.io_semantics.dual_source_blend_index = om.rt_color_idx;
+                    if (om.rt_index < 8 && (opts_.xr10_color_mask >> om.rt_index & 1u) && is_fp_type(val.type_id)) v = within_xr10_codes(v);
                 } else if (om.kind == AirOutputKind::Depth) {
                     idx.base = static_cast<int>(next_fout++);
                     idx.io_semantics.location = FRAG_RESULT_DEPTH;

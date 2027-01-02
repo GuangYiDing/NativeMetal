@@ -26519,7 +26519,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const BOOL isFrag = (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1);
         req.flags = nm_v2_air_compile_flags(chipId, fn->_device, isFrag, rasterSampleCount) | patchFlag |
                     (extraAirFlags & (NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_TIER2_ARGBUF |
-                                      NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK));
+                                      NM_AIR_FLAG_BARYCENTRIC_ORDER_MASK | NM_AIR_FLAG_XR10_COLOR_MASK));
         if (nm_v2_texture_levels_on()) req.flags |= NM_AIR_FLAG_TEXTURE_LEVELS;
         if (fn->_functionType == MTLFunctionTypeKernel && nm_v2_icb_on()) req.flags |= NM_AIR_FLAG_INDIRECT_COMMANDS;
         if (nm_v2_rt_on()) req.flags |= NM_AIR_FLAG_RAY_TRACING;
@@ -37926,8 +37926,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         dst.load_action = nm_v2_map_load_action(cLoadAction);
         dst.store_action = cStore;
         if (cLoadAction == MTLLoadActionClear) {
-            const MTLClearColor cc = att.clearColor;
+            MTLClearColor cc = att.clearColor;
             const uint16_t cFmt = tex->_nmPixelFormat;
+            if (__builtin_expect(nm_v2_xr10_stored_half(tex) && !tex->_xr10FP16, 0)) {
+                cc = MTLClearColorMake(nm_xr10_limit(cc.red, false), nm_xr10_limit(cc.green, false), nm_xr10_limit(cc.blue, false),
+                                       nm_xr10_limit(cc.alpha, true));
+            }
             dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
             dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
             dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
@@ -57250,6 +57254,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
     }
     uint32_t fsCompileSamples = 1u;
+    // nm-xr10-apps: half-float does not end where the 10-bit codes of a wide-colour target do, so the fragment function limits its
+    // colours. The flag is part of the shader cache key: only the pipelines with such a target get another program.
+    uint32_t fsXr10Flags = 0u;
+    if (nm_v2_xr10_half_on(nm_v2_state_chip_id(st))) {
+        for (uint32_t i = 0; i < 8u; ++i) {
+            if (nm_xr10_is((uint64_t)descriptor.colorAttachments[i].pixelFormat)) fsXr10Flags |= 1u << (NM_AIR_FLAG_XR10_COLOR_SHIFT + i);
+        }
+    }
     // v321: For depth/stencil-only pipelines (fragmentFunction == nil), substitute the position-only
     // BinningVS variant directly as the primary VS when it strictly shrinks instructions with zero
     // spill, eliminating all dead non-position varying math and unused VFD attribute fetches in
@@ -57314,11 +57326,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_state_chip_id(st));
         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
-        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone || fsXr10Flags != 0u) && fsHasAirSource) {
             fsCompileSamples = pipelineSamples;
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
+                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded, fsXr10Flags)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -57367,7 +57379,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, safeFs, nil, descriptor.fragmentLinkedFunctions, NO, YES, nullptr,
                                                error, fsCompileSamples, nullptr, fsPreloaded,
-                                               NM_AIR_FLAG_SAFE_CONSTLEN)) {
+                                               NM_AIR_FLAG_SAFE_CONSTLEN | fsXr10Flags)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs safe-constlen compile failed fs=%s err=%s)",
                                 fsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");

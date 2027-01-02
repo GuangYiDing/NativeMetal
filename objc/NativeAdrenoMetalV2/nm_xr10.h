@@ -61,6 +61,13 @@ static inline uint32_t nm_xr10_encode(float v, bool alpha) {
     return (uint32_t)(scaled + 0.5f);
 }
 
+// What a code can hold of a colour that the GPU stores as half-float. A drawn colour is limited in the fragment function
+// (NM_AIR_FLAG_XR10_COLOR_MASK), the colour that clears a target here.
+static inline double nm_xr10_limit(double v, bool alpha) {
+    const double low = alpha ? 0.0 : -384.0 / 510.0, high = alpha ? 1.0 : 639.0 / 510.0;
+    return !(v > low) ? low : v > high ? high : v;  // not a number: the lowest, as in nm_xr10_encode
+}
+
 // One pixel between a program's bytes and half-float R, G, B, A. No alignment is assumed.
 static inline void nm_xr10_pixel_to_half(uint64_t mtl, const uint8_t *in, uint8_t *out) {
     const bool wide = nm_xr10_alpha(mtl);

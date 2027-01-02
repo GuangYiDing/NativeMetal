@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Runs what the front end makes of single AIR operations on the CPU (kernel_run.hpp) and compares it with values from elsewhere:
 // 128-bit integers and long double of the host. With an argument only the tests whose name contains it run.
+#include "air_to_nir/air_cache_cabi.h"
 #include "kernel_run.hpp"
 
 #include <cmath>
@@ -1837,6 +1838,55 @@ void test_infinite_outputs() {
     });
 }
 
+// A target of BGR10_XR or BGRA10_XR that is stored as half-float: the colour is kept to what a 10-bit code can hold, code 0 to 1023 as
+// (code - 384) / 510 and alpha from 0 to 1. The other targets of the same function get the colour as it is.
+void test_wide_colours() {
+    const std::vector<float> x = {0.5f, -1.0f, 1.5f, 3.0f, -0.7f, 1.2f, 100.0f, -20.0f, 0.0f, 1.0f, INFINITY, -INFINITY, NAN};
+    for (bool fast : {false, true}) guarded("wide colours", [&] {
+        Check ok(std::string("wide colours") + (fast ? " of fast math" : ""));
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (fast && !std::isfinite(x[i])) continue; // Promised not to be there
+            const float rgba[4] = {x[i], x[(i + 1) % 10], x[(i + 3) % 10], x[i]};
+            Kernel k;
+            k.fragment = true;
+            k.fast_math = fast;
+            k.xr10_colors = 0b0101;
+            const std::vector<Bytes> r = k.run({}, {}, {F32.of(4), F32.of(4), F16.of(4), F32.of(3)}, 1, [&](Kernel &q, const Kernel::Values &) {
+                uint32_t full = q.constant(F32.of(4), 0), half = q.constant(F16.of(4), 0), three = q.constant(F32.of(3), 0);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    full = q.op(InstKind::InsertElement, 0, F32.of(4), {full, q.constant(F32, bits_of(rgba[c])), q.constant(I32, c)});
+                    half = q.op(InstKind::InsertElement, 0, F16.of(4), {half, q.constant(F16, to_half(rgba[c])), q.constant(I32, c)});
+                    if (c < 3) three = q.op(InstKind::InsertElement, 0, F32.of(3), {three, q.constant(F32, bits_of(rgba[c])), q.constant(I32, c)});
+                }
+                return Kernel::Values{full, full, half, three};
+            });
+            const std::vector<float> limited = from_bytes<float>(r[0]), as_it_is = from_bytes<float>(r[1]), other = from_bytes<float>(r[3]);
+            const std::vector<uint32_t> halves = from_bytes<uint32_t>(r[2]);
+            for (uint32_t c = 0; c < 4; ++c) {
+                const float low = c == 3 ? 0.0f : -384.0f / 510.0f, high = c == 3 ? 1.0f : 639.0f / 510.0f;
+                const float want = std::isnan(rgba[c]) ? low : std::clamp(rgba[c], low, high), half = from_half(static_cast<uint16_t>(halves[c]));
+                ok(limited[c] == want, "lane " + std::to_string(c) + ": " + show(limited[c]) + ", expected " + show(want));
+                ok(half == from_half(to_half(want)), "half, lane " + std::to_string(c) + ": " + show(half) + ", expected " + show(want));
+                ok(same(as_it_is[c], rgba[c]), "another format, lane " + std::to_string(c) + ": " + show(as_it_is[c]) + ", expected " + show(rgba[c]));
+                ok(c == 3 || same(other[c], rgba[c]), "three lanes of another format");
+            }
+        }
+        // Programs of such a pipeline and of another one must not share an entry of the store.
+        const uint8_t program[4] = {'B', 'C', 0xC0, 0xDE};
+        NmAirCompileRequest a{};
+        a.bitcode_bytes = program;
+        a.bitcode_size = sizeof(program);
+        a.function_name = "f";
+        NmAirCompileRequest b = a, c = a;
+        b.flags = 1u << NM_AIR_FLAG_XR10_COLOR_SHIFT;
+        c.flags = 0x80u << NM_AIR_FLAG_XR10_COLOR_SHIFT;
+        NmAirCacheKey ka{}, kb{}, kc{};
+        const bool keys = nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_829, &a, &ka) == NM_AIR_OK &&
+                          nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_829, &b, &kb) == NM_AIR_OK && nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_829, &c, &kc) == NM_AIR_OK;
+        ok(keys && std::string(ka.hex) != kb.hex && std::string(kb.hex) != kc.hex && std::string(ka.hex) != kc.hex, "the key of the store has the targets");
+    });
+}
+
 // Two vertex functions work out the same position, and one of them hands on a part of the product as well. With fast math the compiler
 // may multiply in another order in one of them; [[invariant]] forbids that.
 void test_invariant_positions() {
@@ -2303,7 +2353,7 @@ int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char *, void (*)()> tests[] = {{"integers", test_integers}, {"Metal's integer functions", test_metal_integers},
                                                               {"exact floating point", test_exact_floats}, {"precise math", test_precise_math}, {"fast math", test_fast_math}, {"fast fma", test_fast_fma}, {"half math", test_half_math}, {"bfloat", test_bfloat},
-                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"lanes as addresses", test_lanes_as_addresses}, {"addresses in tables", test_addresses_in_tables}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
+                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"lanes as addresses", test_lanes_as_addresses}, {"addresses in tables", test_addresses_in_tables}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}, {"wide colours", test_wide_colours}};
     for (const auto &[name, test] : tests) {
         if (std::string(name).find(only) == std::string::npos) continue;
         const int before = failures, first = checks;
