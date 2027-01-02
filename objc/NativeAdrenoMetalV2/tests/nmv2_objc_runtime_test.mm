@@ -5554,6 +5554,11 @@ static void test_xr10_apps(id<MTLDevice> dev) {
         printf("PASS: test_xr10_apps (gen8 with nm-xr10-apps only, nothing to check here)\n");
         return;
     }
+#if defined(NM_V2_NO_AIR_COMPILER)
+    const bool converts = false;  // nobody compiles the kernels of nm_xr10_copy.ll
+#else
+    const bool converts = true;
+#endif
     id<MTLCommandQueue> q = [dev newCommandQueue];
     // Whatever way the driver makes such a picture, it is stored as the half-float picture of the same description would be.
     struct Shape { MTLTextureType type; NSUInteger w, h, d, layers, levels, samples; };
@@ -5648,7 +5653,7 @@ static void test_xr10_apps(id<MTLDevice> dev) {
         NSError *err = nil;
         assert([dev newRenderPipelineStateWithDescriptor:pd error:&err] != nil);
 
-        // The bytes of such a texture are not the ones a buffer copy would have to give.
+        // The bytes of such a texture are not the ones a buffer copy has to give: a kernel converts, and without it there is an error.
         id<MTLBuffer> buf = [dev newBufferWithLength:w * h * n options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -5658,7 +5663,7 @@ static void test_xr10_apps(id<MTLDevice> dev) {
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
+        assert((cb.error == nil) == converts);
 
         // As a render target a Shared picture is compressed, so what the processor writes and reads goes through a staged copy of
         // the driver's own. That one hands over half-float and must not be refused. Nothing executes here: the copy has to be in
@@ -5683,8 +5688,9 @@ static void test_xr10_apps(id<MTLDevice> dev) {
             assert(cp.copy_width == rw && cp.copy_height == rh && cp.buf_bytes_per_row == rw * 8u);
         }
 
-        // The program's own copies between a buffer and it stay refused, both ways. A whole picture goes to another one of the
-        // driver's own, but not to or from an imported surface, which has the 10-bit codes (there is none for BGRA10_XR).
+        // The program's own copies between a buffer and it are converted, both ways. A whole picture goes to another one of the
+        // driver's own as it is, and by the same kernels to or from an imported surface, which has the 10-bit codes (there is none
+        // for BGRA10_XR).
         id<MTLTexture> codes = nil;
         if (!wide) {
             IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef) @{
@@ -5721,7 +5727,7 @@ static void test_xr10_apps(id<MTLDevice> dev) {
             // Upstream xr10Shadow also backs imported 'w30r' IOSurfaces as FP16, so
             // texture-to-texture copies match when both sides store RGBA16_FLOAT.
             const bool expectOk =
-                (way == 0) || (way >= 3 && codes != nil && stored(codes)[0] == NM_FMT_RGBA16_FLOAT);
+                (way == 0 || converts) || (way >= 3 && codes != nil && stored(codes)[0] == NM_FMT_RGBA16_FLOAT);
             assert((c.error == nil) == expectOk);
         }
     }

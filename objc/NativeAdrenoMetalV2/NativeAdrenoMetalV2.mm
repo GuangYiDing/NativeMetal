@@ -198,6 +198,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "nm_xr10.h"
 #include "nm_ycbcr.h"
 #include "nm_ycbcr_2p_metallib.h"
+#include "nm_xr10_copy_metallib.h"
 
 // M3b: bindless descriptors are packed for the chip GetDeviceInfo reports (one GPU per process; set by
 // NMV2DeviceState init). Gen8 (A830 / A840) gets the A8XX_TEX_MEMOBJ / A8XX_TEX_SAMP layouts, every other
@@ -5648,6 +5649,8 @@ struct NMV2YCbCrCscPipeline {
     NMV2Lock _lastRtQueueLock;      // Leaf lock ONLY for _lastRtRenderQueue (never nested!)
     std::atomic<uintptr_t> _lastRtRenderQueuePtr;
     __weak id _lastRtRenderQueue;   // WindowServer RT queue for FIFO drain when callerCb == nil
+    id<MTLComputePipelineState> _xr10Pipeline[2]; // nm_xr10_copy.ll: from half-float and to half-float
+    BOOL _xr10Tried[2];
     // Tier 2 Argument Buffer global bindless heaps:
     //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
     //   SP_BINDLESS_BASE[3] =  4,096 x 64B sampler descriptors (256 KiB)
@@ -39485,6 +39488,80 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     _cmdBuf->_hasGpuCommands = YES;
     _cmdBuf->_curBatchHasGpuBufferWrite = YES;
 }
+// nm-xr10-apps: copies between a wide-colour picture, which holds half-float, and memory with its 10-bit codes. A kernel converts
+// (nm_xr10_copy.ll) in an encoder of the driver's on the same command buffer; the copy itself goes from or to a buffer between them.
+static id<MTLComputePipelineState> nm_v2_xr10_copy_pipeline(NMV2DeviceState *st, id<MTLDevice> device, BOOL toHalf) {
+    const int which = toHalf ? 1 : 0;
+    NMV2_LOCK(st) {
+        if (st->_xr10Tried[which]) return st->_xr10Pipeline[which];
+    }
+    NSError *error = nil;
+    dispatch_data_t data = dispatch_data_create(kNmV2Xr10CopyMetallib, sizeof(kNmV2Xr10CopyMetallib), nullptr,
+                                                DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> library = data ? [device newLibraryWithData:data error:&error] : nil;
+    id<MTLFunction> function = [library newFunctionWithName:(toHalf ? @"nm_xr10_to_half" : @"nm_xr10_from_half")];
+    id<MTLComputePipelineState> pipeline = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!pipeline) {
+        nm_v2_oslog_err("wide colour: no pipeline for copies %s half-float: %s", toHalf ? "to" : "from",
+                        error.localizedDescription.UTF8String ?: "unknown");
+    }
+    NMV2_LOCK(st) {
+        if (!st->_xr10Tried[which]) {
+            st->_xr10Pipeline[which] = pipeline;
+            st->_xr10Tried[which] = YES;
+        }
+        return st->_xr10Pipeline[which];
+    }
+    return nil;
+}
+// The numbers for the kernel, and the buffer between: room for `size` half-float pixels. nil: the command buffer has an error.
+- (id<MTLBuffer>)_xr10StageFor:(NMV2Texture *)picture
+                          size:(MTLSize)size
+                         codes:(NMV2Buffer *)codes
+                        offset:(NSUInteger)offset
+                   bytesPerRow:(NSUInteger)bytesPerRow
+                 bytesPerImage:(NSUInteger)bytesPerImage
+                        params:(NmXr10CopyParams *)params {
+    uint64_t bytes = 0;
+    const BOOL fits = nm_xr10_copy_params((uint64_t)picture->_desc.pixelFormat, size.width, size.height, size.depth, offset,
+                                          bytesPerRow, bytesPerImage, codes->_length, params, &bytes);
+    id<MTLDevice> device = _cmdBuf->_device;
+    id<MTLBuffer> stage = fits ? [device newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModePrivate] : nil;
+    if (!stage) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = fits ? nm_make_error(NM_V2_ERR_BACKEND, @"copy of a wide-colour texture: no memory for the conversion")
+                                       : nm_make_error(NM_V2_ERR_INVALID_ARG, @"copy of a wide-colour texture: buffer region invalid");
+            }
+        }
+    }
+    return stage;
+}
+- (void)_xr10Convert:(MTLSize)size
+              toHalf:(BOOL)toHalf
+               codes:(NMV2Buffer *)codes
+              offset:(NSUInteger)offset
+               stage:(id<MTLBuffer>)stage
+              params:(const NmXr10CopyParams &)params {
+    id<MTLDevice> device = _cmdBuf->_device;
+    NMV2DeviceState *st = nm_v2_state(device);
+    id<MTLComputePipelineState> pipeline = st ? nm_v2_xr10_copy_pipeline(st, device, toHalf) : nil;
+    id<MTLComputeCommandEncoder> encoder = pipeline ? [_cmdBuf computeCommandEncoder] : nil;
+    if (!encoder) {
+        NMV2_LOCK(_cmdBuf) {
+            if (!_cmdBuf->_error) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copy of a wide-colour texture: no pipeline for the conversion");
+            }
+        }
+        return;
+    }
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:codes offset:offset atIndex:0];
+    [encoder setBuffer:stage offset:0 atIndex:1];
+    [encoder setBytes:&params length:sizeof(params) atIndex:2];
+    [encoder dispatchThreads:size threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+}
 // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
 // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
 // copyFromBuffer:toTexture: upload path; linear levels must have the 64B pitch the blit engine needs.
@@ -39700,6 +39777,35 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
+    // nm-xr10-apps: one of the two holds half-float, the other one codes (a surface that was made elsewhere) or something with pixels
+    // as large as codes. The blit engine would convert by its own scale, code / 1023, so the codes go through a buffer.
+    if (__builtin_expect(s->_nmPixelFormat != d->_nmPixelFormat && (nm_v2_xr10_stored_half(s) || nm_v2_xr10_stored_half(d)), 0)) {
+        NMV2Texture *wide = nm_v2_xr10_stored_half(s) ? s : d, *other = (wide == s) ? d : s;
+        const uint16_t otherFmt = other->_nmPixelFormat ? other->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)other->_desc.pixelFormat);
+        const NSUInteger pixel = nm_xr10_bytes((uint64_t)wide->_desc.pixelFormat);
+        const BOOL inside = sourceSize.width <= s->_desc.width && sourceSize.height <= s->_desc.height &&
+                            sourceSize.depth <= (s->_desc.depth ? s->_desc.depth : 1u);
+        id<MTLDevice> device = _cmdBuf->_device;
+        id<MTLBuffer> codes = nil;
+        const NSUInteger row = inside ? (sourceSize.width * pixel + 63u) & ~(NSUInteger)63u : 0u, image = row * sourceSize.height;
+        if (inside && nm_v2_block_width(otherFmt) == 1u && nm_v2_block_size_bytes(otherFmt) == pixel) {
+            codes = [device newBufferWithLength:image * sourceSize.depth options:MTLResourceStorageModePrivate];
+        }
+        if (!codes) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromTexture:toTexture: between a wide-colour (XR10) texture and one with other pixels");
+            }
+            return;
+        }
+        [self copyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+                     toBuffer:codes destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:image options:MTLBlitOptionNone];
+        if (_cmdBuf->_error != nil) return;
+        [self copyFromBuffer:codes sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:sourceSize
+                   toTexture:d destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin
+                     options:MTLBlitOptionNone];
+        return;
+    }
     // v298: Redirect non-zero level/slice copies on Multi-Mip UBWC 4.0 textures through a
     // 1-level/1-slice explicit UBWC view so both direct A2D and staged A2D paths get exact flag_va/pixel_va.
     if ((s->_layout == NM_LAYOUT_UBWC_4 && s->_hasUbwcMipLayout && (sourceLevel > 0 || sourceSlice > 0)) ||
@@ -39860,15 +39966,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
             NMV2_LOCK(_cmdBuf) {
                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                 @"copyFromTexture on mismatched MSAA or depth/stencil texture is unsupported");
-            }
-            return;
-        }
-        // nm-xr10-apps: between half-float and the 10-bit codes of an imported surface the blit engine would convert, but by
-        // its own scale, code / 1023.
-        if (__builtin_expect(s->_nmPixelFormat != d->_nmPixelFormat && (nm_v2_xr10_stored_half(s) || nm_v2_xr10_stored_half(d)), 0)) {
-            NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                                @"copyFromTexture:toTexture: a wide-colour (XR10) texture is stored as half-float");
             }
             return;
         }
@@ -40566,11 +40663,18 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         }
         return;
     }
-    if (__builtin_expect(nm_v2_xr10_stored_half(d) && !_bytesAsStored, 0)) {
-        NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"copyFromBuffer:toTexture: a wide-colour (XR10) texture is stored as half-float");
-        }
+    if (__builtin_expect(nm_v2_xr10_stored_half(d) && !_bytesAsStored && options == MTLBlitOptionNone, 0)) {
+        NmXr10CopyParams params;
+        id<MTLBuffer> stage = [self _xr10StageFor:d size:sourceSize codes:s offset:sourceOffset bytesPerRow:sourceBytesPerRow
+                                    bytesPerImage:sourceBytesPerImage params:&params];
+        if (!stage) return;
+        [self _xr10Convert:sourceSize toHalf:YES codes:s offset:sourceOffset stage:stage params:params];
+        if (_cmdBuf->_error != nil) return;
+        _bytesAsStored = YES;
+        [self copyFromBuffer:stage sourceOffset:0 sourceBytesPerRow:params.half_row * 8u sourceBytesPerImage:params.half_image * 8u
+                  sourceSize:sourceSize toTexture:d destinationSlice:destinationSlice destinationLevel:destinationLevel
+           destinationOrigin:destinationOrigin options:MTLBlitOptionNone];
+        _bytesAsStored = NO;
         return;
     }
     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
@@ -41458,11 +41562,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         return;
     }
-    if (__builtin_expect(nm_v2_xr10_stored_half(s) && !_bytesAsStored, 0)) {
-        NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                            @"copyFromTexture:toBuffer: a wide-colour (XR10) texture is stored as half-float");
-        }
+    if (__builtin_expect(nm_v2_xr10_stored_half(s) && !_bytesAsStored && options == MTLBlitOptionNone, 0)) {
+        NmXr10CopyParams params;
+        id<MTLBuffer> stage = [self _xr10StageFor:s size:sourceSize codes:d offset:destinationOffset bytesPerRow:destinationBytesPerRow
+                                    bytesPerImage:destinationBytesPerImage params:&params];
+        if (!stage) return;
+        _bytesAsStored = YES;
+        [self copyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+                     toBuffer:stage destinationOffset:0 destinationBytesPerRow:params.half_row * 8u
+     destinationBytesPerImage:params.half_image * 8u options:MTLBlitOptionNone];
+        _bytesAsStored = NO;
+        if (_cmdBuf->_error != nil) return;
+        [self _xr10Convert:sourceSize toHalf:NO codes:d offset:destinationOffset stage:stage params:params];
         return;
     }
     const uint16_t fmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
