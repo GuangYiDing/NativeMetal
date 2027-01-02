@@ -8367,7 +8367,7 @@ static bool test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(struct 
             const uint32_t c0_1 = mb.add_const_int(ti1, 0);
             const uint32_t c0_32 = mb.add_const_int(ti32, 0);
             const uint32_t c1_16 = mb.add_const_int(ti16, 1);
-            const uint32_t c_one_h = mb.add_const_half_bits(tf16, 0x3C00u);
+            const uint32_t c_one_h = mb.add_const_float_bits(tf16, 0x3C00u);
             const uint32_t c_z2_32 = mb.add_const_null(tv2i32);
             const uint32_t c_z2_16 = mb.add_const_null(tv2u16);
             const uint32_t c_one2_16 = mb.add_const_agg(tv2u16, {c1_16, c1_16});
