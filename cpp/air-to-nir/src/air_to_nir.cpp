@@ -788,6 +788,11 @@ private:
     std::map<std::pair<const AirModule *, uint32_t>, PointerRef> const_global_ptrs_;
     std::map<std::pair<uint64_t, uint64_t>, uint32_t> inline_sampler_slot_by_raw_;
     std::unordered_map<const nir_variable *, std::vector<uint32_t>> const_global_shadow_;
+    // Constant tables that hold the addresses of others lie in one array, all that are connected, and an address is the other table's
+    // place in it. Nothing lies at 0: that is the null pointer.
+    struct TableGroup { std::map<uint32_t, uint32_t> places; nir_variable *var = nullptr; }; // Places by the value id of the global
+    std::map<const AirModule *, std::vector<TableGroup>> table_groups_;
+    std::unordered_set<const nir_variable *> tables_with_addresses_;
     std::unordered_map<const nir_variable *, std::unordered_map<uint64_t, LocalPtrSlot>> local_alloca_ptrs_;
     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
     std::unordered_set<const AirModule *> initialized_mods_;
@@ -4983,6 +4988,130 @@ private:
         return true;
     }
 
+    // A local array of these words, which nir_opt_large_constants makes a constant one. Without a first value the shader fills it.
+    nir_variable *constant_array(std::vector<uint32_t> words, bool has_value) {
+        nir_variable *var = create_temp_var(glsl_array_type(glsl_uint_type(), static_cast<unsigned>(words.size()), 0), "cglob");
+        nir_cursor saved = b_.cursor;
+        b_.cursor = nir_before_impl(b_.impl);
+        for (uint32_t wi = 0; has_value && wi < words.size(); ++wi) {
+            nir_deref_instr *d = nir_build_deref_array_imm(&b_, nir_build_deref_var(&b_, var), wi);
+            nir_store_deref(&b_, d, nir_imm_int(&b_, static_cast<int>(words[wi])), 1);
+        }
+        b_.cursor = saved;
+        const_global_shadow_[var] = std::move(words);
+        return var;
+    }
+
+    bool is_constant_table(const AirGlobalVar &gv) const {
+        return gv.addr_space == 2u && gv.init_val_id > 0u && !cur_mod_->global_to_fc_index.count(gv.value_id) &&
+               !cur_mod_->inline_sampler_global_idx.count(gv.value_id) && !starts_with(gv.name, "__air_sampler_state");
+    }
+    // The table and the byte in it that a constant address names; `type` is the one it points to.
+    bool address_in_table(uint32_t val_id, uint32_t &table, int64_t &byte, uint32_t &type) const {
+        if (const AirGlobalVar *gv = cur_mod_->lookup_global(val_id)) {
+            table = val_id;
+            type = gv->value_type_id;
+            return is_constant_table(*gv);
+        }
+        const AirConstant *c = cur_mod_->lookup_constant(nullptr, val_id);
+        if (!c || c->elems.empty() || !address_in_table(c->elems[0], table, byte, type)) return false;
+        if (c->kind == ValueKind::ConstExprCast) {
+            const AirType &t = cur_mod_->types[c->type_id];
+            if (t.kind == TypeKind::Pointer) type = t.elem_type;
+            return t.kind == TypeKind::Pointer; // Not a number
+        }
+        if (c->kind != ValueKind::ConstExprGep) return false;
+        if (c->gep_src_type) type = c->gep_src_type;
+        for (size_t i = 1; i < c->elems.size(); ++i) {
+            const AirConstant *index = cur_mod_->lookup_constant(nullptr, c->elems[i]);
+            if (!index || (index->kind != ValueKind::ConstInt && index->kind != ValueKind::ConstNull) || type >= cur_mod_->types.size()) return false;
+            const int64_t n = index->kind == ValueKind::ConstInt ? static_cast<int64_t>(index->int_val) : 0;
+            const AirType &t = cur_mod_->types[type];
+            if (i > 1 && t.kind == TypeKind::Struct) {
+                if (n < 0 || static_cast<uint64_t>(n) >= t.fields.size()) return false;
+                byte += cur_mod_->struct_field_offset(type, static_cast<uint32_t>(n));
+                type = t.fields[static_cast<size_t>(n)];
+                continue;
+            }
+            if (i > 1) {
+                if (t.kind != TypeKind::Array && t.kind != TypeKind::Vector) return false;
+                type = t.elem_type;
+            }
+            const uint32_t align = std::max(1u, cur_mod_->type_align_bytes(type));
+            byte += n * static_cast<int64_t>((cur_mod_->type_size_bytes(type) + align - 1u) / align * align);
+        }
+        return true;
+    }
+    struct TableAddress { uint32_t at, table; int64_t byte; };
+    // The addresses in a first value, `at` its bytes. False if one is not that of a constant table.
+    bool addresses_in(uint32_t val_id, uint32_t at, std::vector<TableAddress> &out) const {
+        const AirConstant *c = cur_mod_->lookup_constant(nullptr, val_id);
+        const uint32_t tid = c ? c->type_id : 0u;
+        if (c && c->kind != ValueKind::ConstExprGep && c->kind != ValueKind::ConstExprCast) {
+            if (c->kind != ValueKind::ConstAggregate || tid >= cur_mod_->types.size()) return true;
+            const AirType &t = cur_mod_->types[tid];
+            for (size_t i = 0; i < c->elems.size(); ++i) {
+                const uint32_t place = t.kind == TypeKind::Struct ? cur_mod_->struct_field_offset(tid, static_cast<uint32_t>(i)) // As flatten_const_to_words()
+                                                                  : static_cast<uint32_t>(i) * cur_mod_->type_size_bytes(t.elem_type);
+                if (!addresses_in(c->elems[i], at + place, out)) return false;
+            }
+            return true;
+        }
+        TableAddress a{at, 0u, 0};
+        uint32_t type = 0u;
+        if (!address_in_table(val_id, a.table, a.byte, type)) return false;
+        out.push_back(a);
+        return true;
+    }
+    // The tables of this module that are connected by addresses. A group with an address of anything else is left out.
+    std::vector<TableGroup> &table_groups() {
+        auto [it, first] = table_groups_.try_emplace(cur_mod_);
+        if (!first) return it->second;
+        std::map<uint32_t, uint32_t> group; // By table: another of the same group, or itself
+        std::set<uint32_t> bad, connected;
+        const auto root = [&](uint32_t t) {
+            while (group.try_emplace(t, t).first->second != t) t = group[t];
+            return t;
+        };
+        for (const AirGlobalVar &gv : cur_mod_->globals) {
+            if (!is_constant_table(gv)) continue;
+            std::vector<TableAddress> addresses;
+            if (!addresses_in(gv.init_val_id - 1u, 0u, addresses)) bad.insert(gv.value_id);
+            for (const TableAddress &a : addresses) {
+                connected.insert({gv.value_id, a.table});
+                group[root(a.table)] = root(gv.value_id);
+            }
+        }
+        std::set<uint32_t> bad_roots;
+        for (uint32_t t : bad) bad_roots.insert(root(t));
+        std::map<uint32_t, TableGroup> groups;
+        std::map<uint32_t, uint32_t> size;
+        for (uint32_t t : connected) {
+            if (bad_roots.count(root(t))) continue;
+            uint32_t &end = size.try_emplace(root(t), 16u).first->second;
+            groups[root(t)].places[t] = end;
+            end = (end + std::max(4u, cur_mod_->type_size_bytes(cur_mod_->lookup_global(t)->value_type_id)) + 15u) & ~15u;
+        }
+        for (auto &[r, g] : groups) it->second.push_back(std::move(g));
+        return it->second;
+    }
+    // The array with all tables of the group.
+    nir_variable *table_array(TableGroup &g) {
+        if (g.var) return g.var;
+        const auto &[last, last_place] = *std::max_element(g.places.begin(), g.places.end(), [](const auto &a, const auto &b) { return a.second < b.second; });
+        std::vector<uint32_t> words((last_place + std::max(4u, cur_mod_->type_size_bytes(cur_mod_->lookup_global(last)->value_type_id)) + 3u) / 4u, 0u);
+        for (const auto &[table, place] : g.places) {
+            const uint32_t init = cur_mod_->lookup_global(table)->init_val_id - 1u;
+            if (const AirConstant *c = cur_mod_->lookup_constant(nullptr, init)) flatten_const_to_words(*c, words, place);
+            std::vector<TableAddress> addresses;
+            addresses_in(init, place, addresses);
+            for (const TableAddress &a : addresses) if (a.at / 4u < words.size()) words[a.at / 4u] = g.places.at(a.table) + static_cast<uint32_t>(a.byte);
+        }
+        g.var = constant_array(std::move(words), true);
+        tables_with_addresses_.insert(g.var);
+        return g.var;
+    }
+
     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
         if (fc_it != cur_mod_->global_to_fc_index.end()) {
@@ -5040,26 +5169,19 @@ private:
         pr.kind = PtrKind::ConstGlobalData;
         pr.pointee_tid = gv.value_type_id;
         pr.byte_offset = nir_imm_int(&b_, 0);
-        const uint32_t total_bytes = std::max(4u, cur_mod_->type_size_bytes(gv.value_type_id));
-        const uint32_t nwords = (total_bytes + 3u) / 4u;
-        nir_variable *var = create_temp_var(glsl_array_type(glsl_uint_type(), nwords, 0), "cglob");
-        pr.local_var = var;
         pr.local_elem_stride = 4;
-        std::vector<uint32_t> words(nwords, 0);
-        if (gv.init_val_id > 0) {
-            const AirConstant *ic = cur_mod_->lookup_constant(nullptr, gv.init_val_id - 1u);
-            if (ic) {
-                flatten_const_to_words(*ic, words, 0);
-                nir_cursor saved = b_.cursor;
-                b_.cursor = nir_before_impl(b_.impl);
-                for (uint32_t wi = 0; wi < nwords; ++wi) {
-                    nir_deref_instr *d = nir_build_deref_array_imm(&b_, nir_build_deref_var(&b_, var), wi);
-                    nir_store_deref(&b_, d, nir_imm_int(&b_, static_cast<int>(words[wi])), 1);
-                }
-                b_.cursor = saved;
-            }
+        for (TableGroup &g : table_groups()) {
+            auto place = g.places.find(val_id);
+            if (place == g.places.end()) continue;
+            pr.local_var = table_array(g);
+            pr.byte_offset = nir_imm_int(&b_, static_cast<int>(place->second)); // Not kept: it belongs to this place in the program
+            return pr;
         }
-        const_global_shadow_[var] = std::move(words);
+        const uint32_t total_bytes = std::max(4u, cur_mod_->type_size_bytes(gv.value_type_id));
+        std::vector<uint32_t> words((total_bytes + 3u) / 4u, 0);
+        const AirConstant *ic = gv.init_val_id > 0 ? cur_mod_->lookup_constant(nullptr, gv.init_val_id - 1u) : nullptr;
+        if (ic) flatten_const_to_words(*ic, words, 0);
+        pr.local_var = constant_array(std::move(words), ic != nullptr);
         const_global_ptrs_[gkey] = pr;
         return pr;
     }
@@ -5867,6 +5989,25 @@ private:
                 idx.align_offset = 0;
                 nir_def *pair = _nir_build_load_shared(&b_, 2, 32, sh_off, idx);
                 va64 = nir_pack_64_2x32(&b_, pair);
+            }
+            if (ptr.kind == PtrKind::ConstGlobalData && tables_with_addresses_.count(ptr.local_var)) {
+                nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+                nir_def *place = try_fold_const_global_load(ptr.local_var, off, raw_int_type(32u));
+                if (!place) place = load_from_word_array(ptr.local_var, off, raw_int_type(32u));
+                uint64_t known = 0;
+                out.is_ptr = true;
+                if (eval_const_u64(place, known) && known == 0) {
+                    out = make_zero_val(res_tid);
+                    out.ptr.is_null_or_dead_const = true;
+                    return true;
+                }
+                out.ptr = PointerRef{};
+                out.ptr.kind = PtrKind::ConstGlobalData;
+                out.ptr.local_var = ptr.local_var;
+                out.ptr.pointee_tid = cur_mod_->types[res_tid].elem_type;
+                out.ptr.byte_offset = place;
+                if (!eval_const_u64(place, known)) out.ptr.null_tex_cond = nir_ieq_imm(&b_, place, 0);
+                return true;
             }
             if (va64) {
                 out.is_ptr = true;

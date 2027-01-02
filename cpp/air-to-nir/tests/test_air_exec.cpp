@@ -1620,6 +1620,93 @@ void test_overlapping_moves() {
     });
 }
 
+// Constant tables that hold the addresses of others:
+//   struct Shape { uint count; constant uint *points; constant Shape *next; };
+//   constant uint line[] = {5, 6}, square[] = {11, 12, 13, 14};
+//   constant Shape shapes[] = {{2, line, shapes + 1}, {3, square + 1, nullptr}, {0, nullptr, nullptr}};
+void test_addresses_in_tables() {
+    constexpr uint32_t n = 12;
+    std::vector<uint32_t> which(n), point(n);
+    for (uint32_t i = 0; i < n; ++i) which[i] = i % 3, point[i] = i / 3 % 2;
+    struct Tables { uint32_t shape, shapes, all; };
+    const auto tables = [](Kernel &q) {
+        const uint32_t to_word = q.pointer_to(q.type(I32), 2), to_any = q.pointer_to(q.type(I8), 2);
+        Tables t{};
+        t.shape = q.structure_type({q.type(I32), to_word, to_any});
+        t.shapes = q.array_of(t.shape, 3);
+        const auto words = [&](const std::vector<uint32_t> &v) {
+            return [&q, v](ModBuilder &m) {
+                Kernel::Values e;
+                for (uint32_t x : v) e.push_back(q.constant(I32, x));
+                return m.add_const_agg(q.array_of(q.type(I32), static_cast<uint32_t>(v.size())), e);
+            };
+        };
+        const uint32_t line = q.global("line", q.array_of(q.type(I32), 2), 2, words({5, 6})), square = q.global("square", q.array_of(q.type(I32), 4), 2, words({11, 12, 13, 14}));
+        AirConstant *to_itself = nullptr; // The table has no number yet while its first value is made
+        t.all = q.global("shapes", t.shapes, 2, [&](ModBuilder &m) {
+            const uint32_t zero = q.constant(I32, 0), one = q.constant(I32, 1);
+            const uint32_t next = m.add_const_gep(to_any, t.shapes, {line, zero, one});
+            const size_t at = m.mod.constants.size() - 1;
+            const uint32_t first = m.add_const_agg(t.shape, {q.constant(I32, 2), m.add_const_gep(to_word, q.array_of(q.type(I32), 2), {line, zero, zero}), next});
+            const uint32_t second = m.add_const_agg(t.shape, {q.constant(I32, 3), m.add_const_gep(to_word, q.array_of(q.type(I32), 4), {square, zero, one}), q.null(to_any)});
+            const uint32_t all = m.add_const_agg(t.shapes, {first, second, q.null(t.shape)});
+            to_itself = &m.mod.constants[at];
+            return all;
+        });
+        if (to_itself) to_itself->elems[0] = t.all;
+        return t;
+    };
+    guarded("addresses in constant tables", [&] {
+        Kernel k;
+        const std::vector<Bytes> r = k.run({I32, I32}, {to_bytes(which), to_bytes(point)}, {I32, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const Tables t = tables(q);
+            const uint32_t zero = q.constant(I32, 0), one = q.constant(I32, 1), to_word = q.pointer_to(q.type(I32), 2);
+            // shapes[1].points[1], all known, and shapes[which].count ? shapes[which].points[point] : 0
+            const uint32_t fixed = q.load_pointer(to_word, q.element(t.shapes, t.all, {zero, one, one}, to_word, 2));
+            const uint32_t known = q.load(I32, q.element(q.type(I32), fixed, {one}, q.type(I32), 2), 4);
+            const uint32_t own = q.element(t.shapes, t.all, {zero, v[0]}, t.shape, 2);
+            const uint32_t count = q.load(I32, q.element(t.shape, own, {zero, zero}, q.type(I32), 2), 4);
+            const uint32_t read = q.block(), done = q.block();
+            q.branch(q.op(InstKind::Cmp, 33, I1, {count, zero}), read, done); // ne
+            q.at(read);
+            const uint32_t points = q.load_pointer(to_word, q.element(t.shape, own, {zero, one}, to_word, 2));
+            const uint32_t p = q.load(I32, q.element(q.type(I32), points, {v[1]}, q.type(I32), 2), 4);
+            q.branch(done);
+            q.at(done);
+            return Kernel::Values{known, q.phi(I32, {{zero, 0}, {p, read}})};
+        });
+        // for (s = shapes[which].next; s; s = s->next) sum += s->count; and the words of the shape as a whole
+        Kernel k2;
+        const std::vector<Bytes> r2 = k2.run({I32, I32}, {to_bytes(which), to_bytes(point)}, {I32, I32, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const Tables t = tables(q);
+            const uint32_t zero = q.constant(I32, 0), one = q.constant(I32, 1), to_word = q.pointer_to(q.type(I32), 2), to_any = q.pointer_to(q.type(I8), 2);
+            const auto next_of = [&](uint32_t s) { return q.load_pointer(to_any, q.element(t.shape, s, {zero, q.constant(I32, 2)}, to_any, 2)); };
+            const uint32_t start = q.element(t.shapes, t.all, {zero, v[0]}, t.shape, 2);
+            const uint32_t whole = q.load_pointer(t.shape, start), count = q.extract_at(whole, {0}, I32);
+            const uint32_t has_points = q.op(InstKind::Cmp, 33, I1, {q.extract_as(whole, {1}, to_word), q.null(to_word)});
+            const uint32_t first = next_of(start), head = q.block(), each = q.block(), done = q.block();
+            q.branch(head);
+            q.at(head);
+            const uint32_t s = q.phi(to_any, {{first, 0}, {first, each}}), sum = q.phi(I32, {{zero, 0}, {zero, each}});
+            q.branch(q.op(InstKind::Cmp, 32, I1, {s, q.null(to_any)}), done, each);
+            q.at(each);
+            const uint32_t more = q.bin(0, I32, sum, q.load(I32, s, 8));
+            q.set_phi(s, 1, next_of(s));
+            q.set_phi(sum, 1, more);
+            q.branch(head);
+            q.at(done);
+            return Kernel::Values{sum, count, q.op(InstKind::Select, 0, I32, {has_points, one, zero})};
+        });
+        Check ok_list("a list through constant tables");
+        const std::vector<uint32_t> sum = from_bytes<uint32_t>(r2[0]), count = from_bytes<uint32_t>(r2[1]), has = from_bytes<uint32_t>(r2[2]);
+        for (uint32_t i = 0; i < n; ++i) ok_list(sum[i] == (which[i] ? 0u : 3u) && count[i] == (which[i] == 2 ? 0 : which[i] + 2) && has[i] == (which[i] < 2), std::to_string(sum[i]) + ", " + std::to_string(count[i]) + ", " + std::to_string(has[i]));
+        Check ok("addresses in constant tables");
+        const std::vector<uint32_t> known = from_bytes<uint32_t>(r[0]), got = from_bytes<uint32_t>(r[1]);
+        const uint32_t want[3][2] = {{5, 6}, {12, 13}, {0, 0}};
+        for (uint32_t i = 0; i < n; ++i) ok(known[i] == 13 && got[i] == want[which[i]][point[i]], "shape " + std::to_string(which[i]) + ", point " + std::to_string(point[i]) + " gave " + std::to_string(known[i]) + ", " + std::to_string(got[i]));
+    });
+}
+
 // The interpolation of an Adreno makes a NaN of an infinity; Metal's gives the largest number of its sign.
 void test_infinite_outputs() {
     const std::vector<float> x = {1.5f, INFINITY, -INFINITY, 0.0f, -0.0f, 0x1.fffffep127f, -0x1.fffffep127f, 0x1p-126f, -7.25f, NAN};
@@ -2117,7 +2204,7 @@ int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char *, void (*)()> tests[] = {{"integers", test_integers}, {"Metal's integer functions", test_metal_integers},
                                                               {"exact floating point", test_exact_floats}, {"precise math", test_precise_math}, {"fast math", test_fast_math}, {"fast fma", test_fast_fma}, {"half math", test_half_math}, {"bfloat", test_bfloat},
-                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
+                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"addresses in tables", test_addresses_in_tables}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
     for (const auto &[name, test] : tests) {
         if (std::string(name).find(only) == std::string::npos) continue;
         const int before = failures, first = checks;

@@ -103,6 +103,20 @@ struct ModBuilder {
         return vid;
     }
 
+    uint32_t add_const_gep(uint32_t tid, uint32_t source_tid, std::vector<uint32_t> base_and_indices) {
+        AirConstant c;
+        c.kind = ValueKind::ConstExprGep;
+        c.type_id = tid;
+        c.gep_src_type = source_tid;
+        c.gep_inbounds = true;
+        c.elems = std::move(base_and_indices);
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstExprGep, tid, cidx});
+        return vid;
+    }
+
     uint32_t add_global(const std::string &name, uint32_t val_tid, uint32_t addr_space, uint32_t init_vid_plus1 = 0) {
         const uint32_t p_tid = t_ptr(val_tid, addr_space);
         const uint32_t gidx = static_cast<uint32_t>(mod.globals.size());

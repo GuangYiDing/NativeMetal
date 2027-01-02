@@ -201,6 +201,14 @@ public:
         e.indices = fields;
         return emit(e);
     }
+    uint32_t extract_as(uint32_t from, const Values &fields, uint32_t type_id) {
+        AirInst e{};
+        e.kind = InstKind::ExtractValue;
+        e.type_id = type_id;
+        e.operands = {from};
+        e.indices = fields;
+        return emit(e);
+    }
     uint32_t op(InstKind kind, uint32_t opcode, Type ret, const Values &args, uint32_t flags = 0) {
         AirInst i{};
         i.kind = kind;
@@ -268,6 +276,40 @@ public:
         g.aux_type_id = type(I8);
         g.operands = {ptr, byte_offset};
         return emit(g);
+    }
+    // The address that LLVM's getelementptr with these indices gives; `source` is the type that the first one counts.
+    uint32_t element(uint32_t source, uint32_t ptr, const Values &indices, uint32_t pointee, uint32_t address_space) {
+        AirInst g{};
+        g.kind = InstKind::Gep;
+        g.type_id = pointer_to(pointee, address_space);
+        g.aux_type_id = source;
+        g.operands = {ptr};
+        g.operands.insert(g.operands.end(), indices.begin(), indices.end());
+        return emit(g);
+    }
+    uint32_t array_of(uint32_t type_id, uint32_t n) {
+        const auto key = std::make_pair(type_id, n);
+        auto it = arrays_.find(key);
+        return it != arrays_.end() ? it->second : arrays_[key] = mb_->t_arr(type_id, n);
+    }
+    uint32_t pointer_to(uint32_t type_id, uint32_t address_space) {
+        const auto key = std::make_pair(type_id, address_space);
+        auto it = pointers_to_.find(key);
+        return it != pointers_to_.end() ? it->second : pointers_to_[key] = mb_->t_ptr(type_id, address_space);
+    }
+    uint32_t local_of(uint32_t type_id) {
+        AirInst a{};
+        a.kind = InstKind::Alloca;
+        a.type_id = pointer_to(type_id, 0);
+        a.aux_type_id = type_id;
+        return emit(a);
+    }
+    // A variable of the module; `make` is called once and gives its first value.
+    uint32_t global(const std::string &name, uint32_t type_id, uint32_t address_space, const std::function<uint32_t(ModBuilder &)> &make) {
+        auto it = globals_.find(name);
+        if (it != globals_.end()) return it->second;
+        const uint32_t first = make ? make(*mb_) + 1 : 0;
+        return globals_[name] = mb_->add_global(name, type_id, address_space, first);
     }
     uint32_t load(Type t, uint32_t ptr, uint32_t align = 0) {
         AirInst l{};
@@ -480,6 +522,8 @@ private:
     std::map<std::string, uint32_t> callees_;
     std::map<std::pair<Type, Type>, uint32_t> pairs_;
     std::map<Values, uint32_t> structs_;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> arrays_, pointers_to_;
+    std::map<std::string, uint32_t> globals_;
     std::map<uint32_t, uint32_t> nulls_;
     Values params_;
     AirEntryPointMeta entry_;
@@ -508,6 +552,9 @@ private:
         callees_.clear();
         pairs_.clear();
         structs_.clear();
+        arrays_.clear();
+        pointers_to_.clear();
+        globals_.clear();
         nulls_.clear();
         void_ = mb_->t_void();
     }
