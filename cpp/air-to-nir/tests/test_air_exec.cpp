@@ -650,7 +650,26 @@ void test_fast_fma() {
     });
 }
 
+// Whole numbers have whole powers: MLX expects the gradient of x**2 to the last bit.
+void test_whole_powers() {
+    guarded("whole powers", [] {
+        std::vector<float> x(kFloats, 1.0f), y(kFloats, 1.0f);
+        uint32_t n = 0;
+        for (int e = -3; e <= 8; ++e) for (int b = -200; b <= 200; ++b) if (b && std::fabs(std::pow(static_cast<double>(b), e)) <= 0x1p24) x[n] = static_cast<float>(b), y[n++] = static_cast<float>(e);
+        for (const char *name : {"pow", "powr"}) {
+            const std::vector<float> r = run_float(name, 2, {x, y});
+            Check ok(std::string("whole powers of ") + name);
+            for (uint32_t i = 0; i < n; ++i) {
+                if (name[3] == 'r' && x[i] < 0) continue;
+                const float want = static_cast<float>(powl(x[i], y[i]));
+                ok(y[i] < 0 || r[i] == want, show(x[i]) + ", " + show(y[i]) + " gave " + show(r[i]) + ", expected " + show(want));
+            }
+        }
+    });
+}
+
 void test_precise_math() {
+    test_whole_powers();
     const std::vector<MathFn> all = math_functions();
     for (size_t n = 0; n < all.size(); ++n) guarded(all[n].name, [&] {
         const MathFn &f = all[n];
@@ -1036,7 +1055,14 @@ void test_group_values(const Shape &shape, const std::string &op, Type t, bool i
                     int64_t from = what == "shuffle" || what == "broadcast" ? n : what == "shuffle_xor" ? me ^ n : what == "shuffle_down" ? me + n : what == "shuffle_up" ? me - n
                                  : what == "shuffle_rotate_down" ? (me + n) % size : what == "shuffle_rotate_up" ? (me + size - n) % size : -1;
                     if (first) { from = size; at.each([&](uint32_t l) { from = std::min<int64_t>(from, l); }); }
-                    if (!at.has(from)) continue; // Undefined
+                    if (!at.has(from)) {
+                        // Metal leaves it open beyond the last thread. MLX's argmin and argmax rely on some thread's value there, not on what a register holds
+                        const uint64_t got = element(r, one, size_t(i) * t.bytes() / one.bytes() + c);
+                        bool somebodys = (from >= 0 && from < size) || !at.has((from + size) % size);
+                        at.each([&](uint32_t l) { somebodys |= got == value(x, l); });
+                        ok(somebodys, "thread " + std::to_string(i) + " gave " + hex(got) + ", which nobody has");
+                        continue;
+                    }
                     want = value(x, from);
                 }
                 const uint64_t got = element(r, one, size_t(i) * t.bytes() / one.bytes() + c);
@@ -1617,6 +1643,79 @@ void test_overlapping_moves() {
         Check ok("memmove of " + std::to_string(bytes) + " bytes by " + std::to_string(shift) + (in_buffer ? " in a buffer" : " in a variable"));
         const std::vector<uint32_t> got = from_bytes<uint32_t>(after[0]);
         for (uint32_t i = 0; i < words; ++i) ok(got[i] == want[i], "word " + std::to_string(i) + " is " + std::to_string(got[i]) + ", expected " + std::to_string(want[i]));
+    });
+}
+
+// An index into a vector is only an address: OpenGL's shaders name every float of a uniform block as an element of the vector that the
+// block begins with, and MLX counts through all lanes of an array of vectors.
+void test_lanes_as_addresses() {
+    constexpr uint32_t n = 16;
+    std::vector<uint32_t> words(n), at(n);
+    std::vector<float> floats(n);
+    for (uint32_t i = 0; i < n; ++i) words[i] = 100 + i, floats[i] = 1.5f + static_cast<float>(i), at[i] = i * 5 % n;
+    guarded("past the end of a vector in a buffer", [&] {
+        Kernel k;
+        const std::vector<Bytes> r = k.run({I32, I32}, {to_bytes(words), to_bytes(at)}, {I32, I32, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const auto lane = [&](uint32_t vector, uint32_t i) { return q.load(I32, q.element(q.type(I32.of(4)), q.buffer(0), {vector, i}, q.type(I32), 1), 4); };
+            const uint32_t zero = q.constant(I64, 0);
+            return Kernel::Values{lane(zero, q.constant(I64, 9)), lane(zero, q.cast(1, I64, v[1])), lane(q.constant(I64, 1), q.constant(I64, 6))};
+        });
+        Check ok("past the end of a vector in a buffer");
+        const std::vector<uint32_t> nine = from_bytes<uint32_t>(r[0]), own = from_bytes<uint32_t>(r[1]), second = from_bytes<uint32_t>(r[2]);
+        for (uint32_t i = 0; i < n; ++i) ok(nine[i] == 109 && own[i] == 100 + at[i] && second[i] == 110, std::to_string(nine[i]) + ", " + std::to_string(own[i]) + ", " + std::to_string(second[i]));
+    });
+    // [2 x <2 x float>] has 4 floats. Every one gets 1 more, counted through with one index; the last with a constant one.
+    for (const char *where : {"a variable", "threadgroup memory"}) guarded(where, [&] {
+        const bool shared = where[0] == 't';
+        const Type pair = F32.of(2);
+        Kernel k;
+        k.workgroup = 1;
+        const std::vector<Bytes> r = k.run({pair, pair}, {to_bytes(floats), to_bytes(std::vector<float>(floats.rbegin(), floats.rend()))}, {pair, pair, F32}, n / 2, [&](Kernel &q, const Kernel::Values &v) {
+            const uint32_t space = shared ? 3 : 0, tiles = q.array_of(q.type(pair), 2), zero = q.constant(I32, 0), one = q.constant(I32, 1);
+            const uint32_t x = shared ? q.global("tiles", tiles, 3, nullptr) : q.local_of(tiles);
+            const uint32_t low = q.element(tiles, x, {zero, zero}, q.type(pair), space), high = q.element(tiles, x, {zero, one}, q.type(pair), space);
+            q.store(low, v[0], 8);
+            q.store(high, v[1], 8);
+            const uint32_t each = q.block(), done = q.block();
+            q.branch(each);
+            q.at(each);
+            const uint32_t i = q.phi(I32, {{zero, 0}, {zero, each}});
+            const uint32_t lane = q.element(tiles, x, {zero, zero, i}, q.type(F32), space);
+            q.store(lane, q.bin(0, F32, q.load(F32, lane, 4), q.constant(F32, std::bit_cast<uint32_t>(1.0f))), 4);
+            const uint32_t next = q.bin(0, I32, i, one);
+            q.set_phi(i, 1, next);
+            q.branch(q.op(InstKind::Cmp, 36, I1, {next, q.constant(I32, 4)}), each, done); // ult
+            q.at(done);
+            return Kernel::Values{q.load(pair, low, 8), q.load(pair, high, 8), q.load(F32, q.element(tiles, x, {zero, zero, q.constant(I32, 3)}, q.type(F32), space), 4)};
+        });
+        Check ok(std::string("lanes of an array of vectors in ") + where);
+        const std::vector<float> low = from_bytes<float>(r[0]), high = from_bytes<float>(r[1]), last = from_bytes<float>(r[2]);
+        for (uint32_t i = 0; i < n; ++i) ok(low[i] == floats[i] + 1 && high[i] == floats[n - 1 - i] + 1 && last[i / 2] == floats[n - 1 - (i | 1)] + 1, "lane " + std::to_string(i) + ": " + show(low[i]) + ", " + show(high[i]) + ", " + show(last[i / 2]));
+    });
+    // Words read out of vectors of three halves, which are eight bytes each.
+    for (const char *where : {"a variable", "threadgroup memory"}) guarded(where, [&] {
+        const bool shared = where[0] == 't';
+        const Type three = F16.of(3);
+        std::vector<uint16_t> halves(4 * n);
+        for (uint32_t i = 0; i < halves.size(); ++i) halves[i] = static_cast<uint16_t>(0x3c00 + 37 * i);
+        Kernel k;
+        k.workgroup = 1;
+        const std::vector<Bytes> r = k.run({three, I32}, {to_bytes(halves), to_bytes(at)}, {I32, I16, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            const uint32_t space = shared ? 3 : 0, held = q.array_of(q.type(three), 2), zero = q.constant(I32, 0), one = q.constant(I32, 1);
+            const uint32_t x = shared ? q.global("halves", held, 3, nullptr) : q.local_of(held);
+            const uint32_t second = q.element(held, x, {zero, one}, q.type(three), space);
+            q.store(q.element(held, x, {zero, zero}, q.type(three), space), v[0], 8);
+            q.store(second, v[0], 8);
+            const uint32_t either = q.element(held, x, {zero, q.bin(10, I32, v[1], one)}, q.type(three), space);
+            return Kernel::Values{q.load(I32, second, 8), q.load(I16, q.gep(I16, second, q.constant(I32, 4), space), 4), q.load(I32, either, 8)};
+        });
+        Check ok(std::string("words of three halves in ") + where);
+        const std::vector<uint32_t> first = from_bytes<uint32_t>(r[0]), either = from_bytes<uint32_t>(r[2]);
+        const std::vector<uint16_t> third = from_bytes<uint16_t>(r[1]);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t want = halves[4 * i] | uint32_t(halves[4 * i + 1]) << 16;
+            ok(first[i] == want && either[i] == want && third[i] == halves[4 * i + 2], hex(first[i]) + ", " + hex(third[i]) + ", " + hex(either[i]) + ", expected " + hex(want));
+        }
     });
 }
 
@@ -2204,7 +2303,7 @@ int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char *, void (*)()> tests[] = {{"integers", test_integers}, {"Metal's integer functions", test_metal_integers},
                                                               {"exact floating point", test_exact_floats}, {"precise math", test_precise_math}, {"fast math", test_fast_math}, {"fast fma", test_fast_fma}, {"half math", test_half_math}, {"bfloat", test_bfloat},
-                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"addresses in tables", test_addresses_in_tables}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
+                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"lanes as addresses", test_lanes_as_addresses}, {"addresses in tables", test_addresses_in_tables}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
     for (const auto &[name, test] : tests) {
         if (std::string(name).find(only) == std::string::npos) continue;
         const int before = failures, first = checks;
