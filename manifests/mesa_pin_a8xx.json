@@ -287,6 +287,11 @@
       "kind": "nm-native",
       "merge_request": null,
       "notes": "Mark non-preamble loop-body nir_op_fmad/nir_op_ffma divergent so scalar-ALU Adreno GPUs keep vector mad.f32/mad.f16 on VALU instead of expanding to 1-wide SALU mul.f+add.f; rollback via NM_IR3_ALLOW_SALU_LOOP_FMAD=1"
+    },
+    {
+      "patch": "patches/0018-ir3-repeat-group-with-a-shared-first-register.patch",
+      "kind": "nm-native",
+      "merge_request": null
     }
   ]
 }
