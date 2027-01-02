@@ -28739,6 +28739,12 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
     (void)[_argBuffer contents];
 }
 
+// For an object of another driver and an offset behind its buffer: the null handle. What the slot held before would pass for a bound object.
+- (void)_writeNullForInvalid:(const char *)what kind:(uint32_t)kind atIndex:(NSUInteger)index {
+    nm_v2_oslog_err("argument encoder: %s atIndex=%lu (null handle written)", what, (unsigned long)index);
+    [self _writeHandle:0ULL expectedKind:kind atIndex:index];
+}
+
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     static const bool sLogArgBufStats = []() {
         const char *e = getenv("NM_LOG_ARGBUF_STATS");
@@ -28759,9 +28765,15 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufBuffer atIndex:index];
         return;
     }
-    if (![(id)buffer isKindOfClass:[NMV2Buffer class]]) return;
+    if (![(id)buffer isKindOfClass:[NMV2Buffer class]]) {
+        [self _writeNullForInvalid:"buffer of another driver" kind:kNMV2ArgBufBuffer atIndex:index];
+        return;
+    }
     NMV2Buffer *nb = (NMV2Buffer *)buffer;
-    if (offset > nb->_length) return;
+    if (offset > nb->_length) {
+        [self _writeNullForInvalid:"offset behind the buffer" kind:kNMV2ArgBufBuffer atIndex:index];
+        return;
+    }
     [self _writeHandle:(nb->_res.gpu_va + (uint64_t)offset) expectedKind:kNMV2ArgBufBuffer atIndex:index];
 }
 
@@ -28780,7 +28792,10 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufTexture atIndex:index];
         return;
     }
-    if (![(id)texture isKindOfClass:[NMV2Texture class]]) return;
+    if (![(id)texture isKindOfClass:[NMV2Texture class]]) {
+        [self _writeNullForInvalid:"texture of another driver" kind:kNMV2ArgBufTexture atIndex:index];
+        return;
+    }
     NMV2Texture *nt = (NMV2Texture *)texture;
     if (__builtin_expect(nt->_ycbcrSourceTex != nil, 0)) {
         nm_v2_refresh_ycbcr_rgb_texture(nt, nil);
@@ -28820,7 +28835,10 @@ static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTL
         [self _writeHandle:0ULL expectedKind:kNMV2ArgBufSampler atIndex:index];
         return;
     }
-    if (![(id)sampler isKindOfClass:[NMV2SamplerState class]]) return;
+    if (![(id)sampler isKindOfClass:[NMV2SamplerState class]]) {
+        [self _writeNullForInvalid:"sampler of another driver" kind:kNMV2ArgBufSampler atIndex:index];
+        return;
+    }
     const uint64_t rid = [(NMV2SamplerState *)sampler gpuResourceID]._impl;
     [self _writeHandle:rid expectedKind:kNMV2ArgBufSampler atIndex:index];
 }

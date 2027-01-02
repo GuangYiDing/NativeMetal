@@ -6085,6 +6085,16 @@ static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
     memcpy(cvals, base + 32, 16);
     assert(cvals[0] == 0x11223344u && cvals[3] == 0xDDEEFF00u);
     assert([enc constantDataAtIndex:99] == nullptr);
+    // An offset behind the buffer and an object that is not this driver's leave the null handle, not the one that stood there.
+    [enc setBuffer:dataBuf offset:257 atIndex:0];
+    [enc setTexture:(id<MTLTexture>)dataBuf atIndex:1];
+    [enc setSamplerState:(id<MTLSamplerState>)dataBuf atIndex:2];
+    uint64_t handles[3] = {1, 1, 1};
+    memcpy(handles, base, sizeof(handles));
+    assert(handles[0] == 0 && handles[1] == 0 && handles[2] == 0);
+    [enc setBuffer:dataBuf offset:256 atIndex:0]; // The end is allowed
+    memcpy(handles, base, 8);
+    assert(handles[0] == dataBuf.gpuAddress + 256);
     printf("PASS: Tier-2 MTLArgumentEncoder layout and handle/constant encoding green\n");
 }
 
