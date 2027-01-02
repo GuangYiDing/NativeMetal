@@ -17527,7 +17527,9 @@ static bool nm_v2_ycbcr_in_place_on(void) {
     return on;
 }
 // The two-plane texture gives Y', Cb, Cr; the format has Cr in red, Y' in green and Cb in blue (Turnip: fdl6_format_swiz).
+// On gen7 the descriptor's packer does this (format_default_swizzle in pm4-a740).
 static void nm_v2_ycbcr_code_order(uint8_t swizzle[4]) {
+    if (!nm_chip_is_gen8(nm_v2_desc_chip())) return;
     static const uint8_t kCodes[4] = {NM_A740_SWIZ_BLUE, NM_A740_SWIZ_RED, NM_A740_SWIZ_GREEN, NM_A740_SWIZ_ONE};
     for (int c = 0; c < 4; ++c) swizzle[c] = nm_v2_compose_tex_swizzle(swizzle[c], kCodes);
 }
@@ -43906,7 +43908,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             memcpy(slotPtr(tdSlot), sn.desc, sizeof(sn.desc));
             csMarkWritten(tdSlot);
             // The levels a shader writes one by one: a slot per level of any texture on gen8, one table on gen7.
-            (void)nm_v2_pack_texture_levels(_pipeline->_levelTextures, t, tex, poolBase);
+            if (const uint32_t first = nm_v2_pack_texture_levels(_pipeline->_levelTextures, t, tex, poolBase))
+                for (uint32_t n = 0; n < kNMV2LevelSlots; ++n) csMarkWritten(first + n);
             if (_pipeline->_mipWriteSlotCount > 0u && _pipeline->_mipWriteTexIndex == t) {
                 const uint32_t mips = tex->_hwDescMips ? tex->_hwDescMips
                                     : (uint32_t)(tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1u);
@@ -52824,7 +52827,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             // Preserve macOS 500..505 cached RGBA16F/RGBA8 wrapper (nm_v2_wrap_ycbcr_rgb_texture)
             // which drains WindowServer's _rtSubmitExecutor before CSC and caches by surfId;
             // keep upstream Turnip CSC for MTLPixelFormatInvalid (iOS 27 camera/CoreVideo).
-            if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+            if (bindBiPlanarYCbCr && !codesInPlace && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
                 const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
                 const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
                 const uint64_t logicalBytes = logicalBpr * alignedLogH;
@@ -53464,7 +53467,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
 
 #if NM_V2_HAS_AIR_COMPILER
-    if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+    if (bindBiPlanarYCbCr && !codesInPlace && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
         const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
         const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
         const uint64_t logicalBytes = logicalBpr * alignedLogH;

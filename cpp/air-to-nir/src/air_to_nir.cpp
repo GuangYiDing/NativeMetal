@@ -3164,7 +3164,7 @@ private:
         if (t.kind != TypeKind::Vector || t.count == 0 || t.count > 256) return false;
         const bool valid_w = (t.count == 1 || t.count == 2 || t.count == 3 ||
                               t.count == 4 || t.count == 8 || t.count == 16);
-        if (valid_w) return false;
+        if (valid_w || is_simdgroup_matrix_type(tid)) return false; // A lane holds its own two of a matrix's 64 (held_places)
         uint32_t enc = 1, ebs = 32;
         bool efp = false;
         return get_vec_info(t.elem_type, enc, ebs, efp);
@@ -9871,19 +9871,6 @@ private:
             else if (contains(op, "_and."))     rop = nir_op_iand;
             else if (contains(op, "_or."))      rop = nir_op_ior;
             else if (contains(op, "_xor."))     rop = nir_op_ixor;
-            if (!is_quad && func_uses_sgm_) {
-                // Virtual 32-lane simdgroup reduction on 64/128-lane Adreno wave:
-                // XOR masks {16, 8, 4, 2, 1} stay strictly within each 32-lane half-wave.
-                out.ssa = apply_per_comp(v, [&](nir_def *c) {
-                    nir_def *acc = c;
-                    for (uint32_t mask : {16u, 8u, 4u, 2u, 1u}) {
-                        nir_def *peer = _nir_build_shuffle_xor(&b_, acc, nir_imm_int(&b_, mask));
-                        acc = nir_build_alu2(&b_, rop, acc, peer);
-                    }
-                    return acc;
-                });
-                return true;
-            }
             struct _nir_reduce_indices ridx{};
             ridx.reduction_op = static_cast<unsigned>(rop);
             ridx.cluster_size = is_quad ? 4u : 0u;
@@ -9968,7 +9955,7 @@ private:
             nir_def *delta = as_u32(a2());
             nir_def *max_mod = is_quad
                                    ? nir_imm_int(&b_, 4)
-                                   : (func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_));
+                                   : thread_place(AirArgKind::ThreadsPerSimdgroup);
             nir_def *modulo = a3() ? nir_umin(&b_, as_u32(a3()), max_mod) : max_mod;
 
             uint64_t kd = 0, km = 0;
@@ -10149,37 +10136,22 @@ private:
         }
         if (starts_with(op, "air.get_simdgroup_size")) {
             meta_.uses_subgroups = true;
-            out.ssa = cast_sysval_to_type(
-                func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
-                inst.type_id);
+            out.ssa = cast_sysval_to_type(thread_place(AirArgKind::ThreadsPerSimdgroup), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_thread_index_in_simdgroup")) {
             meta_.uses_subgroups = true;
-            out.ssa = cast_sysval_to_type(
-                func_uses_sgm_ ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
-                               : nir_load_subgroup_invocation(&b_),
-                inst.type_id);
+            out.ssa = cast_sysval_to_type(thread_place(AirArgKind::ThreadIndexInSimdgroup), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_simdgroup_index_in_threadgroup")) {
             meta_.uses_subgroups = true;
-            out.ssa = cast_sysval_to_type(
-                func_uses_sgm_ ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
-                               : nir_load_subgroup_id(&b_),
-                inst.type_id);
+            out.ssa = cast_sysval_to_type(thread_place(AirArgKind::SimdgroupIndexInThreadgroup), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_simdgroups_per_threadgroup")) {
             meta_.uses_subgroups = true;
-            if (func_uses_sgm_) {
-                nir_def *wgs = nir_load_workgroup_size(&b_);
-                nir_def *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
-                                        nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
-                out.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, tot, 31), 5), inst.type_id);
-            } else {
-                out.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), inst.type_id);
-            }
+            out.ssa = cast_sysval_to_type(thread_place(AirArgKind::SimdgroupsPerThreadgroup), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_quadgroup_size")) {
@@ -10194,15 +10166,12 @@ private:
         }
         if (starts_with(op, "air.get_quadgroup_index_in_threadgroup")) {
             meta_.uses_subgroups = true;
-            out.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 2), inst.type_id);
+            out.ssa = cast_sysval_to_type(thread_place(AirArgKind::QuadgroupIndexInThreadgroup), inst.type_id);
             return true;
         }
         if (starts_with(op, "air.get_quadgroups_per_threadgroup")) {
             meta_.uses_subgroups = true;
-            nir_def *wgs = nir_load_workgroup_size(&b_);
-            nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, wgs, 0), nir_channel(&b_, wgs, 1)),
-                                  nir_channel(&b_, wgs, 2));
-            out.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), inst.type_id);
+            out.ssa = cast_sysval_to_type(thread_place(AirArgKind::QuadgroupsPerThreadgroup), inst.type_id);
             return true;
         }
         // 5. Quad broadcast & shuffles (WebGPU quadSwap* / Dawn-Metal)

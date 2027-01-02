@@ -832,7 +832,8 @@ constexpr Shape kShapes[] = {{NM_AIR_CHIP_ADRENO_829, 64, 32}, {NM_AIR_CHIP_ADRE
 std::string show(const Shape &s) { return "wave " + std::to_string(s.wave) + ", threadgroup " + std::to_string(s.workgroup); }
 
 // Every SIMD-group multiplies its own 8 x 8 matrices: R = (A * B + C) * k + D, D with the group's number on its diagonal.
-template <class T> void test_matrix(const Shape &shape, Type elem) {
+// Without C it is simdgroup_multiply(A, B), which Metal's compiler writes as an accumulation onto the constant zero.
+template <class T> void test_matrix(const Shape &shape, Type elem, bool with_c) {
     guarded("simdgroup_matrix", [&] {
         const Type m = elem.of(64), at{Scalar::Int, 64, 2};
         const bool brain = elem.s == Scalar::BF16;
@@ -863,7 +864,7 @@ template <class T> void test_matrix(const Shape &shape, Type elem) {
             const uint32_t stride = pair_of(q.constant(I64, 1), q.constant(I64, 8));
             const uint32_t origin = pair_of(q.constant(I64, 0), q.bin(2, I64, q.cast(1, I64, v[4]), q.constant(I64, 8))); // 8 rows per group
             const auto load = [&](uint32_t n) { return q.call(fn + "load." + mat + mem, q.type(m), {q.gep(p, q.buffer(n), q.constant(I64, 0), 1), size, stride, origin}, {I64, at, at, at}, 0); };
-            const uint32_t sum = q.call(fn + "multiply_accumulate." + mat + "." + mat + "." + mat + "." + mat, m, {load(0), load(1), load(2)}, {m, m, m});
+            const uint32_t sum = q.call(fn + "multiply_accumulate." + mat + "." + mat + "." + mat + "." + mat, m, {load(0), load(1), with_c ? load(2) : q.constant(m, 0)}, {m, m, m});
             const uint32_t factor = q.constant(p, brain ? 0x4040 : elem.bits == 16 ? 0x4200 : 0x40400000); // 3
             const uint32_t splat = q.op(InstKind::ShuffleVector, 0, m, {q.op(InstKind::InsertElement, 0, m, {q.constant(m, 0), factor, q.constant(I32, 0)}), q.constant(m, 0), q.constant(I32.of(64), 0)});
             const uint32_t diagonal = q.call(fn + "init_diag." + mat + "." + lane, m, {q.cast(5, p, v[4])}, {p});
@@ -873,11 +874,11 @@ template <class T> void test_matrix(const Shape &shape, Type elem) {
             return Kernel::Values{q.constant(I32, 0)};
         }, &after);
         const std::vector<T> got = from_bytes<T>(after[3]);
-        Check ok("simdgroup_matrix of " + std::string(brain ? "bfloat" : elem.bits == 16 ? "half" : "float") + ", " + show(shape));
+        Check ok("simdgroup_matrix of " + std::string(brain ? "bfloat" : elem.bits == 16 ? "half" : "float") + (with_c ? "" : ", product alone") + ", " + show(shape));
         const auto rounded = [&](float x) { return brain ? nearest_bfloat(x) : x; }; // The numbers are too small for half to round them
         for (uint32_t i = 0; i < floats; ++i) {
             const uint32_t n = i / 64 * 64, row = i % 64 / 8, col = i % 8;
-            float want = c[i];
+            float want = with_c ? c[i] : 0.0f;
             for (uint32_t j = 0; j < 8; ++j) want += a[n + row * 8 + j] * b[n + j * 8 + col];
             want = rounded(rounded(rounded(want) * 3) + (row == col ? static_cast<float>(i / 64) : 0.0f));
             float r = 0;
@@ -1113,8 +1114,9 @@ void test_group_places(const Shape &shape) {
 
 // A grid that is not whole threadgroups: those at its far edges have fewer threads. The expected values follow the definitions of the
 // Metal Shading Language Specification, "Attributes for Kernel Function Input Arguments".
-void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group) {
-    const std::string name = "grid of " + std::to_string(grid[0]) + " x " + std::to_string(grid[1]) + " x " + std::to_string(grid[2]);
+// With `matrix` the kernel also multiplies two simdgroup matrices; the answers are the same.
+void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group, bool matrix) {
+    const std::string name = "grid of " + std::to_string(grid[0]) + " x " + std::to_string(grid[1]) + " x " + std::to_string(grid[2]) + (matrix ? ", with a matrix" : "");
     guarded(name, [&] {
         struct Thread { std::array<uint32_t, 3> at, in, group, size; uint32_t index, threads; };
         const uint32_t count = grid[0] * grid[1] * grid[2], full = group[0] * group[1] * group[2];
@@ -1155,10 +1157,21 @@ void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group
         std::vector<Type> out;
         for (const auto &p : one) { k.builtins.push_back(p.first); out.push_back(I32); }
         for (const auto &p : three) { k.builtins3.push_back(p.first); out.push_back(I32x3); }
+        // The same asked for in a function, not as an argument: its place in `one`
+        const std::vector<std::pair<std::string, size_t>> getters = {{"thread_index_in_simdgroup", 1}, {"simdgroup_index_in_threadgroup", 2}, {"simdgroups_per_threadgroup", 3}, {"dispatch_simdgroups_per_threadgroup", 4},
+                                                                     {"thread_index_in_quadgroup", 5}, {"quadgroup_index_in_threadgroup", 6}, {"quadgroups_per_threadgroup", 7}};
+        for (size_t n = 0; n < getters.size(); ++n) out.push_back(I32);
         out.push_back(I32); // The sum of a SIMD-group's threads' numbers: the group is the threads that thread_index_in_simdgroup says
         const std::vector<Bytes> r = k.run({}, {}, out, count, [&](Kernel &q, const Kernel::Values &v) {
             Kernel::Values all = v;
-            all.push_back(q.call("air.simd_sum.u.i32", I32, {v[0]}, {I32}));
+            for (const auto &g : getters) all.push_back(q.call("air.get_" + g.first + ".i32", I32, {}, {}));
+            uint32_t index = v[0];
+            if (matrix) {
+                const Type m = F32.of(64);
+                const uint32_t one = q.constant(m, 0), product = q.call("air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32", m, {one, one, one}, {m, m, m});
+                index = q.bin(0, I32, index, q.cast(3, I32, q.op(InstKind::ExtractElement, 0, F32, {product, q.constant(I32, 0)}))); // + 0
+            }
+            all.push_back(q.call("air.simd_sum.u.i32", I32, {index}, {I32}));
             return all;
         });
         Check ok(name);
@@ -1169,6 +1182,7 @@ void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group
                 uint32_t want = 0;
                 if (n < one.size()) want = one[n].second(all[i], c);
                 else if (n < one.size() + three.size()) want = three[n - one.size()].second(all[i], c);
+                else if (n < one.size() + three.size() + getters.size()) want = one[getters[n - one.size() - three.size()].second].second(all[i], c);
                 else for (uint32_t l = all[i].index / 32 * 32; l < std::min(all[i].index / 32 * 32 + 32, all[i].threads); ++l) want += l;
                 ok(got[i * stride + c] == want, "value " + std::to_string(n) + " of thread " + std::to_string(i) + " is " + std::to_string(got[i * stride + c]) + ", expected " + std::to_string(want));
             }
@@ -1177,11 +1191,13 @@ void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group
 }
 
 void test_grids() {
-    test_grid_edges({17, 5, 3}, {8, 4, 2}); // As the driver's test compute.builtins_nonuniform_3d
-    test_grid_edges({16, 8, 2}, {8, 4, 2});
-    test_grid_edges({100, 1, 1}, {64, 1, 1});
-    test_grid_edges({37, 11, 1}, {32, 8, 1});
-    test_grid_edges({3, 5, 7}, {16, 16, 4});
+    for (const bool matrix : {false, true}) {
+        test_grid_edges({17, 5, 3}, {8, 4, 2}, matrix); // As the driver's test compute.builtins_nonuniform_3d
+        test_grid_edges({16, 8, 2}, {8, 4, 2}, matrix);
+        test_grid_edges({100, 1, 1}, {64, 1, 1}, matrix);
+        test_grid_edges({37, 11, 1}, {32, 8, 1}, matrix);
+        test_grid_edges({3, 5, 7}, {16, 16, 4}, matrix);
+    }
 }
 
 // What the driver gives a kernel of OpenCL: the address of three words of global offset and the number of dimensions, in entry 31 of the
@@ -2027,9 +2043,11 @@ void test_simd_groups() {
 
 void test_simd_matrices() {
     for (const Shape &s : kShapes) {
-        test_matrix<float>(s, F32);
-        test_matrix<uint16_t>(s, F16);
-        test_matrix<uint16_t>(s, BF16);
+        for (const bool with_c : {true, false}) {
+            test_matrix<float>(s, F32, with_c);
+            test_matrix<uint16_t>(s, F16, with_c);
+            test_matrix<uint16_t>(s, BF16, with_c);
+        }
     }
 }
 
