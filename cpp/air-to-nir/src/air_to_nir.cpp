@@ -10663,6 +10663,19 @@ private:
         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
     }
 
+    // Metal interpolates an infinite value as the largest number of its sign, and a NaN as the largest number; an Adreno makes a NaN of an infinity.
+    // NM_AIR_FINITE_VARYINGS=0 hands the values on as they are.
+    nir_def *finite(nir_def *v) {
+        static const bool on = [] { const char *e = std::getenv("NM_AIR_FINITE_VARYINGS"); return !e || e[0] != '0'; }();
+        if (!on) return v;
+        const unsigned saved = b_.fp_math_ctrl;
+        b_.fp_math_ctrl = nir_fp_no_fast_math;
+        nir_def *most = nir_imm_float(&b_, std::numeric_limits<float>::max());
+        v = nir_fmax(&b_, nir_fmin(&b_, v, most), nir_fneg(&b_, most));
+        b_.fp_math_ctrl = saved;
+        return v;
+    }
+
     bool emit_stage_outputs(const AirVal &ret_val) {
         return emit_stage_outputs_list(entry_.outputs, ret_val);
     }
@@ -10792,6 +10805,7 @@ private:
                     } else if (om.kind == AirOutputKind::ViewportIndex) {
                         idx.io_semantics.location = VARYING_SLOT_VIEWPORT;
                     } else {
+                        if (om.kind == AirOutputKind::VertexOutput && is_fp_type(val.type_id)) v = finite(v);
                         uint32_t vloc = 0;
                         uint32_t parsed_locn = 0;
                         if (parse_user_locn_tag(om.stage_io_tag, parsed_locn)) {

@@ -1620,6 +1620,37 @@ void test_overlapping_moves() {
     });
 }
 
+// The interpolation of an Adreno makes a NaN of an infinity; Metal's gives the largest number of its sign.
+void test_infinite_outputs() {
+    const std::vector<float> x = {1.5f, INFINITY, -INFINITY, 0.0f, -0.0f, 0x1.fffffep127f, -0x1.fffffep127f, 0x1p-126f, -7.25f, NAN};
+    const uint32_t n = static_cast<uint32_t>(x.size());
+    for (bool fast : {false, true}) guarded("infinite outputs", [&] {
+        Kernel k;
+        k.vertex = true;
+        k.fast_math = fast;
+        const std::vector<Bytes> r = k.run({}, {}, {F32.of(4), F32.of(2), F16, I32}, n, [&](Kernel &q, const Kernel::Values &v) {
+            uint32_t value = q.constant(F32, 0), half = q.constant(F16, 0);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t is = q.op(InstKind::Cmp, 32, I1, {v[0], q.constant(I32, i)});
+                value = q.op(InstKind::Select, 0, F32, {is, q.constant(F32, bits_of(x[i])), value});
+                half = q.op(InstKind::Select, 0, F16, {is, q.constant(F16, to_half(x[i])), half});
+            }
+            return Kernel::Values{q.splat(value, F32.of(4)), q.splat(value, F32.of(2)), half, q.cast(11, I32, value)};
+        });
+        Check ok(std::string("infinite outputs") + (fast ? " of fast math" : ""));
+        const std::vector<float> position = from_bytes<float>(r[0]), user = from_bytes<float>(r[1]), half = from_bytes<float>(r[2]);
+        const std::vector<uint32_t> number = from_bytes<uint32_t>(r[3]);
+        const float most = std::numeric_limits<float>::max();
+        for (uint32_t i = 0; i < n; ++i) {
+            const float want = std::isnan(x[i]) ? most : std::clamp(x[i], -most, most), want_half = std::isnan(x[i]) ? most : std::clamp(from_half(to_half(x[i])), -most, most);
+            ok(same(position[4 * i], x[i]) || (fast && position[4 * i] == x[i]), "position " + show(position[4 * i]) + ", expected " + show(x[i]));
+            ok(user[4 * i] == want && user[4 * i + 1] == want, show(user[4 * i]) + ", expected " + show(want));
+            ok(half[4 * i] == want_half, "half " + show(half[4 * i]) + ", expected " + show(want_half));
+            ok(number[4 * i] == bits_of(x[i]), "integer " + hex(number[4 * i]) + ", expected " + hex(bits_of(x[i])));
+        }
+    });
+}
+
 // Two vertex functions work out the same position, and one of them hands on a part of the product as well. With fast math the compiler
 // may multiply in another order in one of them; [[invariant]] forbids that.
 void test_invariant_positions() {
@@ -2086,7 +2117,7 @@ int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char *, void (*)()> tests[] = {{"integers", test_integers}, {"Metal's integer functions", test_metal_integers},
                                                               {"exact floating point", test_exact_floats}, {"precise math", test_precise_math}, {"fast math", test_fast_math}, {"fast fma", test_fast_fma}, {"half math", test_half_math}, {"bfloat", test_bfloat},
-                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
+                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"infinite outputs", test_infinite_outputs}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
     for (const auto &[name, test] : tests) {
         if (std::string(name).find(only) == std::string::npos) continue;
         const int before = failures, first = checks;
