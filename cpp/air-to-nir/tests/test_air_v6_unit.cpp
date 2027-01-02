@@ -1173,7 +1173,7 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3, uint32_t chip) 
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
         const uint32_t ti8 = mb.t_int(8);
-        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti32 = mb.t_int(32), ti64 = mb.t_int(64);
         const uint32_t telem = (elem_bits == 8u) ? ti8 : mb.t_int(elem_bits);
         const uint32_t tval = (vec_n > 1u) ? mb.t_vec(telem, vec_n) : telem;
         const uint32_t tp_src = mb.t_ptr(use_byte_gep ? ti8 : tval, 1);
@@ -1183,10 +1183,13 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3, uint32_t chip) 
         const uint32_t fidx = mb.add_func(name, tf, false);
 
         mb.begin_func_body(fidx, 1);
-        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        const auto args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst wide{}; wide.kind = InstKind::Cast; wide.opcode = 1; // ZExt, as Metal's compiler does with an unsigned index
+        wide.type_id = ti64; wide.operands = {args[2]};
+        const uint32_t index = mb.emit(fidx, 0, wide);
         AirInst gep_s{}; gep_s.kind = InstKind::Gep; gep_s.type_id = tp_src;
         gep_s.aux_type_id = use_byte_gep ? ti8 : tval;
-        gep_s.operands = {args[0], args[2]};
+        gep_s.operands = {args[0], index};
         uint32_t ps = mb.emit(fidx, 0, gep_s);
         if (use_byte_gep && tp_src != tp_val) {
             AirInst bc{}; bc.kind = InstKind::Cast; bc.opcode = 11; // BitCast
@@ -1199,7 +1202,7 @@ bool test_v9_ssbo_no8bit_and_unaligned(struct ir3_compiler *ir3, uint32_t chip) 
 
         AirInst gep_d{}; gep_d.kind = InstKind::Gep; gep_d.type_id = tp_dst;
         gep_d.aux_type_id = use_byte_gep ? ti8 : tval;
-        gep_d.operands = {args[1], args[2]};
+        gep_d.operands = {args[1], index};
         uint32_t pd = mb.emit(fidx, 0, gep_d);
         if (use_byte_gep && tp_dst != tp_val) {
             AirInst bc{}; bc.kind = InstKind::Cast; bc.opcode = 11; // BitCast
@@ -8951,7 +8954,7 @@ int main() {
         opts.storage_16bit = info->props.storage_16bit;
         opts.storage_8bit = false;
         opts.uche_trap_base = 0x0001fffffffff000ull;
-        return ir3_compiler_create(nullptr, &dev_id, info, &opts);
+        return new_ir3_compiler(&dev_id, info, &opts);
     };
     // The two generations have their own passes (tuned_passes_on): tests of code that differs ask both.
     struct ir3_compiler *ir3 = compiler_for(NM_AIR_CHIP_ADRENO_740), *ir3_829 = compiler_for(NM_AIR_CHIP_ADRENO_829);

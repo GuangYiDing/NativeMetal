@@ -1190,6 +1190,35 @@ void test_grid_edges(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> group
     });
 }
 
+// Threads far from the start of a long row, where the numbers of threadgroups and threads need more than 16 and more than 23 bits.
+void test_long_grid(uint32_t first, uint32_t group) {
+    const uint32_t count = (first + 4) * group;
+    const std::string name = "threadgroups of " + std::to_string(group) + " from " + std::to_string(first);
+    guarded(name, [&] {
+        std::vector<uint32_t> x(count);
+        for (uint32_t i = first * group; i < count; ++i) x[i] = i * 2654435761u;
+        Kernel k;
+        k.workgroup = group;
+        k.first_workgroup = first;
+        k.builtins3 = {AirArgKind::ThreadgroupPosInGrid};
+        const std::vector<Bytes> r = k.run({I32}, {to_bytes(x)}, {I32, I32, I32}, count, [&](Kernel &q, const Kernel::Values &v) {
+            const uint32_t small = q.bin(10, I32, v[0], q.constant(I32, 0xffff)), at = q.op(InstKind::ExtractElement, 0, I32, {v[1], q.constant(I32, 0)});
+            return Kernel::Values{q.bin(2, I32, at, v[0]), q.bin(2, I32, at, small), q.bin(2, I32, q.thread(), small)};
+        });
+        const std::vector<uint32_t> a = from_bytes<uint32_t>(r[0]), b = from_bytes<uint32_t>(r[1]), c = from_bytes<uint32_t>(r[2]);
+        Check ok(name);
+        for (uint32_t i = first * group; i < count; ++i) {
+            const uint32_t g = i / group, want[] = {g * x[i], g * (x[i] & 0xffff), i * (x[i] & 0xffff)}, got[] = {a[i], b[i], c[i]};
+            for (uint32_t n = 0; n < 3; ++n)
+                ok(got[n] == want[n], "product " + std::to_string(n) + " of thread " + std::to_string(i) + " is " + std::to_string(got[n]) + ", expected " + std::to_string(want[n]));
+        }
+    });
+}
+
+void test_long_grids() {
+    for (uint32_t first : {0u, 65533u, 131071u, 262143u}) for (uint32_t group : {1u, 64u}) test_long_grid(first, group);
+}
+
 void test_grids() {
     for (const bool matrix : {false, true}) {
         test_grid_edges({17, 5, 3}, {8, 4, 2}, matrix); // As the driver's test compute.builtins_nonuniform_3d
@@ -2057,7 +2086,7 @@ int main(int argc, char **argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::pair<const char *, void (*)()> tests[] = {{"integers", test_integers}, {"Metal's integer functions", test_metal_integers},
                                                               {"exact floating point", test_exact_floats}, {"precise math", test_precise_math}, {"fast math", test_fast_math}, {"fast fma", test_fast_fma}, {"half math", test_half_math}, {"bfloat", test_bfloat},
-                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
+                                                         {"SIMD-groups", test_simd_groups}, {"grids", test_grids}, {"long grids", test_long_grids}, {"textures", test_textures}, {"packed colours", test_packed_colours}, {"rate map positions", test_rate_map_positions}, {"float atomics", test_float_atomics}, {"argument buffers", test_argument_buffers}, {"refusals", test_refusals}, {"barrier waves", test_barrier_waves}, {"NaN", test_nan_choices}, {"memmove", test_overlapping_moves}, {"positions", test_invariant_positions}, {"simdgroup_matrix", test_simd_matrices}, {"branches", test_branches}};
     for (const auto &[name, test] : tests) {
         if (std::string(name).find(only) == std::string::npos) continue;
         const int before = failures, first = checks;

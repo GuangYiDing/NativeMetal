@@ -53,6 +53,7 @@ public:
     std::vector<uint8_t> buffers[32];
     std::set<uint64_t> constant_buffers; // The slots that load_ubo has named
     std::array<uint32_t, 3> workgroup_size{1, 1, 1}, num_workgroups{1, 1, 1};
+    std::array<uint32_t, 3> first_workgroup{0, 0, 0}; // The ones before it are left out
     std::array<uint32_t, 3> grid{0, 0, 0}; // In threads, when that is not whole workgroups: the last ones are smaller, and packed into waves
     uint32_t subgroup_size = 64;
     // Adreno as measured on an Adreno 829: rcp, rsq, sqrt, exp2 and log2 miss the nearest value by one or two units in the last
@@ -78,9 +79,9 @@ public:
             }
         }
         nir_function_impl *impl = nir_shader_get_entrypoint(const_cast<nir_shader *>(s));
-        for (uint32_t z = 0; z < num_workgroups[2]; ++z)
-            for (uint32_t y = 0; y < num_workgroups[1]; ++y)
-                for (uint32_t x = 0; x < num_workgroups[0]; ++x) {
+        for (uint32_t z = first_workgroup[2]; z < num_workgroups[2]; ++z)
+            for (uint32_t y = first_workgroup[1]; y < num_workgroups[1]; ++y)
+                for (uint32_t x = first_workgroup[0]; x < num_workgroups[0]; ++x) {
                     group_ = {x, y, z};
                     here_ = workgroup_size;
                     if (grid[0]) for (uint32_t c = 0; c < 3; ++c) here_[c] = std::min(workgroup_size[c], grid[c] - group_[c] * workgroup_size[c]);

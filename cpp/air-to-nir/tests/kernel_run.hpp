@@ -39,7 +39,7 @@ inline struct ir3_compiler *test_compiler(uint32_t chip) {
     opts.storage_16bit = info.props.storage_16bit;
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
-    c.reset(ir3_compiler_create(nullptr, &id, &info, &opts));
+    c.reset(new_ir3_compiler(&id, &info, &opts));
     return c.get();
 }
 
@@ -87,6 +87,7 @@ public:
     bool fast_math = false;           // The module is compiled with fast math
     bool hardware = false;            // NirExec::hardware
     uint32_t workgroup = 64;
+    uint32_t first_workgroup = 0;     // Of a row of threads; out has nothing from those before it
     std::array<uint32_t, 3> grid{};         // Threads to dispatch, instead of a row of count threads; thread i is the one at i in x, y, z order
     std::array<uint32_t, 3> grid_group{};   // and their threadgroups' size
     uint32_t wave = 64;               // Lanes of the hardware's wave: 64 or, not on every chip, 128
@@ -343,6 +344,7 @@ public:
         exec.hardware = hardware;
         exec.subgroup_size = wave;
         exec.workgroup_size = {workgroup, 1, 1};
+        exec.first_workgroup = {first_workgroup, 0, 0};
         exec.num_workgroups = {(count + workgroup - 1) / workgroup, 1, 1};
         uint32_t threads = exec.num_workgroups[0] * workgroup;
         if (grid[0]) {
@@ -375,6 +377,8 @@ public:
         opts.capture_disasm = std::getenv("NM_AIR_TEST_ASM") != nullptr;
         opts.inspect_nir = [&](const nir_shader *n) {
             nir.reset(nir_shader_clone(nullptr, n));
+            const nir_opt_uub_options narrow{.opt_imul = true}; // The step of ir3 that depends on how large numbers can be
+            nir_opt_uub(nir.get(), &narrow);
             nir_index_ssa_defs(nir_shader_get_entrypoint(nir.get()));
         };
         compiled = compile_air_entry_to_ir3(test_compiler(chip), chip, mb_->mod, entry_, opts);

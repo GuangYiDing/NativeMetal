@@ -228,20 +228,20 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (is_a840 && nm_air_a840_imm_preamble_enabled()) {
         opts.imm_consts_via_preamble = true;
     }
-    ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+    ctx->ir3 = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    ctx->ir3_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+    ctx->ir3_safe = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3_safe) {
         ir3_compiler_destroy(ctx->ir3);
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
     if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble) {
-        ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        ctx->ir3_gfx = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        ctx->ir3_gfx_safe = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_gfx, &opts);
         if (!ctx->ir3_gfx || !ctx->ir3_gfx_safe) {
             if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
             if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
@@ -254,8 +254,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // Off with NATIVE_METAL_DISABLE_AIR_WAVE=1; without this pair such a kernel uses the normal compiler.
     const char *wave_off = std::getenv("NATIVE_METAL_DISABLE_AIR_WAVE");
     if (!(wave_off && wave_off[0] == '1') && ctx->dev_info.props.has_scalar_alu) {
-        ctx->ir3_nosalu = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
-        ctx->ir3_nosalu_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
+        ctx->ir3_nosalu = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_nosalu, &opts);
+        ctx->ir3_nosalu_safe = nm::air::new_ir3_compiler(&ctx->dev_id, &ctx->dev_info_nosalu, &opts);
         if (!ctx->ir3_nosalu || !ctx->ir3_nosalu_safe) {
             if (ctx->ir3_nosalu_safe) ir3_compiler_destroy(ctx->ir3_nosalu_safe);
             if (ctx->ir3_nosalu) ir3_compiler_destroy(ctx->ir3_nosalu);
