@@ -20017,7 +20017,12 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         return nil;
     }
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), fmt)) {
+    const uint32_t chipId = nm_v2_device_chip_id(_device);
+    // nm-xr10-apps: the buffer holds the 10-bit codes of a wide-colour texture. Shaders would read and draw them as a plain
+    // 10-10-10-2 format, code / 1023, and cannot do better: they do not know when they are compiled what texture will be bound. So there
+    // is none, as there never was one of BGRA10_XR; only Apple's own GPUs have these formats. A copy into a texture of its own works.
+    const BOOL onlyCodes = nm_xr10_is((uint64_t)desc.pixelFormat) && nm_v2_xr10_half_on(chipId);
+    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(chipId, fmt) || onlyCodes) {
         nm_v2_oslog_err("buf.newLinearTex -> nil (unmapped_fmt mtlFmt=%lu type=%lu %lux%lu off=%lu bpr=%lu bpi=%lu len=%lu)",
                         (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
                         (unsigned long)desc.width, (unsigned long)desc.height,

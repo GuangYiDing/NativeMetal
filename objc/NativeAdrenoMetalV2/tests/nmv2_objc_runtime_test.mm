@@ -5655,6 +5655,8 @@ static void test_xr10_apps(id<MTLDevice> dev) {
 
         // The bytes of such a texture are not the ones a buffer copy has to give: a kernel converts, and without it there is an error.
         id<MTLBuffer> buf = [dev newBufferWithLength:w * h * n options:MTLResourceStorageModeShared];
+        td.pixelFormat = f;   // laid over a buffer it would be read on the scale of a plain 10-bit format
+        assert([buf newTextureWithDescriptor:td offset:0 bytesPerRow:w * n] == nil);
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
